@@ -1054,7 +1054,8 @@ pub struct MarketDataServiceSpec {
     /// Optional TDengine historical bar tier, rendered into the service args.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<MarketDataHistory>,
-    /// Optional perpetual index/mark sources served as `<symbol>@markPrice`.
+    /// Optional index/mark sources (perpetual, delivery or external spot
+    /// references) served as `<symbol>@markPrice`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mark_sources: Vec<MarketDataMarkSource>,
     /// Optional options mark/index projection served as
@@ -1099,15 +1100,15 @@ fn default_discovery_quorum() -> String {
     "all".to_string()
 }
 
-/// One perpetual mark source polled by the market-data service.
+/// One mark/index source polled by the market-data service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketDataMarkSource {
-    /// Local stream symbol, e.g. `btcusdt-perp`.
+    /// Local stream symbol, e.g. `btcusdt-perp` or `spyiusd`.
     pub symbol: String,
-    /// Perp-ledger instrument id used by `/v1/mark/<instrument>`.
+    /// Source instrument id used by `/v1/mark/<instrument>`.
     pub instrument: u32,
-    /// Base URL of the `perp-mark` service, e.g. `http://perp-mark:7300`.
+    /// Base URL of the mark service, e.g. `http://perp-mark:7300`.
     /// Empty when the source is NATS-only.
     #[serde(default)]
     pub url: String,

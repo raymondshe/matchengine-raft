@@ -136,27 +136,27 @@ spec:
 ---
 
 # ---------------------------------------------------------------------------
-# Spot: SOL/USDT
+# Spot: SPYI/USD
 # ---------------------------------------------------------------------------
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
-  name: solusdt
+  name: spyiusd
   namespace: match-quickstart
 spec:
   symbolId: 25
   base:
-    code: SOL
-    class: crypto
-    decimals: 8
+    code: SPYI
+    class: etf
+    decimals: 2
   quote:
-    code: USDT
-    class: stablecoin
-    decimals: 6
+    code: USD
+    class: fiat
+    decimals: 2
   priceDecimals: 2
   priceTick: "0.01"
-  baseLot: "0.01"
-  feeAssetPolicy: received
+  baseLot: "1"
+  feeAssetPolicy: quote
   stp: "off"
   owner: quickstart
   generation: 1
@@ -167,10 +167,10 @@ spec:
 apiVersion: matching.io/v1
 kind: SymbolDeployment
 metadata:
-  name: solusdt-g1
+  name: spyiusd-g1
   namespace: match-quickstart
 spec:
-  symbolRef: solusdt
+  symbolRef: spyiusd
   generation: 1
   shardRef: quick-spot
   placement:
@@ -184,12 +184,12 @@ spec:
 apiVersion: matching.io/v1
 kind: SymbolRoute
 metadata:
-  name: solusdt
+  name: spyiusd
   namespace: match-quickstart
 spec:
-  symbolRef: solusdt
+  symbolRef: spyiusd
   cellRef: quickstart
-  activeDeploymentRef: solusdt-g1
+  activeDeploymentRef: spyiusd-g1
   state: Active
 
 
@@ -2549,10 +2549,10 @@ spec:
       streamBase: 2001
       symbols:
         - ethusdt-perp
-    - name: solusdt
+    - name: spyiusd
       streamBase: 2001
       symbols:
-        - solusdt
+        - spyiusd
   discovery:
     k8s: true
     namespace: match-quickstart
@@ -2569,6 +2569,11 @@ spec:
       instrument: 3
       url: http://quick-perp-ledger-mark-3.match-quickstart.svc.cluster.local:7300
       natsSubject: md.quickstart.perp.mark.3
+      pollMs: 1000
+    # External ETF reference marks use the same `<symbol>@markPrice` stream.
+    - symbol: spyiusd
+      instrument: 25
+      url: http://quick-spyi-index.match-quickstart.svc.cluster.local:24830
       pollMs: 1000
   # Options marks: the pricer publishes one MarkView per underlying; the
   # market-data service routes each entry to the discovered contract symbol,
@@ -2648,10 +2653,10 @@ spec:
       streamBase: 2001
       symbols:
         - ethusdt-perp
-    - name: solusdt
+    - name: spyiusd
       streamBase: 2001
       symbols:
-        - solusdt
+        - spyiusd
   discovery:
     k8s: true
     namespace: match-quickstart
@@ -2670,6 +2675,10 @@ spec:
       instrument: 3
       url: http://quick-perp-ledger-mark-3.match-quickstart.svc.cluster.local:7300
       natsSubject: md.quickstart.perp.mark.3
+      pollMs: 1000
+    - symbol: spyiusd
+      instrument: 25
+      url: http://quick-spyi-index.match-quickstart.svc.cluster.local:24830
       pollMs: 1000
   release:
     wireVersion: 7
@@ -3601,8 +3610,8 @@ spec:
       perpInstrument: 3
       perpMarkAddr: http://quick-perp-ledger-mark-3.match-quickstart.svc.cluster.local:7300
     - product: spot
-      label: SOL/USDT
-      symbol: solusdt
+      label: SPYI/USD
+      symbol: spyiusd
       ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
       ledgerTarget: 5
       ledgerShards:
@@ -4338,6 +4347,607 @@ spec:
       port: 24810
       targetPort: http
 
+---
+
+# ---------------------------------------------------------------------------
+# SPYI/USD external market price source. Polls public SPYI quotes and serves
+# the market-data mark-source contract at /v1/mark/<instrument>; the
+# market-data services project it as spyiusd@markPrice@1s for the terminal
+# and the liquidity-rs SPYI market maker.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quick-spyi-index
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-spyi-index
+    app.kubernetes.io/part-of: matchengine-quickstart
+data:
+  feed.py: |
+    #!/usr/bin/env python3
+    """External SPYI/USD market price source for the quickstart mark feed.
+
+    Polls Yahoo's SPYI 1-minute chart with extended hours and takes the last
+    non-null close, which tracks pre-market and after-hours prints. Yahoo's
+    regularMarketPrice is the fallback, then CNBC's live extended-hours quote for
+    pre/post-market status or its last sale during the regular session, then
+    Nasdaq's last sale. The service exposes the market-data mark-source contract
+    at GET /v1/mark/<instrument> and never invents an intraday move: when every
+    upstream source fails it keeps the last successful quote (or the configured
+    cold-start fallback) and reports healthy=false with the source error.
+
+    Public delayed data; lab use only.
+    """
+
+    from __future__ import annotations
+
+    import argparse
+    import json
+    import logging
+    import os
+    import queue
+    import re
+    import subprocess
+    import sys
+    import threading
+    import time
+    import urllib.request
+    from decimal import Decimal
+    from decimal import InvalidOperation
+    from http.server import BaseHTTPRequestHandler
+    from http.server import ThreadingHTTPServer
+
+    LOG = logging.getLogger("spyi-index")
+
+    SYMBOL = os.environ.get("SPYI_SYMBOL", "SPYI")
+    YAHOO_URL = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{SYMBOL}"
+        "?interval=1m&range=1d&includePrePost=true"
+    )
+    CNBC_URL = (
+        "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/"
+        f"symbol?symbols={SYMBOL}&requestMethod=itv&noform=1&partnerId=2&fund=1"
+        "&exthrs=1&output=json&events=1"
+    )
+    NASDAQ_INFO_URL = f"https://api.nasdaq.com/api/quote/{SYMBOL}/info?assetclass=etf"
+    HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+    }
+
+
+    FETCH_SLOTS = threading.Semaphore(8)
+
+
+    def fetch_json(url: str, timeout: float) -> dict:
+        request = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+
+    def fetch_json_bounded(url: str, timeout: float) -> dict:
+        # DNS resolution in urllib is not covered by the socket timeout; run each
+        # request on a daemon thread with a wall-clock deadline so a slow resolver
+        # or half-open connection can never stall the polling loop.
+        if not FETCH_SLOTS.acquire(blocking=False):
+            raise TimeoutError("in-flight source fetch limit reached")
+        outcome = {}
+        done = threading.Event()
+
+        def worker() -> None:
+            try:
+                outcome["value"] = fetch_json(url, timeout)
+            except Exception as error:  # noqa: BLE001 - report to the caller
+                outcome["error"] = error
+            finally:
+                FETCH_SLOTS.release()
+                done.set()
+
+        threading.Thread(target=worker, daemon=True).start()
+        if not done.wait(timeout + 0.35):
+            raise TimeoutError(f"request exceeded {timeout:.1f}s")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["value"]
+
+
+    def decimal_price(value) -> Decimal | None:
+        if value is None:
+            return None
+        text = str(value).strip().replace(",", "").replace("$", "")
+        if not text or text in {"--", "-", "N/A", "n/a"}:
+            return None
+        try:
+            price = Decimal(text)
+        except InvalidOperation:
+            return None
+        return price if price > 0 else None
+
+
+    def yahoo_price(payload: dict) -> Decimal | None:
+        result = ((payload.get("chart") or {}).get("result") or [{}])[0]
+        quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+        for value in reversed(quote.get("close") or []):
+            price = decimal_price(value)
+            if price is not None:
+                return price
+        meta = result.get("meta") or {}
+        for key in ("regularMarketPrice", "postMarketPrice", "preMarketPrice"):
+            price = decimal_price(meta.get(key))
+            if price is not None:
+                return price
+        return None
+
+
+    def cnbc_price(payload: dict) -> Decimal | None:
+        quotes = (payload.get("FormattedQuoteResult") or {}).get("FormattedQuote") or []
+        if not quotes:
+            return None
+        quote = quotes[0]
+        extended = quote.get("ExtendedMktQuote") or {}
+        status = str(quote.get("curmktstatus") or "").upper()
+        ext_type = str(extended.get("type") or "").upper()
+        extended_statuses = {
+            "PRE_MKT",
+            "POST_MKT",
+            "AFTER_HRS",
+            "AFTER_HOURS",
+        }
+        regular_price = decimal_price(quote.get("last"))
+        ext_price = decimal_price(extended.get("last"))
+        if status in extended_statuses or (not status and ext_type in extended_statuses):
+            if ext_price is not None:
+                return ext_price
+        if regular_price is not None:
+            return regular_price
+        return ext_price
+
+
+    def nasdaq_price(payload: dict) -> Decimal | None:
+        data = payload.get("data") or {}
+        primary = data.get("primaryData") or {}
+        for candidate in (primary.get("lastSalePrice"), data.get("lastTrade")):
+            match = re.search(r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)", str(candidate or ""))
+            if match:
+                price = decimal_price(match.group(1))
+                if price is not None:
+                    return price
+        return None
+
+
+    def fetch_underlying(timeout: float) -> tuple[Decimal, str]:
+        # Query three public sources concurrently; return the first healthy quote
+        # so a blocked or slow source never delays the mark update.
+        sources = (
+            ("yahoo", YAHOO_URL, yahoo_price),
+            ("cnbc", CNBC_URL, cnbc_price),
+            ("nasdaq", NASDAQ_INFO_URL, nasdaq_price),
+        )
+        results = {}
+        errors = {}
+        lock = threading.Lock()
+        done = threading.Event()
+        remaining = len(sources)
+
+        def run(name: str, url: str, parser) -> None:
+            nonlocal remaining
+            price = None
+            error_text = None
+            try:
+                price = parser(fetch_json_bounded(url, timeout))
+                if price is None or price <= 0:
+                    raise RuntimeError("no positive price")
+            except Exception as error:  # noqa: BLE001 - keep other sources
+                error_text = str(error)
+            with lock:
+                if price is not None:
+                    results[name] = price
+                    done.set()
+                else:
+                    errors[name] = error_text
+                remaining -= 1
+                if remaining == 0:
+                    done.set()
+
+        for name, url, parser in sources:
+            threading.Thread(target=run, args=(name, url, parser), daemon=True).start()
+        done.wait(timeout + 0.6)
+        with lock:
+            for name in ("yahoo", "cnbc", "nasdaq"):
+                if name in results:
+                    return results[name], name
+            detail = "; ".join(f"{name}: {error}" for name, error in errors.items())
+        raise RuntimeError(detail or "all sources timed out")
+
+
+    def serve_fetch_worker() -> None:
+        # Persistent fetch child: import once, then answer one request per line on
+        # stdin. The parent keeps serving cached quotes and can kill/restart this
+        # process if a DNS lookup or TLS handshake stalls.
+        for line in sys.stdin:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                timeout = float(text)
+                price, source = fetch_underlying(timeout)
+                print(json.dumps({"ok": str(price), "source": source}), flush=True)
+            except Exception as error:  # noqa: BLE001 - report to the parent
+                print(json.dumps({"error": str(error)}), flush=True)
+
+
+    class FetchWorker:
+        def __init__(self) -> None:
+            self.proc = None
+            self.responses = queue.Queue()
+
+        def start(self) -> None:
+            self.close()
+            proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.abspath(__file__), "--fetch-worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            self.proc = proc
+            self.responses = queue.Queue()
+            responses = self.responses
+
+            def read_stdout() -> None:
+                try:
+                    if proc.stdout is not None:
+                        for line in proc.stdout:
+                            responses.put(line)
+                finally:
+                    responses.put(None)
+
+            def drain_stderr() -> None:
+                try:
+                    if proc.stderr is not None:
+                        for _ in proc.stderr:
+                            pass
+                except Exception:
+                    pass
+
+            threading.Thread(target=read_stdout, daemon=True).start()
+            threading.Thread(target=drain_stderr, daemon=True).start()
+
+        def close(self) -> None:
+            proc = self.proc
+            self.proc = None
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
+
+        def fetch(self, timeout: float) -> tuple[Decimal, str]:
+            if self.proc is None or self.proc.poll() is not None:
+                self.start()
+            proc = self.proc
+            assert proc is not None and proc.stdin is not None
+            deadline = timeout + 2.0
+            try:
+                proc.stdin.write(f"{timeout}\n")
+                proc.stdin.flush()
+            except Exception as error:  # noqa: BLE001 - restart on next call
+                self.close()
+                raise RuntimeError(f"fetch worker write failed: {error}") from error
+            try:
+                line = self.responses.get(timeout=deadline)
+            except queue.Empty:
+                self.close()
+                raise RuntimeError(f"underlying fetch exceeded {deadline:.1f}s")
+            if line is None:
+                self.close()
+                raise RuntimeError("fetch worker exited before replying")
+            try:
+                payload = json.loads(line)
+            except Exception as error:  # noqa: BLE001 - corrupt child output
+                self.close()
+                raise RuntimeError(f"invalid fetch worker reply: {line.strip()!r}") from error
+            if "ok" in payload:
+                try:
+                    price = Decimal(payload["ok"])
+                except (InvalidOperation, KeyError) as error:
+                    raise RuntimeError(f"invalid underlying price {payload!r}") from error
+                source = str(payload.get("source") or "external")
+                if price <= 0:
+                    raise RuntimeError(f"non-positive underlying price {price}")
+                return price, source
+            raise RuntimeError(payload.get("error", "fetch failed"))
+
+
+    class QuoteState:
+        def __init__(self, fallback: Decimal) -> None:
+            self.lock = threading.Lock()
+            self.epoch = 0
+            self.price = fallback
+            self.source = "fallback"
+            self.healthy = False
+            self.reason = "waiting for first external quote"
+            self.timestamp_ms = int(time.time() * 1000)
+
+        def record_success(self, price: Decimal, source: str) -> None:
+            with self.lock:
+                self.epoch += 1
+                self.price = price
+                self.source = source
+                self.healthy = True
+                self.reason = ""
+                self.timestamp_ms = int(time.time() * 1000)
+
+        def record_failure(self, error: str) -> None:
+            with self.lock:
+                self.healthy = False
+                self.reason = error or "upstream quote unavailable"
+
+        def mark_payload(self, instrument: int) -> dict:
+            with self.lock:
+                price = format(self.price, "f")
+                return {
+                    "instrument": instrument,
+                    "epoch": self.epoch,
+                    "mark": price,
+                    "index": price,
+                    "fundingRate": "0",
+                    "nextFundingMs": 0,
+                    "openInterest": "0",
+                    "insuranceBalance": "0",
+                    "fundingEpoch": 0,
+                    "timestampMs": self.timestamp_ms,
+                    "healthy": self.healthy,
+                    "reason": self.reason,
+                    "sources": [self.source],
+                }
+
+        def status(self) -> dict:
+            with self.lock:
+                return {
+                    "live": True,
+                    "symbol": SYMBOL,
+                    "healthy": self.healthy,
+                    "ready": self.price > 0,
+                    "price": format(self.price, "f"),
+                    "source": self.source,
+                    "epoch": self.epoch,
+                    "timestampMs": self.timestamp_ms,
+                    "reason": self.reason,
+                }
+
+
+    def poll_loop(state: QuoteState, worker: FetchWorker, args) -> None:
+        last_failure_log = 0.0
+        suppressed_failures = 0
+        failing = False
+        while True:
+            try:
+                price, source = worker.fetch(args.timeout)
+            except Exception as error:
+                state.record_failure(str(error))
+                now = time.monotonic()
+                if not failing or now - last_failure_log >= 30.0:
+                    print(
+                        f"quick-spyi-index: price fetch failed: {error} "
+                        f"(suppressed {suppressed_failures})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_failure_log = now
+                    suppressed_failures = 0
+                else:
+                    suppressed_failures += 1
+                failing = True
+            else:
+                if failing:
+                    print(
+                        f"quick-spyi-index: price feed recovered at {price} from {source} "
+                        f"(suppressed {suppressed_failures})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                failing = False
+                suppressed_failures = 0
+                state.record_success(price, source)
+            time.sleep(max(0.25, args.interval))
+
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "spyi-index/1"
+
+        def log_message(self, fmt_str, *args):  # noqa: A003 - stdlib signature
+            LOG.debug("%s - %s", self.address_string(), fmt_str % args)
+
+        def send_json(self, status: int, body) -> None:
+            data = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802 - stdlib signature
+            state: QuoteState = self.server.state  # type: ignore[attr-defined]
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/v1/mark/"):
+                raw = path[len("/v1/mark/") :]
+                try:
+                    instrument = int(raw)
+                except ValueError:
+                    instrument = 0
+                self.send_json(200, state.mark_payload(instrument))
+                return
+            if path == "/healthz":
+                self.send_json(200, state.status())
+                return
+            if path == "/ready":
+                status = state.status()
+                self.send_json(200 if status["ready"] else 503, status)
+                return
+            self.send_json(404, {"error": "not found"})
+
+
+    def main() -> None:
+        if len(sys.argv) >= 2 and sys.argv[1] == "--fetch-worker":
+            serve_fetch_worker()
+            return
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--port", type=int, default=24830)
+        parser.add_argument("--interval", type=float, default=1.0)
+        parser.add_argument("--timeout", type=float, default=4.0)
+        parser.add_argument(
+            "--fallback-price", default=os.environ.get("SPYI_FALLBACK_PRICE", "51.06")
+        )
+        parser.add_argument("--log-level", default="INFO")
+        args = parser.parse_args()
+        logging.basicConfig(
+            level=getattr(logging, args.log_level.upper(), logging.INFO),
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
+        try:
+            fallback = Decimal(str(args.fallback_price))
+        except InvalidOperation as error:
+            raise SystemExit(f"invalid fallback price {args.fallback_price!r}") from error
+        if fallback <= 0:
+            raise SystemExit("fallback price must be positive")
+        state = QuoteState(fallback)
+        worker = FetchWorker()
+        threading.Thread(target=poll_loop, args=(state, worker, args), daemon=True).start()
+        server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
+        server.state = state  # type: ignore[attr-defined]
+        LOG.info("serving SPYI mark source on 0.0.0.0:%s", args.port)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+            worker.close()
+
+
+    if __name__ == "__main__":
+        main()
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-spyi-index
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-spyi-index
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-spyi-index
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-spyi-index
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: feed
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/feed.py"]
+          args:
+            - --port
+            - "24830"
+            - --interval
+            - "1.0"
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            # Cold-start/offline reference while the public quote fetch is
+            # unavailable; reported unhealthy until a live quote arrives.
+            - name: SPYI_FALLBACK_PRICE
+              value: "51.06"
+          ports:
+            - name: http
+              containerPort: 24830
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 5m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: feed
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: feed
+          configMap:
+            name: quick-spyi-index
+
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: quick-spyi-index
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-spyi-index
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  selector:
+    app.kubernetes.io/name: match-spyi-index
+  ports:
+    - name: http
+      port: 24830
+      targetPort: http
+
 
 ---
 
@@ -4346,9 +4956,11 @@ spec:
 # 9001-9003 get USD, GBP, USDT, BTC and ETH on the spot ledger. Users 1-4 are
 # reserved for manual traders (terminal default user 1 is a clean demo user);
 # user 2 is boosted for deep manual/options testing (100M USD/USDT, 10M GBP,
-# 1,000 BTC, 10,000 ETH). External liquidity-rs bots use 9001 (spot/perp/
-# delivery makers), 9002 (trade simulator) and 9003 (options maker).
-# Perp/options/delivery collateral is moved through the terminal wallet bridge.
+# 1,000 BTC, 10,000 ETH). User 1000 is the funded market-maker account on the
+# 1000+ shard (1B USD/USDT, 100M GBP, 100M SPYI, 10,000 BTC, 100,000 ETH).
+# External liquidity-rs bots use 9001 (spot/perp/delivery makers), 9002 (trade
+# simulator) and 9003 (options maker). Perp/options/delivery collateral is
+# moved through the terminal wallet bridge.
 # ---------------------------------------------------------------------------
 apiVersion: batch/v1
 kind: Job
@@ -4428,6 +5040,10 @@ spec:
               # User 2 is the boosted demo/options account, especially USD.
               seed user2-boost --users 2 --fund ETH=10000 --fund BTC=1000 \
                 --fund USD=100000000 --fund GBP=10000000 --fund USDT=100000000
+              # Market-maker account on the 1000+ user shard.
+              seed_bots user1000-mm --users 1000 --fund SPYI=100000000 \
+                --fund USD=1000000000 --fund GBP=100000000 --fund USDT=1000000000 \
+                --fund BTC=10000 --fund ETH=100000
           resources:
             requests:
               cpu: 10m

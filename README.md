@@ -694,16 +694,17 @@ BFF, market data and terminal, and the simulators keep the books moving.
 `./scripts/quickstart-orbstack.sh` deploys one compact, production-shaped stack into the
 `match-quickstart` namespace:
 
-- one spot market (GBP/USD), one perpetual (BTC/USDT), BTC/USD and ETH/USD delivery futures
-  (current + next quarter) and a live QQQ/USD options chain whose daily expiry dates are
-  materialized by the control plane;
+- two spot markets (GBP/USD and SPYI/USD), one perpetual (BTC/USDT), BTC/USD and ETH/USD
+  delivery futures (current + next quarter) and a live QQQ/USD options chain whose daily expiry
+  dates are materialized by the control plane;
 - one-voter spot, perpetual, delivery (one cell per coin) and options ledgers, with three small
   voters per engine shard;
 - one NATS-fed market-data service, one order BFF and one terminal, published on loopback ports
   8080/8099/18081 by the ingress-nginx controller plus a managed Docker front door;
 - a live external perp mark (Binance + Bybit + Gate), delivery mark (Binance spot index; live
-  fetch failures stay unhealthy and never publish `mockIndex`) and QQQ/USD index (Yahoo with a
-  CNBC fallback), plus perp funding/liquidation workers and per-cell delivery worker supervisors;
+  fetch failures stay unhealthy and never publish `mockIndex`), QQQ/USD index (Yahoo with a CNBC
+  fallback) and SPYI/USD mark (Yahoo, CNBC and Nasdaq; `spyiusd@markPrice@1s`), plus perp
+  funding/liquidation workers and per-cell delivery worker supervisors;
 - a single-node TDengine history store so the terminal can load historical bars;
 - the manager and operator console, scoped to that namespace, with links to every embedded ledger
   Web UI.
@@ -735,8 +736,10 @@ HTTP/1.1 keep-alive upstream connections to ingress-nginx. No port-forward shell
 Users 0–9 and dedicated simulator accounts 9001–9003 are funded on the spot ledger with GBP, USD,
 USDT, BTC and ETH. Users 1–4 are reserved for manual traders; user 1 is the clean terminal demo
 default, while user 2 is boosted for deep manual/options testing (100,000,000 USD and USDT,
-10,000,000 GBP, 1,000 BTC and 10,000 ETH). External `liquidity-rs` bots use 9001
-(spot/perp/delivery makers), 9002 (trade simulator) and 9003 (options maker). Use the terminal **Wallet**
+10,000,000 GBP, 1,000 BTC and 10,000 ETH). The SPYI/USD market maker uses account 1000, funded with
+1,000,000,000 USD/USDT, 100,000,000 GBP/SPYI, 10,000 BTC and 100,000 ETH. External `liquidity-rs`
+bots use 9001 (spot/perp/delivery makers), 9002 (trade simulator) and 9003 (options maker), while
+the SPYI/USD maker and simulator use 1000. Use the terminal **Wallet**
 to bridge USDT to perpetual, BTC/ETH to delivery and USD to options. The Delivery page at
 `/?view=delivery` shows the date-qualified BTC/ETH current and next quarter contracts, while the
 options chain shows marks, IV, Greeks and stress margin across its live expiry dates.

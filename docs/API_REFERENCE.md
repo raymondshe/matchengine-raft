@@ -808,7 +808,7 @@ WS projection.
 | `<symbol>@depth@100ms`/`@1000ms` | diff depth `U`..`u`, absolute levels |
 | `<symbol>@depth5`/`10`/`20`(`@100ms`/`@1000ms`) | partial book `lastUpdateId`, `bids`, `asks` |
 | `<symbol>@kline_1s`/`@kline_1m` | `e`, `E`, `s`, `k.{t,T,s,i,o,c,h,l,v,n,x,q}` |
-| `<symbol>@markPrice`/`@markPrice@1s` | perp mark/index/funding (`e: markPriceUpdate`, `p`, `i`, `P`, `r`, `T`, `epoch`, `healthy`, `reason`, `sources`) |
+| `<symbol>@markPrice`/`@markPrice@1s` | perp/delivery mark/index/funding and configured spot reference marks such as `spyiusd` (`e: markPriceUpdate`, `p`, `i`, `P`, `r`, `T`, `epoch`, `healthy`, `reason`, `sources`; `r`/`T` are zero for delivery and spot references) |
 | `<symbol>@status` | engine watermark/epoch/leader (engine extension) |
 | `<symbol>@lifecycle` | visible order lifecycle (engine extension; no fees/errors) |
 | `<symbol>@sweep` | one taker with all fills (engine extension) |

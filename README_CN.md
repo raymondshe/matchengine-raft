@@ -605,14 +605,14 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 
 `./scripts/quickstart-orbstack.sh` 在 `match-quickstart` 命名空间部署一套紧凑的、接近生产形态的栈：
 
-- 一个现货市场（GBP/USD）、一个永续（BTC/USDT）、BTC/USD 与 ETH/USD 交割合约（当季 + 次季）以及
+- 两个现货市场（GBP/USD 与 SPYI/USD）、一个永续（BTC/USDT）、BTC/USD 与 ETH/USD 交割合约（当季 + 次季）以及
   一条实时 QQQ/USD 期权链，其每日到期日期由控制平面自动物化；
 - 现货、永续、交割（每个抵押币一个 cell）和期权各一个投票者的账本，每个引擎 shard 三个小投票者；
 - 一个 NATS 行情服务、一个下单 BFF 和一个交易终端，通过 ingress-nginx 控制器与受管 Docker 前门
   发布到本机回环端口 8080/8099/18081；
-- 实时外部永续 mark（Binance + Bybit + Gate）、交割 mark（Binance 现货指数，实时失败保持不健康且不发布 `mockIndex`）
-  和 QQQ/USD 指数（Yahoo，CNBC 兜底），以及永续 funding/liquidation worker 和按 cell 管理的交割
-  worker supervisor；
+- 实时外部永续 mark（Binance + Bybit + Gate）、交割 mark（Binance 现货指数，实时失败保持不健康且不发布 `mockIndex`）、
+  QQQ/USD 指数（Yahoo，CNBC 兜底）和 SPYI/USD mark（Yahoo、CNBC、Nasdaq；`spyiusd@markPrice@1s`），以及
+  永续 funding/liquidation worker 和按 cell 管理的交割 worker supervisor；
 - 单节点 TDengine 历史行情存储，终端可以加载历史 K 线；
 - 只管理该命名空间的 manager/operator 控制平面，并链接到每个内嵌账本 Web UI。
 
@@ -640,8 +640,10 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 
 用户 0–9 和专用模拟器账户 9001–9003 已在现货账本入金 GBP、USD、USDT、BTC 和 ETH。用户 1–4
 保留给手动交易者；用户 1 是终端默认的干净 demo 账户，用户 2 则配置了更高余额用于深度手动/
-期权测试（100,000,000 USD 和 USDT、10,000,000 GBP、1,000 BTC、10,000 ETH）。外部
-`liquidity-rs` 机器人使用 9001（现货/永续/交割做市）、9002（成交流水模拟器）和 9003（期权做市）。
+期权测试（100,000,000 USD 和 USDT、10,000,000 GBP、1,000 BTC、10,000 ETH）。SPYI/USD 做市账户
+使用 1000，已入金 1,000,000,000 USD/USDT、100,000,000 GBP/SPYI、10,000 BTC 和 100,000 ETH。外部
+`liquidity-rs` 机器人使用 9001（现货/永续/交割做市）、9002（成交流水模拟器）和 9003（期权做市），
+SPYI/USD 做市与模拟器使用 1000。
 在终端 **Wallet** 把 USDT
 转到永续、BTC/ETH 转到交割、USD 转到期权。`/?view=delivery` 的交割页面显示带到期日的 BTC/ETH
 当季与次季合约；期权链在实时到期日期上显示 mark、IV、Greeks 和压力保证金。

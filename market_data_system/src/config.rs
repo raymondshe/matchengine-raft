@@ -267,16 +267,17 @@ pub struct SymbolSpec {
     pub quote_asset: String,
 }
 
-/// A perpetual index/mark source.
+/// A market-data index/mark source (perpetual, delivery or an external spot
+/// reference such as SPYI/USD).
 ///
 /// NATS is the primary fan-out (`perp-mark` publishes `<prefix>.mark.<id>`);
 /// the HTTP URL remains the synchronous fallback when the subject goes quiet
 /// or NATS is not configured.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MarkSourceSpec {
-    /// Lowercase stream symbol, e.g. `btcusdt-perp`.
+    /// Lowercase stream symbol, e.g. `btcusdt-perp` or `spyiusd`.
     pub symbol: String,
-    /// Perp-ledger instrument id used by `/v1/mark/<instrument>`.
+    /// Source instrument id used by `/v1/mark/<instrument>`.
     pub instrument: u32,
     /// Base URL of the mark service, e.g. `http://perp-mark:7300`. Empty when
     /// only the NATS feed is configured.
@@ -426,7 +427,8 @@ pub struct Config {
     pub broadcast_capacity: usize,
     /// Optional TDengine historical bar tier.
     pub history: HistoryConfig,
-    /// Perpetual index/mark sources served as `<symbol>@markPrice`.
+    /// Index/mark sources (perpetual, delivery or external spot references)
+    /// served as `<symbol>@markPrice`.
     pub mark_sources: Vec<MarkSourceSpec>,
     /// NATS URL for mark sources that subscribe to a `perp-mark` subject.
     /// Usually the same server as the engine feed.

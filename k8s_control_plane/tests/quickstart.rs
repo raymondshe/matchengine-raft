@@ -322,7 +322,7 @@ fn quickstart_catalog_is_valid_and_renders() {
 
     let labels = catalog.symbol_labels();
     assert_eq!(labels.get("gbpusd"), Some(&"GBP-USD".to_string()));
-    assert_eq!(labels.get("solusdt"), Some(&"SOL-USDT".to_string()));
+    assert_eq!(labels.get("spyiusd"), Some(&"SPYI-USD".to_string()));
     assert_eq!(
         labels.get("btcusdt-perp"),
         Some(&"BTC-USDT-PERP".to_string())
@@ -621,10 +621,10 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
         ),
         (
             "quick-spot",
-            "spot-solusdt",
+            "spot-spyiusd",
             "spot",
-            "solusdt",
-            "md.quickstart.solusdt",
+            "spyiusd",
+            "md.quickstart.spyiusd",
             2001,
         ),
         (
@@ -1302,6 +1302,111 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
         feed.contains("write_market(args, contracts, last") && feed.contains("tsMs"),
         "the index feed must seed fallback files before the first network call"
     );
+}
+
+#[test]
+fn quickstart_spyi_market_price_source_is_wired() {
+    let catalog = catalog();
+    for service in ["quickstart-marketdata", "quickstart-marketdata-history"] {
+        let objects = render_market_data_service(&catalog, service, None).unwrap();
+        let config_map = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap"
+                    && object["metadata"]["name"] == format!("{service}-config")
+            })
+            .unwrap_or_else(|| panic!("{service} config map"));
+        let config: Value =
+            serde_json::from_str(config_map["data"]["marketdata.json"].as_str().unwrap()).unwrap();
+        let source = config["markSources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mark| mark["symbol"] == "spyiusd")
+            .unwrap_or_else(|| panic!("{service} has no spyiusd mark source: {config}"));
+        assert_eq!(source["instrument"], 25);
+        assert_eq!(
+            source["url"],
+            "http://quick-spyi-index.match-quickstart.svc.cluster.local:24830"
+        );
+        assert_eq!(source["pollMs"], 1000);
+        assert!(source.get("natsSubject").is_none());
+    }
+
+    let docs = yaml_documents(include_str!("../deploy/quickstart/platform.yaml"));
+    let config_map = docs
+        .iter()
+        .find(|doc| doc["kind"] == "ConfigMap" && doc["metadata"]["name"] == "quick-spyi-index")
+        .expect("quick-spyi-index ConfigMap");
+    let feed = config_map["data"]["feed.py"].as_str().unwrap();
+    for marker in [
+        "query1.finance.yahoo.com",
+        "quote.cnbc.com",
+        "api.nasdaq.com",
+        "includePrePost=true",
+        "/v1/mark/",
+        "healthy=false",
+        "subprocess.Popen",
+        "--fetch-worker",
+        "/healthz",
+        "SPYI_FALLBACK_PRICE",
+    ] {
+        assert!(feed.contains(marker), "SPYI feed missing {marker}");
+    }
+    assert!(
+        feed.contains("\"mark\": price") && feed.contains("\"index\": price"),
+        "the SPYI mark source must emit the mark/index mark-source contract"
+    );
+    assert!(
+        !feed.contains("math.sin") && !feed.contains("random."),
+        "the SPYI feed must not synthesize a price"
+    );
+
+    let deployment = docs
+        .iter()
+        .find(|doc| doc["kind"] == "Deployment" && doc["metadata"]["name"] == "quick-spyi-index")
+        .expect("quick-spyi-index Deployment");
+    let pod = &deployment["spec"]["template"]["spec"];
+    let container = &pod["containers"][0];
+    assert_eq!(container["image"], "python:3.12-alpine");
+    assert_eq!(container["ports"][0]["containerPort"], 24830);
+    assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/ready");
+    assert_eq!(container["livenessProbe"]["httpGet"]["path"], "/healthz");
+    assert!(
+        container["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|env| env["name"] == "SPYI_FALLBACK_PRICE" && env["value"] == "51.06"),
+        "{container}"
+    );
+    assert!(
+        pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|volume| volume["configMap"]["name"] == "quick-spyi-index")
+    );
+
+    let service = docs
+        .iter()
+        .find(|doc| doc["kind"] == "Service" && doc["metadata"]["name"] == "quick-spyi-index")
+        .expect("quick-spyi-index Service");
+    assert_eq!(service["spec"]["ports"][0]["port"], 24830);
+    assert_eq!(
+        service["spec"]["selector"]["app.kubernetes.io/name"],
+        "match-spyi-index"
+    );
+
+    let script = include_str!("../../scripts/quickstart-orbstack.sh");
+    assert!(
+        script.contains("quick-spyi-index"),
+        "quickstart rollout must wait for the SPYI mark source"
+    );
+    let policies = include_str!("../deploy/quickstart/network-policies.yaml");
+    assert!(policies.contains("name: quickstart-marketdata-spyi-mark"));
+    assert!(policies.contains("app.kubernetes.io/name: match-spyi-index"));
+    assert!(policies.contains("port: 24830"));
 }
 
 #[test]

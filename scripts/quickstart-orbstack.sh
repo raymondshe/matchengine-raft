@@ -12,8 +12,9 @@
 # engine shard, one HPA-scaled market-data reader plus one history writer, one
 # BFF and one terminal.
 # A single-node TDengine stores historical bars; there is no Prometheus, Grafana or
-# Loki. The perp mark and QQQ index use live external sources (Binance/Bybit/Gate
-# and Yahoo/CNBC); live prices need outbound network access.
+# Loki. The perp mark, QQQ index and SPYI mark use live external sources
+# (Binance/Bybit/Gate, Yahoo/CNBC and Yahoo/CNBC/Nasdaq); live prices need
+# outbound network access.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -208,7 +209,7 @@ warm_market_data() {
   pid=$!
   sleep 1
   local -a topics
-  topics=("gbpusd@depth5@100ms" "solusdt@depth5@100ms" "btcusdt-perp@depth5@100ms" "ethusdt-perp@depth5@100ms")
+  topics=("gbpusd@depth5@100ms" "spyiusd@depth5@100ms" "btcusdt-perp@depth5@100ms" "ethusdt-perp@depth5@100ms")
   for strike in 600 610 620 630 640 650 660 670 680 690; do
     topics+=("qqq-${strike}c@depth5@100ms" "qqq-${strike}p@depth5@100ms")
   done
@@ -374,7 +375,7 @@ up() {
     wait_statefulset "$name"
   done
   for name in quickstart-marketdata quickstart-marketdata-history quick-orders quick-options-pricer \
-    delivery-btc-workers delivery-eth-workers; do
+    quick-spyi-index delivery-btc-workers delivery-eth-workers; do
     wait_rollout deployment "$name"
   done
   warm_market_data
@@ -409,9 +410,11 @@ Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 ETH and 10 BTC on
 the spot ledger. Users 1-4 are reserved for manual traders; the terminal
 defaults to clean demo user 1; user 2 is boosted for deep manual/options
 testing (100,000,000 USD/USDT, 10,000,000 GBP, 1,000 BTC and 10,000 ETH). The
-external liquidity-rs bots use dedicated accounts 9001 (spot/perp/delivery
-makers), 9002 (trade simulator) and 9003 (options maker), also seeded on the
-spot ledger. Use the terminal Wallet page
+SPYI/USD market maker and trade simulator use account 1000 (1,000,000,000
+USD/USDT, 100,000,000 GBP/SPYI, 10,000 BTC and 100,000 ETH). The external
+liquidity-rs bots use dedicated accounts 9001 (spot/perp/delivery makers), 9002
+(trade simulator) and 9003 (options maker), also seeded on the spot ledger.
+Use the terminal Wallet page
 to bridge USDT to the perpetual ledger, BTC/ETH to the delivery cell and USD to
 the options ledger. The delivery page is at /?view=delivery; the option chain
 has 10 calls and 10 puts at strikes 600-690.

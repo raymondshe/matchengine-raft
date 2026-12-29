@@ -51,4 +51,29 @@ spec:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
+---
+# The SPYI external reference (quick-spyi-index) is a static quickstart
+# workload, not a perp-mark Deployment. Admit market-data egress to it for both
+# the reader and history writer; other egress rules remain unchanged.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quickstart-marketdata-spyi-mark
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-marketdata
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-spyi-index
+      ports:
+        - protocol: TCP
+          port: 24830
 
