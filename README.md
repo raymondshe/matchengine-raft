@@ -499,6 +499,14 @@ replenishment, the grid observer and private-stream grid frames remain in progre
 [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and
 [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
 
+<p align="center"><strong>🧮 Grid trading architecture</strong></p>
+
+<p align="center">
+  <a href="./docs/grid/grid-trading-architecture.html"><img src="./docs/grid/grid-trading-architecture.svg" alt="Grid trading service architecture: native grid API and terminal to stateless order-system BFF, three product-ledger cells owning strategy accounts or positions, grid state and outbox, existing dispatchers, engines and ingestors running atomic fill settlement through shared grid-core, grid-observer reading public market data and submitting evidence-bearing decisions, and the control plane extending existing product release trains" width="1000"></a>
+</p>
+
+<p align="center"><em>Product-ledger-native grid architecture (Option C): each product ledger owns strategy sub-accounts, grid state, child intents and the atomic fill hook through shared deterministic <code>grid-core</code>; existing dispatchers and ingestors remain the only engine path, <code>grid-observer</code> submits evidence-bearing decisions, and the control plane extends existing product release trains. Target design: the spot ledger/BFF/terminal MVP is live; perp/delivery adapters and <code>grid-observer</code> remain in progress. 🖼️ <a href="./docs/grid/grid-trading-architecture.html">Open the interactive diagram</a> · <a href="./docs/grid/GRID_TRADING_ARCHITECTURE.md">Architecture design</a>.</em></p>
+
 ![Live OrbStack Spot Grid terminal with GBP/USD range chart, spot-grid create ticket and active grid portfolio](./docs/grid/trading-terminal-grid.png)
 
 *The live OrbStack Spot Grid workspace: `/md/klines` 5m chart with grid/TP/SL overlays, the

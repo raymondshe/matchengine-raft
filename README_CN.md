@@ -440,6 +440,14 @@ maker/taker 手续费。
 [架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和
 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md)。
 
+<p align="center"><strong>🧮 网格交易架构</strong></p>
+
+<p align="center">
+  <a href="./docs/grid/grid-trading-architecture.html"><img src="./docs/grid/grid-trading-architecture.svg" alt="网格交易服务架构：原生网格 API 与终端连接无状态下单 BFF，三个产品账本 cell 各自拥有策略子账户或仓位、网格状态与 outbox，现有 dispatcher、撮合引擎与 ingestor 通过共享 grid-core 完成原子成交结算，grid-observer 读取公开行情并提交带证据的决策，控制平面复用现有产品 release train" width="1000"></a>
+</p>
+
+<p align="center"><em>产品账本原生网格架构（方案 C）：每个产品账本拥有策略子账户、网格状态、子订单 intent 与通过共享确定性 <code>grid-core</code> 完成的原子成交回调；现有 dispatcher/ingestor 仍是唯一引擎路径，<code>grid-observer</code> 提交带证据的决策，控制平面复用现有产品 release train。目标架构：现货账本/BFF/终端 MVP 已上线，永续/交割适配器与 <code>grid-observer</code> 仍在实现中。🖼️ <a href="./docs/grid/grid-trading-architecture.html">打开交互图</a> · <a href="./docs/grid/GRID_TRADING_ARCHITECTURE.md">架构设计</a>。</em></p>
+
 ![实时 OrbStack Spot Grid 终端：GBP/USD 区间图表、现货网格创建票据和运行中的网格组合](./docs/grid/trading-terminal-grid.png)
 
 *实时 OrbStack Spot Grid 工作区：`/md/klines` 5m K 线与网格/TP/SL 覆盖、现货网格创建票据，以及
