@@ -1,9 +1,9 @@
 # 🖥️ Trading terminal
 
-> **Shared UI:** one SPA with **Spots / Perpetuals / Delivery / Options / Wallet** pages for the
-> [services](../README.md#three-services-one-platform).
+> **Shared UI:** one SPA with **Spots / Perpetuals / Delivery / Options / Grid / Wallet** pages for
+> the [services](../README.md#three-services-one-platform).
 
-A Binance-style spot, perpetual, **inverse delivery futures** and options trading terminal for the
+An exchange-style spot, perpetual, **inverse delivery futures** and options trading terminal for the
 matchengine fleet: order book, trade tape, candlestick chart, order ticket,
 ledger wallet, collateral bridge, chain-first option workspace and positions
 panels, deployed to the OrbStack cluster as a static React SPA behind nginx.
@@ -137,7 +137,7 @@ ledger/pricer) and shares only their wire contracts:
 
 | Concern | Backend | Contract |
 | --- | --- | --- |
-| Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info` and `GET /ready` remain service/ops and discovery endpoints and are not polled by the SPA |
+| Market data | `market_data_system` (global terminal service) | Exchange-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info` and `GET /ready` remain service/ops and discovery endpoints and are not polled by the SPA |
 | Order entry | `order_system` BFF | `GET /api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo`, `/eapi/v1/exchangeInfo`, `/delivery/v1/contracts` for public discovery; `GET /api/v3/openOrders` / `/fapi/v1/openOrders`, `/api/v1/perp/account`, `/api/v1/wallet/transfers` for scoped reads/reconciliation; `POST /api/v1/orders`, `/api/v1/orders/cancel`, `/api/v1/orders/amend`, `/api/v1/perp/conditional`, `/api/v1/wallet/transfer`, `/api/v1/freeze` — every POST carries `X-Demo-Action: submit` |
 | Spot/perp private data | `order_system` BFF | `/api/v1/private/stream?target=…&user_id=…` multiplexes `assets`, match `events` and normalized frames on one socket (the wallet reuses it for pushed perp + shared spot balances and `ACCOUNT_UPDATE` position/risk); `/api/v1/private/assets` remains the standalone balance push route; `/api/v1/assets` and `/api/v1/events` remain REST fallbacks |
 | Options | `order_system` BFF + `options-pricer` | `GET /options/v1/contract`, `/chain`, `/mark`, `/state`, `/orders`, `/overview`, `/margin/quote`; `POST /options/v1/orders`; `DELETE /options/v1/orders/{id}`; private `/private/stream`; public `/eapi/v1/depth`, `/trades`, `/klines` |
@@ -228,7 +228,7 @@ reinvented:
   `marketHours` (for example SPYI/USD), a session strip below the header shows the current market
   status, regular session hours, next open/close countdown, and a holiday/early-close calendar, while
   a closed session disables the ticket with the next-open banner. `MarketFeedProvider` loads the
-  three Binance-style `exchangeInfo` discovery documents once (and on tab visibility, at the next
+  three exchange-style `exchangeInfo` discovery documents once (and on tab visibility, at the next
   market-hours boundary, or after a `target_closed` rejection) and shares targets plus feed symbols
   with `useDesk`; there is no periodic `/md/info`, `/md/ready` or a target-phase endpoint poll. Live per-symbol readiness comes
   from the public `/md/ws` `status` frame (and requires a depth snapshot when no status frame is
@@ -237,7 +237,7 @@ reinvented:
   close-only” banner, and `target_closed` rejections refresh the catalog and show humanized copy
   (`src/lib/marketPhase.ts`, `src/lib/deskErrors.ts`).
 
-The terminal uses the Binance trade-page layout (book+tape left, chart over
+The terminal uses the standard exchange trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
 on the spread, amend via a form, and the ledger-backed wallet strip and ticket
 `Max` described below. Order-book snapshots carry up to 20 levels per side
@@ -301,12 +301,12 @@ target the BFF aggregates every spot-ledger asset code advertised by the target 
 selected pair plus bridge collateral advertised by perp/options targets, for example USDT and USD —
 so the Wallet spot card shows the full spot account instead of only one pair. `enforced` stays
 false for a symbol without `ledgerAddr`, so the ticket says `ledger off` and does not offer `Max`;
-the wallet balances are still real ledger accounts. Rows are Binance-style
+the wallet balances are still real ledger accounts. Rows are exchange-style
 `Total / Free / Locked` (`free` = ledger available, `locked` = held for orders). Transfer surfaces
 validate against the exact source balance, floor Max to asset precision, map technical leg states
 and plain-text 4xx errors, and show filterable/paginated history with CSV export.
 
-The ticket adds the Binance `Avbl` line for the asset the order spends (quote
+The ticket adds the `Avbl` line for the asset the order spends (quote
 for a buy, base for a sell) and a `Max` button. `Max` floors to the symbol's
 `base_lot` for base-volume orders (and to the quote asset precision for
 quote-volume orders), so the value always passes the engine's tick/lot check.
@@ -318,7 +318,7 @@ shows the selected pair plus the enforced pair while the ticket shows
 
 ### Perpetual mode
 
-A Binance-style contract strip above the chart consumes
+An exchange-style contract strip above the chart consumes
 `<symbol>@markPrice@1s` from the market-data service and the 5-minute klines
 from `/md/klines`: **Mark Price**, **Index Price**, funding rate with a live
 countdown to `T`, **24h Change**, **24h High/Low**, **24h USDT volume** and
@@ -331,7 +331,7 @@ liquidation price with a reduce-only **Close**. The values are public
 stream/history data; the terminal never calls the private `perp-mark` HTTP
 API. The mark/index feed reaches the market-data service over NATS
 (`<prefix>.mark.<instrument>`, with the mark HTTP API only as its fallback),
-and the same service projects Binance-shaped `/md/fapi/v1/premiumIndex`,
+and the same service projects exchange-shaped `/md/fapi/v1/premiumIndex`,
 `/md/fapi/v1/markPriceKlines` and `/md/fapi/v1/indexPriceKlines` from the
 durable TDengine tick history. The strip appears only for a perpetual target.
 
@@ -521,6 +521,23 @@ terminal image must be rebuilt because nginx proxies `/options/v1/*`, `/eapi/v1/
 `/md/ws`, `/api/v1/private/stream` and `/private/stream`; `/mdopt/*` is only an optional
 options-cell fallback, not a second global feed.
 
+### Grid mode
+
+The Spot Grid workspace (`?view=grid`) is the fifth product terminal. It follows the standard spot
+grid bot layout: a market hero and target selector, a 5m `/md/klines` chart with the configured
+price band, arithmetic grid levels and TP/SL lines (falling back to a ladder preview when history
+is unavailable), and a numbered create ticket for **Price Range**, **Number of Grids** (with
+slider and arithmetic badge), **Order Size**, optional TP/SL/range exit, indicative profit/grid
+and per-grid notional. **My Grids** filters All/Live/History, visualises each strategy's range and
+working children, exposes pause/resume/stop/close actions, and expands into balance and live
+add/take transfer controls. The terminal reuses the shared `lightweight-charts` stack, price
+formatting and time-axis helpers used by the spot/perp/options pages.
+
+![Live OrbStack Spot Grid terminal with GBP/USD range chart, spot-grid create ticket and active grid portfolio](../docs/grid/trading-terminal-grid.png)
+
+*The live OrbStack quickstart Grid workspace for GBP/USD: grid-level chart overlay, create ticket
+and the active strategy in **My Grids**.*
+
 ### Chart data path
 
 The engine's feed publishes a live kline bar on the first fill in a window and
@@ -570,10 +587,10 @@ loaded yet, exchangeInfo supplies additive `price_decimals`/`price_tick` and
 On a terminal subscription the market-data service replays its last 50 cached
 prints (oldest first) before the live `trade` stream, so switching to a quiet
 symbol shows a populated tape immediately. Replayed frames carry
-`"snapshot": true`, are deduplicated by the stable Binance trade id `t`, and
+`"snapshot": true`, are deduplicated by the stable trade id `t`, and
 are not folded into `BarStore` once history has seeded the chart; before that
 (or when history is unavailable) they still seed the derived bars. The fast
-single-symbol stream remains live-only, matching Binance's `<symbol>@trade`.
+single-symbol stream remains live-only, matching the standard `<symbol>@trade` stream.
 
 ## 💻 Development
 
@@ -637,7 +654,7 @@ terminal with `kubectl`; do not apply it while a `TradingTerminal` CR is active,
   Options open orders live on the options page, which reads
   `/options/v1/overview` and has no Freeze column; the terminal never reads
   the internal demo state view.
-- Symbols/targets: the terminal loads the three Binance-style `exchangeInfo` documents plus
+- Symbols/targets: the terminal loads the three exchange-style `exchangeInfo` documents plus
   `/delivery/v1/contracts` (with the shared catalog refreshed on tab visibility) and pairs each
   with the public order-desk target of the same id; it never reads the internal BFF backends
   catalog. A target whose engine is stopped shows the desk's transport error in the warning banner.

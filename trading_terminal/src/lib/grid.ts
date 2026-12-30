@@ -5,7 +5,13 @@
 // from the replicated symbol config; validation below uses those rules with
 // exact BigInt decimal checks rather than `Number`.
 
-import { compareDecimalStrings, decimalParts, isMultipleOfStep } from "./decimal";
+import {
+  compareDecimalStrings,
+  decimalParts,
+  isMultipleOfStep,
+  multiplyDecimalStrings,
+} from "./decimal";
+import type { Bar } from "./bars";
 
 export interface GridFunds {
   asset: string;
@@ -113,6 +119,186 @@ export const GRID_MAX_GRID_COUNT = 200;
 
 export type GridAction = "pause" | "resume" | "stop" | "close";
 export type GridFundsDirection = "add" | "take";
+
+export interface GridBandPreview {
+  lower: number;
+  upper: number;
+  reference: number | null;
+  levels: number[];
+  interval: number;
+  stepPercent: number | null;
+  perGridNotional: string | null;
+  profitPerGridQuote: number | null;
+}
+
+export interface GridMarketStats {
+  lastPrice: number | null;
+  changePct: number | null;
+  high: number | null;
+  low: number | null;
+  volumeBase: number | null;
+  volumeQuote: number | null;
+}
+
+export interface GridMarketSnapshot {
+  bars: Bar[];
+  stats: GridMarketStats;
+}
+
+export const EMPTY_GRID_MARKET: GridMarketSnapshot = {
+  bars: [],
+  stats: { lastPrice: null, changePct: null, high: null, low: null, volumeBase: null, volumeQuote: null },
+};
+
+function finitePositive(value: string): number | null {
+  const parsed = Number(value.trim());
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Indicative arithmetic ladder preview for the create form and the chart
+ * overlay. All validation remains authoritative on the server / exact rules;
+ * this only drives display spacing and the visual band.
+ */
+export function gridValuesPreview(
+  lowerPrice: string,
+  upperPrice: string,
+  gridCount: number,
+  referencePrice: string | null = null,
+  quantityPerGrid = "",
+): GridBandPreview | null {
+  const lower = finitePositive(lowerPrice);
+  const upper = finitePositive(upperPrice);
+  if (lower === null || upper === null || upper <= lower) return null;
+  if (!Number.isInteger(gridCount) || gridCount < 1 || gridCount > GRID_MAX_GRID_COUNT) return null;
+  const reference = referencePrice ? finitePositive(referencePrice) : null;
+  const interval = (upper - lower) / (gridCount + 1);
+  const levels: number[] = [];
+  for (let i = 1; i <= gridCount; i += 1) {
+    levels.push(lower + ((upper - lower) * i) / (gridCount + 1));
+  }
+  const quantityText = quantityPerGrid.trim();
+  const referenceText = referencePrice?.trim() ?? "";
+  const perGridNotional =
+    quantityText && referenceText && decimalParts(quantityText) && decimalParts(referenceText)
+      ? multiplyDecimalStrings(quantityText, referenceText)
+      : null;
+  const quantity = finitePositive(quantityText) ?? null;
+  let profitPerGridQuote: number | null = null;
+  if (reference !== null && quantity !== null) {
+    // Indicative estimate using the ledger's 2 bps spot fee buffer.
+    profitPerGridQuote = interval * quantity - reference * quantity * 0.0002;
+  }
+  return {
+    lower,
+    upper,
+    reference,
+    levels,
+    interval,
+    stepPercent: reference !== null ? (interval / reference) * 100 : null,
+    perGridNotional,
+    profitPerGridQuote,
+  };
+}
+
+/** Preview for the current create form values. */
+export function gridBandPreview(form: GridFormValues): GridBandPreview | null {
+  const count = Number(form.gridCount.trim());
+  return gridValuesPreview(
+    form.lowerPrice,
+    form.upperPrice,
+    count,
+    form.referencePrice,
+    form.quantityPerGrid,
+  );
+}
+
+/** Horizontal position (0-100%) of a price inside a band for the range marker. */
+export function gridRangePercent(value: number, lower: number, upper: number): number {
+  if (![value, lower, upper].every(Number.isFinite) || upper <= lower) return 50;
+  const pct = ((value - lower) / (upper - lower)) * 100;
+  return Math.min(100, Math.max(0, pct));
+}
+
+/** Fixed-decimal preview price with thousands separators. */
+export function formatGridPrice(value: number, decimals: number): string {
+  if (!Number.isFinite(value)) return "—";
+  const digits = Math.max(0, Math.min(18, Math.trunc(decimals)));
+  const fixed = value.toFixed(digits);
+  const negative = fixed.startsWith("-");
+  const body = negative ? fixed.slice(1) : fixed;
+  const [whole, ...rest] = body.split(".");
+  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${negative ? "-" : ""}${grouped}${rest.length ? `.${rest.join(".")}` : ""}`;
+}
+
+/** Parse market-data `/md/klines` rows into chart bars and 24h stats. */
+export function parseGridKlines(rows: unknown): GridMarketSnapshot {
+  if (!Array.isArray(rows) || rows.length === 0) return EMPTY_GRID_MARKET;
+  const bars: Bar[] = [];
+  let open: number | null = null;
+  let close: number | null = null;
+  let high = Number.NEGATIVE_INFINITY;
+  let low = Number.POSITIVE_INFINITY;
+  let volumeBase = 0;
+  let volumeQuote = 0;
+  let hasVolumeBase = false;
+  let hasVolumeQuote = false;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const openMs = Number(row[0]);
+    const values = [row[1], row[2], row[3], row[4]].map(Number);
+    if (
+      !Number.isFinite(openMs) ||
+      openMs <= 0 ||
+      !values.every((value) => Number.isFinite(value) && value > 0)
+    ) {
+      continue;
+    }
+    const [rowOpen, rowHigh, rowLow, rowClose] = values as [number, number, number, number];
+    const volume = Number(row[5]);
+    const quoteVolume = row.length > 7 ? Number(row[7]) : Number.NaN;
+    bars.push({
+      time: Math.floor(openMs / 1_000),
+      open: rowOpen,
+      high: rowHigh,
+      low: rowLow,
+      close: rowClose,
+      volume: Number.isFinite(volume) && volume > 0 ? volume : 0,
+      closed: String(row[11] ?? "") === "1",
+    });
+    open ??= rowOpen;
+    close = rowClose;
+    high = Math.max(high, rowHigh);
+    low = Math.min(low, rowLow);
+    if (Number.isFinite(volume) && volume > 0) {
+      volumeBase += volume;
+      hasVolumeBase = true;
+    }
+    if (Number.isFinite(quoteVolume) && quoteVolume > 0) {
+      volumeQuote += quoteVolume;
+      hasVolumeQuote = true;
+    }
+  }
+  if (bars.length === 0 || open === null || close === null) return EMPTY_GRID_MARKET;
+  bars.sort((left, right) => left.time - right.time);
+  return {
+    bars,
+    stats: {
+      lastPrice: close,
+      changePct: open > 0 ? ((close - open) / open) * 100 : null,
+      high: Number.isFinite(high) ? high : null,
+      low: Number.isFinite(low) ? low : null,
+      volumeBase: hasVolumeBase ? volumeBase : null,
+      volumeQuote: hasVolumeQuote ? volumeQuote : null,
+    },
+  };
+}
+
+/** Whether a grid belongs in the live list (has working or resumable state). */
+export function gridIsLiveStatus(status: string): boolean {
+  return status === "active" || status === "armed" || status === "paused" || status === "stopping";
+}
 
 export interface GridCreateBody {
   target: string;

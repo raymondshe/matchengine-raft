@@ -41,7 +41,7 @@ Matchengine Raft 是一个用 Rust 编写的**通用撮合、账本与清算基�
 
 **本页导航：** ☁️ [云原生设计](#云原生设计) · 🚚 [交割合约](#交割合约) ·
 📈 [期权](#期权服务) · ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) ·
-🧮 [网格交易——设计与实现中](#five-product-services-one-platform) ·
+🧮 [网格交易——设计与实现中](#网格交易服务) ·
 🧱 [共享平台](#所有服务共用的基础) · 🏗️ [架构](#架构) · 🚀 [快速开始](#快速开始) ·
 📊 [性能](#性能) · 📚 [文档与测试](#文档与测试) ·
 ⚖️ [项目定位与合规](#scope-and-compliance)。
@@ -96,7 +96,7 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
 | **核心账本** | [`delivery_ledger/`](./delivery_ledger/README.md) — 独立 OpenRaft group，wire **v1**、snapshot **v1**（`MRDLVSNAP`） | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire **v3**、snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v9** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v11** | [`grid-core/`](./grid-core/README.md) 纯状态机 + [`ledger/`](./ledger/README.md) 策略子账户与网格命令（wire **v8**、snapshot **v11**） |
 | **下单链路** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → 反向仓位 | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → 现货账本策略子账户与子订单 intent → dispatcher → engine（post-only 阶梯）；成交回补钩子待接入 |
 | **风险模型** | 逐仓币本位保证金、无 funding、mark 触发强平/ADL、close-only 截止、到期窗口结算与保险/短缺 | 压力 IM/MM、5×/8× 卖方上限、close-only 与强制平仓 | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 独立策略账户、base/quote 资金包络、确定性 `required_reserve`/`takeable`、标的 tick/lot 规则、复制策略与 kill switch |
-| **特色能力** | 当季 + 次季带日期选择器、30 分钟指数均值结算、现货↔交割币本位桥、worker supervisor、`DeliveryLedgerService` cell | Chain-first 终端、500 档窗口化链、每日到期轮换、Binance 兼容 API | Mark 触发 TP/SL、多场所 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 确定性 `grid-core`、`AccountOwner::Strategy` 子账户、`/api/v1/grids` 路由、Spot Grid 终端（`?view=grid`）、GBP/USD 与 SPYI/USD 实盘标的；详见 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
+| **特色能力** | 当季 + 次季带日期选择器、30 分钟指数均值结算、现货↔交割币本位桥、worker supervisor、`DeliveryLedgerService` cell | Chain-first 终端、500 档窗口化链、每日到期轮换、兼容 API | Mark 触发 TP/SL、多场所 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 确定性 `grid-core`、`AccountOwner::Strategy` 子账户、`/api/v1/grids` 路由、Spot Grid 终端（`?view=grid`）、GBP/USD 与 SPYI/USD 实盘标的；详见 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
 | **快速体验** | `./scripts/quickstart-orbstack.sh` → `/?view=delivery` | `./scripts/quickstart-orbstack.sh` | `./scripts/demo-perp-mvp.sh` | `./scripts/demo-local-mvp.sh --terminal` | OrbStack 实验室 `/?view=grid` · `./scripts/demo-spot-grid.sh` |
 
 **流动性：** [liquidity-rs](https://github.com/raymondshe/liquidity-rs) 是本交易所的流动性方案，
@@ -105,7 +105,7 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
 <a name="交割合约"></a><a name="交割合约下一优先产品"></a>
 ## 🚚 交割合约——反向 COIN-M 季度合约
 
-交割合约 V1 已在 OrbStack 实验室**端到端实现**：参考 Binance COIN-M 的带到期日、现金交割、反向
+交割合约 V1 已在 OrbStack 实验室**端到端实现**：参考 COIN-M 的带到期日、现金交割、反向
 （币本位保证金）季度合约，运行 BTC/USD 与 ETH/USD 当季 + 次季合约（`BTCUSD_QUARTER`、
 `BTCUSD_NEXT_QUARTER`、`ETHUSD_QUARTER`、`ETHUSD_NEXT_QUARTER`）并显示到期日。保证金、手续费、
 盈亏均以标的币计价结算；无 funding；到期日为 3/6/9/12 月最后一个周五 08:00 UTC；到期前 10 分钟
@@ -124,7 +124,7 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
   worker 二进制。`delivery-dispatcher` 是唯一引擎写入者；`delivery-ingestor` 按序应用成交；
   `delivery-bridge` 在现货托管账户与交割账户间搬移 base coin；`delivery-expiry` 驱动截止/停机/
   结算；`delivery-liquidator` 提交反向 mark 强平提案并在 `ExpiryHalt` 停止；`delivery-mark` 发布
-  index/mark 与滚动结算窗口（V1 `--live` mark 等于 Binance 现货指数，实时抓取失败时发布不健康
+  index/mark 与滚动结算窗口（V1 `--live` mark 等于现货指数，实时抓取失败时发布不健康
   mark 且不写 checkpoint；`mockIndex` 仅用于离线模式；basis 字段为 0）。
 - **控制平面** — manager/operator 管理 `DeliveryLedgerService` cell：校验合约与现货路由，渲染 Raft
   StatefulSet、API/headless/mark Service、bootstrap 与 worker ConfigMap、PDB、NetworkPolicy 以及每个
@@ -162,7 +162,7 @@ QQQ/USD 压力 checkpoint，发布 NATS mark/IV/Greeks 视图并提供有界的 
 `/v1/surface` 读模型。
 
 期权 BFF 在 [`order_system/`](./order_system/README.md) 中增加 ledger-only 期权 target、
-原生 `/options/v1` 账户/持仓/保证金/链/订单读接口，以及带签名的 `/eapi/v1` Binance 兼容 REST
+原生 `/options/v1` 账户/持仓/保证金/链/订单读接口，以及带签名的 `/eapi/v1` 兼容 REST
 子集。`options-expiry` 与 `options-risk` 负责确定性到期结算和带保险/短缺瀑布的健康触发强平；
 risk 与 expiry 作为一个 `options-worker-supervisor` pod 的批处理子进程运行，每个 cell 一套，
 因此新增行权价或日期只需替换受影响的配置与 worker。每个合约缓存 30 秒的 replicated spec，并在
@@ -211,7 +211,7 @@ supervisor shard 物化与退役。以下预测是方向性的，并在 [`TODO.m
 [架构与 V1 设计 →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
 [实时合约 billboard（read model）→](./docs/CONTRACT_BILLBOARD.md) ·
 [交易 UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
-[Binance 兼容 API →](./docs/options/OPTIONS_BINANCE_API.md) ·
+[兼容 API →](./docs/API_REFERENCE.md) ·
 [保证金与卖方杠杆 →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
 [期权调研摘要与决策 O1–O12 →](./docs/options/OPTIONS_SYSTEM_SURVEY.md)
 
@@ -289,7 +289,7 @@ group** 中，因此永续流量、快照、wire 升级和故障不会影响现�
 
 ### Mark、funding 与强平
 
-- **Mark（`perp-mark`）。** 聚合 Binance、OKX、Bybit、Gate.io 的实时报价（或规范化文件/mock），
+- **Mark（`perp-mark`）。** 聚合 OKX、Bybit、Gate.io 等主流场所的实时报价（或规范化文件/mock），
   执行来源 quorum、离群、新鲜度和偏离保护，计算三源 `median(P1, P2, P3)`，并叠加 basis EMA、
   funding-time basis 和合约参考价。它通过 Core NATS 发布 `<prefix>.mark.<instrument>` 并提供
   `GET /v1/mark/{id}`；行情服务将其转换为公开 `markPrice` 流。发布、mark 触发/checkpoint worker
@@ -428,6 +428,23 @@ maker/taker 手续费。
 [`ledger/README.md`](./ledger/README.md)，手续费、恢复、扩展和设计说明见
 [现货文档](./docs/spot/README.md)。
 
+<a name="网格交易服务"></a>
+## 🧮 网格交易服务
+
+网格交易是当前活跃的**产品线**，构建在现货账本的策略子账户与纯确定性的
+[`grid-core/`](./grid-core/README.md) 状态机之上。BFF `/api/v1/grids` 路由和 Spot Grid 终端工作区
+（`?view=grid`）已在现有现货标的（GBP/USD、SPYI/USD）上线：终端采用主流现货网格工作流，提供
+实时 5m K 线与网格价位覆盖、带指示性收益/单格下单量预览的分步创建票据，以及可筛选的 **My Grids**
+策略组合、生命周期操作和运行中追加/提取资金。成交驱动补单、网格 observer 和私有流网格推送仍在
+实现中；详见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、
+[架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和
+[实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md)。
+
+![实时 OrbStack Spot Grid 终端：GBP/USD 区间图表、现货网格创建票据和运行中的网格组合](./docs/grid/trading-terminal-grid.png)
+
+*实时 OrbStack Spot Grid 工作区：`/md/klines` 5m K 线与网格/TP/SL 覆盖、现货网格创建票据，以及
+**My Grids** 中运行中的 GBP/USD 策略。*
+
 <a name="所有服务共用的基础"></a>
 ## 🧱 所有服务共用的基础
 
@@ -437,9 +454,9 @@ maker/taker 手续费。
 | 组件 | 提供的能力 | 使用方 | README |
 |---|---|---|---|
 | [`match_engine/`](./match_engine/README.md) | 确定性价格-时间订单簿、完整订单类型、18 位定点、Raft/WAL/快照、复制事件和行情 tap | 全部四套——每个服务每个 symbol 一个引擎 group | [引擎](./match_engine/README.md) |
-| [`market_data_system/`](./market_data_system/README.md) | Aeron/NATS/JSONL 消费、Binance 风格 WebSocket、TDengine 历史 K 线和公开 `markPrice` 流 | 全部四套——现货/期权订单簿与成交、永续和交割 mark/index | [行情](./market_data_system/README.md) |
-| [`order_system/`](./order_system/README.md) | 无状态下单 BFF/WebUI，现货、永续、期权和交割 target、钱包桥、仓位、原生 `/delivery/v1` 读接口和借用的 Binance 风格 REST 子集 | 全部四套 | [下单台](./order_system/README.md) |
-| [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance 风格终端，Spots/Perpetuals/Delivery/Options/Wallet 页面、一个公共 + 一个私有 socket、交割合约信息条、chain-first 期权页、K 线、仓位和条件单 | 全部四套 | [终端](./trading_terminal/README.md) |
+| [`market_data_system/`](./market_data_system/README.md) | Aeron/NATS/JSONL 消费、交易所风格 WebSocket、TDengine 历史 K 线和公开 `markPrice` 流 | 全部四套——现货/期权订单簿与成交、永续和交割 mark/index | [行情](./market_data_system/README.md) |
+| [`order_system/`](./order_system/README.md) | 无状态下单 BFF/WebUI，现货、永续、期权和交割 target、钱包桥、仓位、原生 `/delivery/v1` 读接口和借用的 交易所风格 REST 子集 | 全部四套 | [下单台](./order_system/README.md) |
+| [`trading_terminal/`](./trading_terminal/README.md) | React/TS 交易所风格终端，Spots/Perpetuals/Delivery/Options/Wallet 页面、一个公共 + 一个私有 socket、交割合约信息条、chain-first 期权页、K 线、仓位和条件单 | 全部四套 | [终端](./trading_terminal/README.md) |
 | [`liquidity-rs`](https://github.com/raymondshe/liquidity-rs) | 现货、永续和期权市场的流动性方案 | 现货、永续、期权 | [流动性](https://github.com/raymondshe/liquidity-rs#readme) |
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRD、Lease 选举 operator、渲染/滚动、`LedgerService`、`PerpLedgerService`、`OptionLedgerService`、`DeliveryLedgerService`、行情、下单系统、终端和签名备份 | 全部四套 | [控制平面](./k8s_control_plane/README.md) |
 | [`match_engine::store`](./docs/STORAGE.md) | 分段 WAL、原子快照、恢复和带服务状态 digest 的可移植备份/校验/恢复 bundle | 引擎和全部四个账本服务（备份 kind 当前覆盖现货/永续/期权） | [存储](./docs/zh-CN/STORAGE.md) · [备份演练](./docs/RAFT_BACKUP_RESTORE.md) |
@@ -468,7 +485,7 @@ maker/taker 手续费。
   二进制 wire（v7），带严格参考解码器。
 - **传输**：feature-gated Aeron（流 2001–2007 加 stream-2010 快照请求）和直接 NATS；独立服务也接受
   JSONL 回放。
-- **Binance 风格 WebSocket**：`<symbol>@bookTicker`、`@trade`、`@depth`、`@kline_*`、
+- **交易所风格 WebSocket**：`<symbol>@bookTicker`、`@trade`、`@depth`、`@kline_*`、
   `@markPrice` 和 status 流；实时 `UNSUBSCRIBE`/`SUBSCRIBE`、conflation、连接/订阅/字节预算和
   4,096 客户端 fan-out 验证。期权市场使用 `/market` 与 `/public` 别名，以及
   [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md) 记录的私有 listen-key
@@ -486,7 +503,7 @@ BFF 无状态并服务所有用户：target 列表描述每个引擎/symbol，�
 `PlacePerpIntent` 预留保证金；交割 target 通过 `PlaceDeliveryIntent` 预留币本位抵押品，并执行
 合约状态与 mark 健康/新鲜度/价格带门禁。一秒 target 缓存保护引擎免受每客户端轮询，终端从行情
 WebSocket 读取订单簿和成交。React 终端是同一个 SPA 的 **Spots / Perpetuals / Delivery / Options /
-Wallet** 页面，包含 Binance 风格订单簿、K 线、下单票据、钱包转账、Positions/条件单页、带到期日的
+Wallet** 页面，包含交易所风格订单簿、K 线、下单票据、钱包转账、Positions/条件单页、带到期日的
 交割合约工作区和 chain-first 期权工作区。下单经 BFF，浏览器绝不调用引擎 `/write`。
 
 终端同时只保留一个公共 `/md/ws`（可选的 `/mdopt/ws` 期权 cell 回退是唯一例外）和一个私有 socket。
@@ -597,7 +614,7 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 - 现货、永续、交割（每个抵押币一个 cell）和期权各一个投票者的账本，每个引擎 shard 三个小投票者；
 - 一个 NATS 行情服务、一个下单 BFF 和一个交易终端，通过 ingress-nginx 控制器与受管 Docker 前门
   发布到本机回环端口 8080/8099/18081；
-- 实时外部永续 mark（Binance + Bybit + Gate）、交割 mark（Binance 现货指数，实时失败保持不健康且不发布 `mockIndex`）、
+- 实时外部永续 mark（多场所：Bybit + Gate 等）、交割 mark（现货指数，实时失败保持不健康且不发布 `mockIndex`）、
   QQQ/USD 指数（Yahoo，CNBC 兜底）和 SPYI/USD mark（Yahoo、CNBC、Nasdaq；`spyiusd@markPrice@1s`），以及
   永续 funding/liquidation worker 和按 cell 管理的交割 worker supervisor；
 - 单节点 TDengine 历史行情存储，终端可以加载历史 K 线；
@@ -824,7 +841,7 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 **共享平台**
 - [引擎 README](./match_engine/README_CN.md) — 构建/运行、引擎配置和内部结构。
 - [下单台](./order_system/README.md) — 共享现货/永续/期权/交割 BFF、钱包、反向交割经济学、REST 子集和 WebSocket 面。
-- [行情](./market_data_system/README.md) — Aeron/NATS/JSONL feed、Binance 风格流、历史和 `markPrice`。
+- [行情](./market_data_system/README.md) — Aeron/NATS/JSONL feed、交易所风格流、历史和 `markPrice`。
 - [交易终端](./trading_terminal/README.md) — 共享 React/TS 终端：现货/永续/交割/期权/网格/钱包、带到期日的交割合约、chain-first 期权 UX、Spot Grid 工作区和移动端布局。
 - [Kubernetes 控制平面](./k8s_control_plane/README.md) — CRD（含 `DeliveryLedgerService`）、operator、渲染/滚动、manager GUI/API、cell 和签名备份。
 - [产品 API 参考](./docs/API_REFERENCE.md) — Spot、Perpetual、Options、Delivery futures 和 Grid trading 的 BFF REST、共享公共行情 WebSocket、统一 desk 私有流和 options listen-key 私有流。

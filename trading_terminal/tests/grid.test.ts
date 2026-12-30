@@ -8,9 +8,15 @@ import {
   buildGridCreateBody,
   canRunGridAction,
   defaultsForTarget,
+  formatGridPrice,
+  gridBandPreview,
+  gridIsLiveStatus,
+  gridRangePercent,
   gridRules,
   gridStatusLabel,
   gridStatusTone,
+  gridValuesPreview,
+  parseGridKlines,
   validateGridForm,
   type GridFormValues,
   type GridTarget,
@@ -152,4 +158,68 @@ test("grid view resolves from URL and persisted storage aliases", () => {
   assert.equal(resolveInitialView("?view=grid", "/", null), "grid");
   assert.equal(resolveInitialView("?view=grids", "/", null), "grid");
   assert.equal(resolveInitialView("", "/", "grid"), "grid");
+});
+
+test("ladder preview builds arithmetic levels, interval, notional and indicative profit", () => {
+  const preview = gridBandPreview(form());
+  assert.ok(preview);
+  assert.equal(preview.levels.length, 8);
+  assert.ok(preview.levels.every((level, index) => index === 0 || level > preview.levels[index - 1]));
+  assert.ok(preview.interval > 0.0004 && preview.interval < 0.0005);
+  assert.equal(preview.perGridNotional, "9.997");
+  assert.ok(preview.profitPerGridQuote !== null && preview.profitPerGridQuote > 0);
+  assert.ok(preview.stepPercent !== null && preview.stepPercent > 0);
+  assert.equal(gridBandPreview(form({ gridCount: "0" })), null);
+  assert.equal(gridBandPreview(form({ lowerPrice: "1.30200", upperPrice: "1.29800" })), null);
+  assert.equal(
+    gridValuesPreview("50.00", "52.00", 4, "51.00", "2")?.levels.length,
+    4,
+  );
+  assert.equal(gridValuesPreview("50.00", "50.00", 4), null);
+});
+
+test("range markers clamp and format preview prices with exact decimals", () => {
+  assert.equal(gridRangePercent(130, 100, 200), 30);
+  assert.equal(gridRangePercent(50, 100, 200), 0);
+  assert.equal(gridRangePercent(250, 100, 200), 100);
+  assert.equal(gridRangePercent(150, 200, 100), 50);
+  assert.equal(formatGridPrice(1.3, 5), "1.30000");
+  assert.equal(formatGridPrice(12345.6789, 2), "12,345.68");
+  assert.equal(formatGridPrice(Number.NaN, 2), "—");
+});
+
+test("market kline parser drops zero-fill rows and computes 24h stats", () => {
+  const empty = parseGridKlines(null);
+  assert.equal(empty.bars.length, 0);
+  assert.equal(empty.stats.lastPrice, null);
+  const snapshot = parseGridKlines([
+    [1000, "0", "0", "0", "0", "0", 0, "0"],
+    [60000, "1.30000", "1.30100", "1.29900", "1.30050", "10", 1, "130.05", 1, "0", "0", "1"],
+    [120000, "1.30050", "1.30200", "1.30000", "1.30150", "5", 1, "65.075", 1, "0", "0", "0"],
+    ["bad"],
+  ]);
+  assert.equal(snapshot.bars.length, 2);
+  assert.deepEqual(
+    snapshot.bars.map((bar) => [bar.time, bar.open, bar.close, bar.closed]),
+    [
+      [60, 1.3, 1.3005, true],
+      [120, 1.3005, 1.3015, false],
+    ],
+  );
+  assert.equal(snapshot.stats.lastPrice, 1.3015);
+  assert.equal(snapshot.stats.high, 1.302);
+  assert.equal(snapshot.stats.low, 1.299);
+  assert.equal(snapshot.stats.changePct, ((1.3015 - 1.3) / 1.3) * 100);
+  assert.ok(snapshot.stats.volumeBase !== null && Math.abs(snapshot.stats.volumeBase - 15) < 1e-9);
+  assert.ok(snapshot.stats.volumeQuote !== null && Math.abs(snapshot.stats.volumeQuote - 195.125) < 1e-9);
+});
+
+test("live grid filter includes active, armed, paused and stopping states", () => {
+  assert.equal(gridIsLiveStatus("active"), true);
+  assert.equal(gridIsLiveStatus("armed"), true);
+  assert.equal(gridIsLiveStatus("paused"), true);
+  assert.equal(gridIsLiveStatus("stopping"), true);
+  assert.equal(gridIsLiveStatus("completed"), false);
+  assert.equal(gridIsLiveStatus("failed"), false);
+  assert.equal(gridIsLiveStatus("stopped"), false);
 });

@@ -2,6 +2,33 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-30 — #69g Grid terminal Binance-style redesign (first pass; remaining parity open as #69g/#69d).**
+  - **Priority evaluation:** after direct UX feedback against the Binance Spot Grid terminal, the
+    terminal redesign was elevated into the ranked queue as P1 **#69g** (rank 10), behind the
+    correctness gates #69b/#69c and ahead of the P2 Grid stream/control/assurance items.
+  - **Workspace redesign:** replaced the raw grid form/card stack in
+    `trading_terminal/src/components/grid/GridPage.tsx` with a Binance-style two-column workspace:
+    market hero and target selector, chart panel with pair/price/24h stats, numbered create
+    ticket (Price Range + Auto fill, Number of Grids with slider and arithmetic badge, Order Size,
+    collapsible Advanced TP/SL/range exit, sticky-style Create Grid action), filterable My Grids
+    portfolio with range visualisation and lifecycle actions, and expandable funds table +
+    add/take transfer controls.
+  - **Chart and preview reuse:** added `GridPriceChart.tsx` on the shared `lightweight-charts`
+    stack, reusing terminal price-format/time-axis helpers; it loads `/md/klines` 5m history,
+    focuses recent bars, overlays lower/upper/reference/grid/TP/SL price lines with autoscale, and
+    falls back to an exact-decimal ladder preview when history is unavailable. Added pure helpers
+    in `lib/grid.ts` for arithmetic ladder preview/indicative fee-buffered profit, exact notional,
+    range markers, kline parsing/24h stats and live status filtering, with unit tests.
+  - **Verification and rollout:** `npm run check`, `npm test` (grid suite expanded to 10 tests) and
+    `npm run build` pass; rebuilt `matchengine-trading-terminal:0.5.0` and rolled
+    `quick-terminal` through manager `POST /api/v1/trading-terminals/quick-terminal/upgrade`
+    (`Ready` 1/1), visually verified against the live OrbStack quickstart ledger/BFF and the
+    Binance reference tab. Captured the live GBP/USD workspace as
+    `docs/grid/trading-terminal-grid.png` and embedded it in `README.md`, `README_CN.md` and
+    `trading_terminal/README.md`. Remaining parity is tracked under #69g (interactive chart
+    ranges, per-strategy detail with orders/fills/PnL, transfer history, reusable bot widgets
+    across spot/perp/delivery) and #69d (WS-first grid updates).
+
 - **2026-12-30 — #69a Grid trading design and MVP foundation (complete; open follow-ups #69b–#69f).**
   - **Design records:** produced the Grid trading functional specification, architecture
     comparison (Option C — product-ledger-native strategy sub-accounts with pure deterministic

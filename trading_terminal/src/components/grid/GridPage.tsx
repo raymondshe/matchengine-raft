@@ -1,4 +1,4 @@
-// Spot grid MVP workspace.
+// Spot grid workspace, styled after the Binance spot-grid bot terminal.
 //
 // Grids run on existing spot targets (GBP/USD, SPYI/USD, ...). The BFF returns
 // the target's actual tick/lot rules and suggested band/reference derived from
@@ -8,28 +8,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   EMPTY_GRID_FORM,
+  EMPTY_GRID_MARKET,
+  GRID_MAX_GRID_COUNT,
   buildGridCreateBody,
   canRunGridAction,
   createGrid,
   defaultsForTarget,
+  formatGridPrice,
   getGrids,
+  gridBandPreview,
+  gridIsLiveStatus,
+  gridRangePercent,
   gridRules,
   gridStatusLabel,
   gridStatusTone,
+  gridValuesPreview,
+  parseGridKlines,
   runGridAction,
   setGridPolicy,
   transferGridFunds,
   validateGridForm,
   type GridAction,
+  type GridBandPreview,
   type GridFormValues,
   type GridFundsDirection,
   type GridListResponse,
+  type GridMarketSnapshot,
   type GridRules,
   type GridView,
 } from "../../lib/grid";
-import { formatAmount } from "../../lib/format";
+import { feedSymbolForTarget } from "../../lib/catalog";
+import { formatAmount, formatAmountCompact } from "../../lib/format";
 import { formatLocalDateTime } from "../../lib/time";
 import type { DeskTarget } from "../../lib/types";
+import { GridPriceChart, type GridChartLine } from "./GridPriceChart";
 
 interface Props {
   targets: DeskTarget[];
@@ -37,6 +49,8 @@ interface Props {
   catalogError?: string | null;
   userId: number;
 }
+
+type GridFilter = "all" | "live" | "history";
 
 function errorText(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -51,9 +65,87 @@ function statusClass(status: string): string {
   return "grid-pill";
 }
 
+function GridRangeFallback({
+  preview,
+  decimals,
+  quoteAsset,
+}: {
+  preview: GridBandPreview | null;
+  decimals: number;
+  quoteAsset: string;
+}) {
+  if (!preview) {
+    return (
+      <div className="grid-chart-placeholder">
+        <span className="grid-chart-placeholder-icon" aria-hidden="true">
+          ⠿
+        </span>
+        <strong>Grid preview</strong>
+        <span>Enter a valid lower and upper price to preview the ladder.</span>
+      </div>
+    );
+  }
+  const marker =
+    preview.reference !== null
+      ? gridRangePercent(preview.reference, preview.lower, preview.upper)
+      : null;
+  return (
+    <div
+      className="grid-range-fallback"
+      role="img"
+      aria-label={`Grid ladder from ${formatGridPrice(preview.lower, decimals)} to ${formatGridPrice(
+        preview.upper,
+        decimals,
+      )} with ${preview.levels.length} levels`}
+    >
+      <div className="grid-range-fallback-head">
+        <span>Price ladder</span>
+        <span>
+          {preview.levels.length} levels · {formatGridPrice(preview.interval, decimals)} step
+        </span>
+      </div>
+      <div className="grid-range-fallback-stage">
+        <div className="grid-range-fallback-axis">
+          <span>{formatGridPrice(preview.upper, decimals)}</span>
+          <span>{formatGridPrice(preview.lower, decimals)}</span>
+        </div>
+        <div className="grid-range-fallback-ladder">
+          <span className="grid-range-fallback-bound upper" />
+          <span className="grid-range-fallback-bound lower" />
+          {preview.levels.map((level, index) => {
+            const pct = gridRangePercent(level, preview.lower, preview.upper);
+            const below =
+              preview.reference !== null && level < preview.reference;
+            return (
+              <span
+                key={`${level}:${index}`}
+                className={`grid-range-fallback-rung ${below ? "buy" : "sell"}`}
+                style={{ bottom: `${pct}%` }}
+              />
+            );
+          })}
+          {marker !== null ? (
+            <span className="grid-range-fallback-ref" style={{ bottom: `${marker}%` }}>
+              <em>
+                Ref {preview.reference !== null ? formatGridPrice(preview.reference, decimals) : ""}
+              </em>
+            </span>
+          ) : null}
+        </div>
+      </div>
+      <div className="grid-range-fallback-foot">
+        <span className="buy">Buy rungs</span>
+        <span className="sell">Sell rungs</span>
+        <span>{quoteAsset} quotes</span>
+      </div>
+    </div>
+  );
+}
+
 function GridCard({
   grid,
   target,
+  priceDecimals,
   userId,
   busy,
   onChanged,
@@ -61,6 +153,7 @@ function GridCard({
 }: {
   grid: GridView;
   target: string;
+  priceDecimals: number;
   userId: number;
   busy: string | null;
   onChanged: () => Promise<void>;
@@ -72,6 +165,18 @@ function GridCard({
   const [amount, setAmount] = useState("");
   const [localBusy, setLocalBusy] = useState(false);
   const effectiveAsset = assets.includes(asset) ? asset : assets[0] ?? "";
+  const preview = gridValuesPreview(
+    grid.lower_price,
+    grid.upper_price,
+    grid.grid_count,
+    grid.reference_price,
+    grid.quantity_per_grid,
+  );
+  const referenceNumber = Number(grid.reference_price ?? "");
+  const referencePos =
+    preview && Number.isFinite(referenceNumber) && referenceNumber > 0
+      ? gridRangePercent(referenceNumber, preview.lower, preview.upper)
+      : null;
 
   const runAction = async (action: GridAction) => {
     setLocalBusy(true);
@@ -108,62 +213,88 @@ function GridCard({
   ];
 
   return (
-    <article className="grid-card" data-strategy-id={grid.strategy_id}>
-      <header className="grid-card-head">
-        <div>
-          <h3>
-            {grid.symbol} · {grid.mode} grid #{grid.strategy_id}
-          </h3>
-          <p className="muted small">
-            {grid.spacing} · {grid.grid_count} levels · {formatAmount(grid.quantity_per_grid)}{" "}
-            {grid.base_asset}/level · {formatAmount(grid.lower_price)} –{" "}
-            {formatAmount(grid.upper_price)} · ref{" "}
-            {grid.reference_price ? formatAmount(grid.reference_price) : "—"}
-          </p>
+    <article className="grid-bot-card" data-strategy-id={grid.strategy_id}>
+      <header className="grid-bot-head">
+        <div className="grid-bot-identity">
+          <span className="grid-asset-orb small" aria-hidden="true">
+            {grid.base_asset.slice(0, 1)}
+          </span>
+          <div>
+            <h3>{grid.symbol}</h3>
+            <p>
+              Spot Grid #{grid.strategy_id} · {grid.spacing} · rev {grid.revision}
+            </p>
+          </div>
         </div>
         <span className={statusClass(grid.status)}>
-          {gridStatusLabel(grid.status)} · rev {grid.revision}
+          <i aria-hidden="true" />
+          {gridStatusLabel(grid.status)}
         </span>
       </header>
 
-      <div className="grid-card-meta muted small">
-        <span>Working children: {grid.working_children}</span>
-        <span>
-          {grid.base_asset}/{grid.quote_asset}
-        </span>
+      <div className="grid-bot-band">
+        <div className="grid-bot-band-labels">
+          <span>{formatAmount(grid.lower_price)}</span>
+          <span>
+            Ref {grid.reference_price ? formatAmount(grid.reference_price) : "—"}
+          </span>
+          <span>{formatAmount(grid.upper_price)}</span>
+        </div>
+        <div className="grid-bot-band-track">
+          {preview
+            ? preview.levels.map((level, index) => (
+                <span
+                  key={`${level}:${index}`}
+                  className="grid-bot-rung"
+                  style={{ bottom: `${gridRangePercent(level, preview.lower, preview.upper)}%` }}
+                />
+              ))
+            : null}
+          {referencePos !== null ? (
+            <span className="grid-bot-ref" style={{ left: `${referencePos}%` }} />
+          ) : null}
+        </div>
+      </div>
+
+      <div className="grid-bot-metrics">
+        <div>
+          <span>Working orders</span>
+          <strong>{grid.working_children}</strong>
+        </div>
+        <div>
+          <span>Grids</span>
+          <strong>{grid.grid_count}</strong>
+        </div>
+        <div>
+          <span>Qty / grid</span>
+          <strong>
+            {formatAmount(grid.quantity_per_grid)} <small>{grid.base_asset}</small>
+          </strong>
+        </div>
+        <div>
+          <span>Interval</span>
+          <strong>
+            {preview ? formatGridPrice(preview.interval, priceDecimals) : "—"}
+          </strong>
+        </div>
+      </div>
+
+      <div className="grid-bot-chips">
         {grid.take_profit_price ? <span>TP {formatAmount(grid.take_profit_price)}</span> : null}
         {grid.stop_loss_price ? <span>SL {formatAmount(grid.stop_loss_price)}</span> : null}
+        {grid.range_action ? <span>Range exit: {grid.range_action}</span> : null}
         {grid.stop_reason ? <span>Reason: {grid.stop_reason}</span> : null}
         <span>Created {formatLocalDateTime(grid.created_ts_ms)}</span>
       </div>
 
-      <table className="grid-funds">
-        <thead>
-          <tr>
-            <th>Asset</th>
-            <th className="num">Available</th>
-            <th className="num">Held (children)</th>
-            <th className="num">Takeable</th>
-          </tr>
-        </thead>
-        <tbody>
-          {grid.funds.map((fund) => (
-            <tr key={fund.asset}>
-              <td>{fund.asset}</td>
-              <td className="num">{formatAmount(fund.available)}</td>
-              <td className="num">{formatAmount(fund.held)}</td>
-              <td className="num">{formatAmount(fund.takeable)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      <div className="grid-actions">
+      <div className="grid-bot-actions">
         {actions.map(({ action, label }) => (
           <button
             key={action}
             type="button"
-            className="chip-button"
+            className={`grid-action-btn ${
+              action === "stop" || action === "close" ? "danger" : ""
+            } ${action === "resume" ? "primary" : ""}`}
             disabled={localBusy || busy !== null || !canRunGridAction(grid.status, action)}
             onClick={() => void runAction(action)}
           >
@@ -172,42 +303,80 @@ function GridCard({
         ))}
       </div>
 
-      <div className="grid-transfer">
-        <select
-          value={direction}
-          onChange={(event) => setDirection(event.target.value as GridFundsDirection)}
-          aria-label="Funds direction"
-        >
-          <option value="add">Add funds</option>
-          <option value="take">Take funds</option>
-        </select>
-        <select
-          value={effectiveAsset}
-          onChange={(event) => setAsset(event.target.value)}
-          aria-label="Asset"
-        >
-          {assets.map((code) => (
-            <option key={code} value={code}>
-              {code}
-            </option>
-          ))}
-        </select>
-        <input
-          value={amount}
-          onChange={(event) => setAmount(event.target.value)}
-          inputMode="decimal"
-          placeholder="amount"
-          aria-label="Amount"
-        />
-        <button
-          type="button"
-          className="chip-button primary"
-          disabled={localBusy || busy !== null || !amount.trim() || !effectiveAsset}
-          onClick={() => void runTransfer()}
-        >
-          {direction === "add" ? "Add" : "Take"}
-        </button>
-      </div>
+      <details className="grid-manage">
+        <summary>
+          <span>Funds &amp; transfers</span>
+          <span className="grid-manage-summary">
+            {grid.funds.map((fund) => `${fund.asset} ${formatAmountCompact(fund.takeable, 4)}`).join(" · ")}
+          </span>
+        </summary>
+        <div className="grid-manage-body">
+          <table className="grid-funds">
+            <thead>
+              <tr>
+                <th>Asset</th>
+                <th className="num">Available</th>
+                <th className="num">Held</th>
+                <th className="num">Takeable</th>
+              </tr>
+            </thead>
+            <tbody>
+              {grid.funds.map((fund) => (
+                <tr key={fund.asset}>
+                  <td>{fund.asset}</td>
+                  <td className="num">{formatAmount(fund.available)}</td>
+                  <td className="num">{formatAmount(fund.held)}</td>
+                  <td className="num">{formatAmount(fund.takeable)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="grid-transfer-tabs" role="group" aria-label="Funds direction">
+            <button
+              type="button"
+              className={direction === "add" ? "active" : ""}
+              onClick={() => setDirection("add")}
+            >
+              Add funds
+            </button>
+            <button
+              type="button"
+              className={direction === "take" ? "active" : ""}
+              onClick={() => setDirection("take")}
+            >
+              Take funds
+            </button>
+          </div>
+          <div className="grid-transfer">
+            <select
+              value={effectiveAsset}
+              onChange={(event) => setAsset(event.target.value)}
+              aria-label="Asset"
+            >
+              {assets.map((code) => (
+                <option key={code} value={code}>
+                  {code}
+                </option>
+              ))}
+            </select>
+            <input
+              value={amount}
+              onChange={(event) => setAmount(event.target.value)}
+              inputMode="decimal"
+              placeholder={`Amount (${effectiveAsset})`}
+              aria-label="Amount"
+            />
+            <button
+              type="button"
+              className="grid-action-btn primary"
+              disabled={localBusy || busy !== null || !amount.trim() || !effectiveAsset}
+              onClick={() => void runTransfer()}
+            >
+              {direction === "add" ? "Add" : "Take"}
+            </button>
+          </div>
+        </div>
+      </details>
     </article>
   );
 }
@@ -230,6 +399,8 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
   const [form, setForm] = useState<GridFormValues>(EMPTY_GRID_FORM);
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [filter, setFilter] = useState<GridFilter>("all");
+  const [market, setMarket] = useState<GridMarketSnapshot>(EMPTY_GRID_MARKET);
   const requestSeq = useRef(0);
   const appliedDefaults = useRef<string>("");
 
@@ -238,6 +409,13 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     () => (rules ? validateGridForm(form, rules) : { ok: false, errors: {} }),
     [form, rules],
   );
+  const meta = data?.target ?? null;
+  const preview = useMemo(() => gridBandPreview(form), [form]);
+  const selectedDeskTarget = useMemo(
+    () => spotTargets.find((entry) => entry.id === target),
+    [spotTargets, target],
+  );
+  const feedSymbol = selectedDeskTarget ? feedSymbolForTarget(selectedDeskTarget) : target;
 
   const refresh = useCallback(async () => {
     if (!target) return;
@@ -261,6 +439,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     setError(null);
     setForm(EMPTY_GRID_FORM);
     setTouched(false);
+    setFilter("all");
     appliedDefaults.current = "";
     if (!ready || !target) return;
     void refresh();
@@ -270,7 +449,6 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
 
   // Seed the form with the target's book-derived suggestions once per target.
   useEffect(() => {
-    const meta = data?.target;
     if (!meta) return;
     const key = `${userId}:${meta.target}`;
     if (appliedDefaults.current === key) return;
@@ -283,10 +461,50 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
         !current.quantityPerGrid;
       return untouched ? defaultsForTarget(meta) : current;
     });
-  }, [data?.target, userId]);
+  }, [meta, userId]);
+
+  // Market history/24h stats for the active spot target. The panel falls back
+  // to the range ladder preview when history is unavailable.
+  useEffect(() => {
+    if (!feedSymbol) {
+      setMarket(EMPTY_GRID_MARKET);
+      return;
+    }
+    let cancelled = false;
+    let controller: AbortController | null = null;
+    const load = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        const response = await fetch(
+          `/md/klines?symbol=${encodeURIComponent(feedSymbol)}&interval=5m&limit=288`,
+          { signal: controller.signal },
+        );
+        if (!response.ok) return;
+        const rows = (await response.json()) as unknown;
+        if (!cancelled) setMarket(parseGridKlines(rows));
+      } catch {
+        // History may be disabled during startup; keep the ladder fallback.
+      }
+    };
+    setMarket(EMPTY_GRID_MARKET);
+    void load();
+    const timer = window.setInterval(() => void load(), 60_000);
+    return () => {
+      cancelled = true;
+      controller?.abort();
+      window.clearInterval(timer);
+    };
+  }, [feedSymbol]);
 
   const setField = (field: keyof GridFormValues, value: string) => {
     setForm((current) => ({ ...current, [field]: value }));
+  };
+
+  const applyDefaults = () => {
+    if (!meta) return;
+    setForm(defaultsForTarget(meta));
+    setTouched(false);
   };
 
   const onCreate = async () => {
@@ -317,25 +535,106 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     }
   };
 
+  const chartLines = useMemo<GridChartLine[]>(() => {
+    const lines: GridChartLine[] = [];
+    if (preview) {
+      lines.push({
+        price: preview.lower,
+        color: "#f0b90b",
+        title: "Lower",
+        axisLabelVisible: true,
+        width: 2,
+      });
+      lines.push({
+        price: preview.upper,
+        color: "#f0b90b",
+        title: "Upper",
+        axisLabelVisible: true,
+        width: 2,
+      });
+      if (preview.reference !== null) {
+        lines.push({
+          price: preview.reference,
+          color: "#4aa3ff",
+          title: "Ref",
+          axisLabelVisible: true,
+          dashed: true,
+        });
+      }
+      for (const level of preview.levels) {
+        lines.push({ price: level, color: "rgba(240, 185, 11, 0.25)", dotted: true });
+      }
+    }
+    const tp = Number(form.takeProfitPrice.trim());
+    if (form.takeProfitPrice.trim() && Number.isFinite(tp) && tp > 0) {
+      lines.push({ price: tp, color: "#0ecb81", title: "TP", dashed: true, axisLabelVisible: true });
+    }
+    const sl = Number(form.stopLossPrice.trim());
+    if (form.stopLossPrice.trim() && Number.isFinite(sl) && sl > 0) {
+      lines.push({ price: sl, color: "#f6465d", title: "SL", dashed: true, axisLabelVisible: true });
+    }
+    return lines;
+  }, [preview, form.takeProfitPrice, form.stopLossPrice]);
+
   const policyEnabled = data?.policy.enabled ?? false;
-  const meta = data?.target ?? null;
   const selectedLabel = spotTargets.find((entry) => entry.id === target)?.label || target || "—";
+  const displaySymbol = meta?.display_symbol ?? selectedLabel;
+  const baseAsset = meta?.base_asset ?? "base";
+  const quoteAsset = meta?.quote_asset ?? "quote";
+  const priceDecimals = meta?.price_decimals ?? 2;
+  const marketPrice = market.stats.lastPrice;
+  const marketPriceText =
+    marketPrice !== null && Number.isFinite(marketPrice)
+      ? formatGridPrice(marketPrice, priceDecimals)
+      : meta?.suggested_reference
+        ? formatAmount(meta.suggested_reference)
+        : "—";
+  const changePct = market.stats.changePct;
+  const changeTone =
+    changePct === null ? "" : changePct >= 0 ? "buy" : "sell";
+  const sliderCount = (() => {
+    const parsed = Number(form.gridCount.trim());
+    if (!Number.isInteger(parsed)) return 8;
+    return Math.max(1, Math.min(GRID_MAX_GRID_COUNT, parsed));
+  })();
+  const grids = data?.grids ?? [];
+  const liveCount = grids.filter((grid) => gridIsLiveStatus(grid.status)).length;
+  const historyCount = grids.length - liveCount;
+  const visibleGrids = grids.filter((grid) => {
+    if (filter === "all") return true;
+    return filter === "live" ? gridIsLiveStatus(grid.status) : !gridIsLiveStatus(grid.status);
+  });
+  const profitText =
+    preview?.profitPerGridQuote !== null && preview?.profitPerGridQuote !== undefined
+      ? `${formatGridPrice(preview.profitPerGridQuote, Math.min(6, Math.max(2, priceDecimals)))} ${quoteAsset}`
+      : "—";
+  const profitTone =
+    preview?.profitPerGridQuote !== null && preview?.profitPerGridQuote !== undefined
+      ? preview.profitPerGridQuote >= 0
+        ? "buy"
+        : "sell"
+      : "";
 
   return (
     <main className="wallet-page grid-page" id="terminal-main">
-      <div className="wallet-page-head">
-        <div>
-          <h1>Spot Grid</h1>
+      <section className="grid-hero" aria-label="Spot grid overview">
+        <div className="grid-hero-copy">
+          <div className="grid-hero-kicker">
+            Trading Bots <span aria-hidden="true">·</span> Spot Grid
+          </div>
+          <h1>Spot Grid Bot</h1>
           <p>
+            Buy low and sell high across an arithmetic price ladder on an isolated strategy
+            account.{" "}
             {meta
-              ? `${meta.display_symbol} · tick ${meta.price_tick} · lot ${meta.quantity_step} · ledger-side MVP (children dispatch to the book; fill replenishment pending)`
-              : "Select a spot target to load its tick/lot rules and market suggestions"}
+              ? `${meta.display_symbol} · tick ${meta.price_tick} · lot ${meta.quantity_step}`
+              : "Select a spot market to load its tick/lot rules and live-book suggestions."}
           </p>
         </div>
-        <div className="wallet-updated">
+        <div className="grid-hero-controls">
           {spotTargets.length > 0 ? (
-            <label className="small muted">
-              Spot target{" "}
+            <label className="grid-market-select">
+              <span>Market</span>
               <select
                 value={target}
                 onChange={(event) => setTarget(event.target.value)}
@@ -349,33 +648,46 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
               </select>
             </label>
           ) : null}
-          <button
-            type="button"
-            className="chip-button"
-            disabled={!target || loading}
-            onClick={() => void refresh()}
-          >
-            {loading ? "Refreshing…" : "Refresh"}
-          </button>
+          <div className="grid-hero-status">
+            {data ? (
+              <span className={`grid-chip ${policyEnabled ? "good" : "warn"}`}>
+                <i aria-hidden="true" />
+                {policyEnabled ? "Policy enabled" : "Policy disabled"}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="grid-ghost-btn"
+              disabled={!target || loading}
+              onClick={() => void refresh()}
+            >
+              {loading ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
         </div>
-      </div>
+      </section>
 
       {catalogError ? (
         <div className="warning-banner">order desk unavailable ({catalogError})</div>
       ) : null}
       {error ? (
         <div className="grid-error" role="alert">
-          {error}
+          <span>{error}</span>
+          <button type="button" className="grid-error-close" onClick={() => setError(null)}>
+            Dismiss
+          </button>
         </div>
       ) : null}
 
       {data && !policyEnabled ? (
         <div className="grid-policy-banner" role="status">
-          Grid trading is disabled on this ledger cell (replicated policy). Enable it for the lab
-          to create grids.
+          <span>
+            Grid trading is disabled on this ledger cell (replicated policy). Enable it for the
+            lab to create grids.
+          </span>
           <button
             type="button"
-            className="chip-button primary"
+            className="grid-action-btn primary"
             disabled={busy !== null}
             onClick={() => void onEnablePolicy()}
           >
@@ -384,146 +696,392 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
         </div>
       ) : null}
 
-      <section className="grid-create" aria-label="Create spot grid">
-        <h2>
-          New grid · {meta?.display_symbol ?? selectedLabel}
-          {meta ? ` · ${meta.phase}` : ""}
-        </h2>
-        <div className="grid-form-row">
-          <label>
-            Lower
-            <input
-              value={form.lowerPrice}
-              onChange={(event) => setField("lowerPrice", event.target.value)}
-              inputMode="decimal"
-              placeholder={meta ? `tick ${meta.price_tick}` : ""}
-            />
-            {touched && validation.errors.lowerPrice ? (
-              <span className="grid-field-error">{validation.errors.lowerPrice}</span>
-            ) : null}
-          </label>
-          <label>
-            Upper
-            <input
-              value={form.upperPrice}
-              onChange={(event) => setField("upperPrice", event.target.value)}
-              inputMode="decimal"
-              placeholder={meta ? `tick ${meta.price_tick}` : ""}
-            />
-            {touched && validation.errors.upperPrice ? (
-              <span className="grid-field-error">{validation.errors.upperPrice}</span>
-            ) : null}
-          </label>
-          <label>
-            Grid count
-            <input
-              value={form.gridCount}
-              onChange={(event) => setField("gridCount", event.target.value)}
-              inputMode="numeric"
-            />
-            {touched && validation.errors.gridCount ? (
-              <span className="grid-field-error">{validation.errors.gridCount}</span>
-            ) : null}
-          </label>
-          <label>
-            Quantity ({meta?.base_asset ?? "base"}/level)
-            <input
-              value={form.quantityPerGrid}
-              onChange={(event) => setField("quantityPerGrid", event.target.value)}
-              inputMode="decimal"
-              placeholder={meta ? `step ${meta.quantity_step}` : ""}
-            />
-            {touched && validation.errors.quantityPerGrid ? (
-              <span className="grid-field-error">{validation.errors.quantityPerGrid}</span>
-            ) : null}
-          </label>
-          <label>
-            Reference
-            <input
-              value={form.referencePrice}
-              onChange={(event) => setField("referencePrice", event.target.value)}
-              inputMode="decimal"
-            />
-            {touched && validation.errors.referencePrice ? (
-              <span className="grid-field-error">{validation.errors.referencePrice}</span>
-            ) : null}
-          </label>
-          <label>
-            Take profit (optional)
-            <input
-              value={form.takeProfitPrice}
-              onChange={(event) => setField("takeProfitPrice", event.target.value)}
-              inputMode="decimal"
-            />
-            {touched && validation.errors.takeProfitPrice ? (
-              <span className="grid-field-error">{validation.errors.takeProfitPrice}</span>
-            ) : null}
-          </label>
-          <label>
-            Stop loss (optional)
-            <input
-              value={form.stopLossPrice}
-              onChange={(event) => setField("stopLossPrice", event.target.value)}
-              inputMode="decimal"
-            />
-            {touched && validation.errors.stopLossPrice ? (
-              <span className="grid-field-error">{validation.errors.stopLossPrice}</span>
-            ) : null}
-          </label>
-          <label>
-            Range exit
-            <select
-              value={form.rangeAction}
-              onChange={(event) => setField("rangeAction", event.target.value)}
-            >
-              <option value="pause">Pause</option>
-              <option value="close">Close</option>
-            </select>
-          </label>
-        </div>
-        <div className="grid-form-actions">
-          <button
-            type="button"
-            className="chip-button primary"
-            disabled={busy !== null || !target || !ready || !rules || (touched && !validation.ok)}
-            onClick={() => void onCreate()}
-          >
-            {busy === "create" ? "Creating…" : "Create grid"}
-          </button>
-          <span className="muted small">
-            {meta
-              ? `Arithmetic spacing · 2 bps fee buffer · ${meta.base_asset} / ${meta.quote_asset} · ledger target ${meta.target}`
-              : ""}
-          </span>
-        </div>
-      </section>
+      <div className="grid-layout">
+        <div className="grid-main-column">
+          <section className="grid-panel grid-chart-panel" aria-label="Grid price range preview">
+            <header className="grid-chart-head">
+              <div className="grid-pair-block">
+                <span className="grid-asset-orb" aria-hidden="true">
+                  {baseAsset.slice(0, 1)}
+                </span>
+                <div>
+                  <div className="grid-pair-name">
+                    {displaySymbol}
+                    <span className="grid-pair-badge">Spot</span>
+                  </div>
+                  <div className="grid-pair-sub">
+                    {meta ? `${meta.phase} · ledger target ${meta.target}` : "Waiting for target metadata"}
+                  </div>
+                </div>
+              </div>
+              <div className="grid-price-block">
+                <strong className={changeTone}>{marketPriceText}</strong>
+                <span>{quoteAsset}</span>
+              </div>
+              <div className="grid-chart-stats">
+                <div>
+                  <span>24h change</span>
+                  <strong className={changeTone}>
+                    {changePct !== null
+                      ? `${changePct >= 0 ? "+" : ""}${changePct.toFixed(2)}%`
+                      : "—"}
+                  </strong>
+                </div>
+                <div>
+                  <span>24h high</span>
+                  <strong>
+                    {market.stats.high !== null
+                      ? formatGridPrice(market.stats.high, priceDecimals)
+                      : "—"}
+                  </strong>
+                </div>
+                <div>
+                  <span>24h low</span>
+                  <strong>
+                    {market.stats.low !== null
+                      ? formatGridPrice(market.stats.low, priceDecimals)
+                      : "—"}
+                  </strong>
+                </div>
+              </div>
+            </header>
 
-      <section aria-label="Grid strategies">
-        {!ready ? (
-          <p className="muted">Waiting for the order-desk catalog…</p>
-        ) : !data ? (
-          <p className="muted">{loading ? "Loading grids…" : "No grid data yet."}</p>
-        ) : data.grids.length === 0 ? (
-          <p className="muted">
-            No grids for user {userId} on {selectedLabel}. Create one above; the user's parent
-            spot account needs free {meta?.base_asset ?? "base"}/{meta?.quote_asset ?? "quote"}.
-          </p>
-        ) : (
-          <div className="grid-list">
-            {data.grids.map((grid) => (
-              <GridCard
-                key={grid.strategy_id}
-                grid={grid}
-                target={target}
-                userId={userId}
-                busy={busy}
-                onChanged={refresh}
-                onError={setError}
-              />
-            ))}
+            <div className="grid-chart-stage">
+              {market.bars.length > 0 ? (
+                <GridPriceChart
+                  bars={market.bars}
+                  priceTick={meta?.price_tick}
+                  priceDecimals={meta?.price_decimals}
+                  lines={chartLines}
+                />
+              ) : (
+                <GridRangeFallback preview={preview} decimals={priceDecimals} quoteAsset={quoteAsset} />
+              )}
+              <span className="grid-chart-tag">
+                {market.bars.length > 0 ? "5m · 6h view · grid overlay" : "Range preview"}
+              </span>
+            </div>
+
+            <div className="grid-chart-summary">
+              <div>
+                <span>Lower bound</span>
+                <strong>{preview ? formatGridPrice(preview.lower, priceDecimals) : "—"}</strong>
+              </div>
+              <div>
+                <span>Upper bound</span>
+                <strong>{preview ? formatGridPrice(preview.upper, priceDecimals) : "—"}</strong>
+              </div>
+              <div>
+                <span>Grid interval</span>
+                <strong>{preview ? formatGridPrice(preview.interval, priceDecimals) : "—"}</strong>
+              </div>
+              <div>
+                <span>Indicative profit / grid</span>
+                <strong className={profitTone}>{profitText}</strong>
+              </div>
+            </div>
+          </section>
+
+          <section className="grid-panel grid-bots-panel" aria-label="Grid strategies">
+            <header className="grid-bots-head">
+              <div>
+                <span className="grid-panel-kicker">Portfolio</span>
+                <h2>My Grids</h2>
+              </div>
+              <div className="grid-filter-tabs" role="tablist" aria-label="Grid status filter">
+                {(
+                  [
+                    ["all", "All", grids.length],
+                    ["live", "Live", liveCount],
+                    ["history", "History", historyCount],
+                  ] as const
+                ).map(([value, label, count]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === value}
+                    className={filter === value ? "active" : ""}
+                    onClick={() => setFilter(value)}
+                  >
+                    {label} <span>{count}</span>
+                  </button>
+                ))}
+              </div>
+            </header>
+
+            {!ready ? (
+              <p className="grid-empty-copy">Waiting for the order-desk catalog…</p>
+            ) : !data ? (
+              <p className="grid-empty-copy">{loading ? "Loading grids…" : "No grid data yet."}</p>
+            ) : visibleGrids.length === 0 ? (
+              <div className="grid-empty">
+                <span className="grid-empty-icon" aria-hidden="true">
+                  ⠿
+                </span>
+                <strong>
+                  {grids.length === 0
+                    ? `No grids for user ${userId} on ${selectedLabel}`
+                    : "No grids in this filter"}
+                </strong>
+                <span>
+                  {grids.length === 0
+                    ? "Create a grid from the ticket to start a strategy account on this market."
+                    : "Switch the filter to view your other strategies."}
+                </span>
+              </div>
+            ) : (
+              <div className="grid-list">
+                {visibleGrids.map((grid) => (
+                  <GridCard
+                    key={grid.strategy_id}
+                    grid={grid}
+                    target={target}
+                    priceDecimals={priceDecimals}
+                    userId={userId}
+                    busy={busy}
+                    onChanged={refresh}
+                    onError={setError}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        <aside className="grid-panel grid-ticket" aria-label="Create spot grid">
+          <header className="grid-ticket-head">
+            <div>
+              <span className="grid-panel-kicker">Manual</span>
+              <h2>Spot Grid</h2>
+            </div>
+            <span className="grid-ticket-mode">Arithmetic</span>
+          </header>
+
+          <div className="grid-form-section">
+            <div className="grid-step-title">
+              <span className="grid-step-no">1</span>
+              <h3>Price Range</h3>
+              <button
+                type="button"
+                className="grid-auto-btn"
+                onClick={applyDefaults}
+                disabled={!meta}
+                title="Load the suggestion derived from the live book"
+              >
+                Auto fill
+              </button>
+            </div>
+            <div className="grid-price-inputs">
+              <label className="grid-field">
+                <span>Lower</span>
+                <div className="grid-input-wrap">
+                  <input
+                    value={form.lowerPrice}
+                    onChange={(event) => setField("lowerPrice", event.target.value)}
+                    inputMode="decimal"
+                    placeholder={meta?.suggested_lower ?? "0"}
+                    aria-label="Lower price"
+                  />
+                  <em>{quoteAsset}</em>
+                </div>
+                {touched && validation.errors.lowerPrice ? (
+                  <span className="grid-field-error">{validation.errors.lowerPrice}</span>
+                ) : null}
+              </label>
+              <span className="grid-range-dash" aria-hidden="true">
+                –
+              </span>
+              <label className="grid-field">
+                <span>Upper</span>
+                <div className="grid-input-wrap">
+                  <input
+                    value={form.upperPrice}
+                    onChange={(event) => setField("upperPrice", event.target.value)}
+                    inputMode="decimal"
+                    placeholder={meta?.suggested_upper ?? "0"}
+                    aria-label="Upper price"
+                  />
+                  <em>{quoteAsset}</em>
+                </div>
+                {touched && validation.errors.upperPrice ? (
+                  <span className="grid-field-error">{validation.errors.upperPrice}</span>
+                ) : null}
+              </label>
+            </div>
+            <label className="grid-field">
+              <span>
+                Reference price <small>Initial activation reference</small>
+              </span>
+              <div className="grid-input-wrap">
+                <input
+                  value={form.referencePrice}
+                  onChange={(event) => setField("referencePrice", event.target.value)}
+                  inputMode="decimal"
+                  placeholder={meta?.suggested_reference ?? "current market"}
+                  aria-label="Reference price"
+                />
+                <em>{quoteAsset}</em>
+              </div>
+              {touched && validation.errors.referencePrice ? (
+                <span className="grid-field-error">{validation.errors.referencePrice}</span>
+              ) : null}
+            </label>
           </div>
-        )}
-      </section>
+
+          <div className="grid-form-section">
+            <div className="grid-step-title">
+              <span className="grid-step-no">2</span>
+              <h3>
+                Number of Grids <small>1–{GRID_MAX_GRID_COUNT}</small>
+              </h3>
+            </div>
+            <label className="grid-field">
+              <span className="sr-only">Grid count</span>
+              <div className="grid-count-control">
+                <input
+                  value={form.gridCount}
+                  onChange={(event) => setField("gridCount", event.target.value)}
+                  inputMode="numeric"
+                  aria-label="Grid count"
+                />
+                <span className="grid-mode-pill">Arithmetic</span>
+              </div>
+              <input
+                type="range"
+                className="grid-count-slider"
+                min={1}
+                max={GRID_MAX_GRID_COUNT}
+                value={sliderCount}
+                onChange={(event) => setField("gridCount", event.target.value)}
+                aria-label="Grid count slider"
+              />
+              {touched && validation.errors.gridCount ? (
+                <span className="grid-field-error">{validation.errors.gridCount}</span>
+              ) : null}
+            </label>
+            <div className="grid-profit-line">
+              <span title="Indicative only: one grid interval at reference, net of the 2 bps spot fee buffer">
+                Profit/Grid <small>(est., fees deducted)</small>
+              </span>
+              <strong className={profitTone}>{profitText}</strong>
+            </div>
+          </div>
+
+          <div className="grid-form-section">
+            <div className="grid-step-title">
+              <span className="grid-step-no">3</span>
+              <h3>Order Size</h3>
+            </div>
+            <label className="grid-field">
+              <span>Quantity per grid</span>
+              <div className="grid-input-wrap">
+                <input
+                  value={form.quantityPerGrid}
+                  onChange={(event) => setField("quantityPerGrid", event.target.value)}
+                  inputMode="decimal"
+                  placeholder={meta?.suggested_quantity ?? `step ${meta?.quantity_step ?? ""}`}
+                  aria-label="Quantity per grid"
+                />
+                <em>{baseAsset}</em>
+              </div>
+              {touched && validation.errors.quantityPerGrid ? (
+                <span className="grid-field-error">{validation.errors.quantityPerGrid}</span>
+              ) : null}
+            </label>
+            <div className="grid-ticket-hints">
+              <div>
+                <span>Per-grid order at reference</span>
+                <strong>
+                  {preview?.perGridNotional && preview.perGridNotional !== "0"
+                    ? `${formatAmountCompact(preview.perGridNotional, 6)} ${quoteAsset}`
+                    : "—"}
+                </strong>
+              </div>
+              <div>
+                <span>Funding source</span>
+                <strong>Parent spot account</strong>
+              </div>
+              <div>
+                <span>Fee buffer</span>
+                <strong>2 bps</strong>
+              </div>
+            </div>
+          </div>
+
+          <details className="grid-advanced">
+            <summary>
+              <span>Advanced (Optional)</span>
+              <span aria-hidden="true">▾</span>
+            </summary>
+            <div className="grid-advanced-body">
+              <div className="grid-two-col">
+                <label className="grid-field">
+                  <span>Take profit</span>
+                  <div className="grid-input-wrap">
+                    <input
+                      value={form.takeProfitPrice}
+                      onChange={(event) => setField("takeProfitPrice", event.target.value)}
+                      inputMode="decimal"
+                      placeholder="optional"
+                      aria-label="Take profit"
+                    />
+                    <em>{quoteAsset}</em>
+                  </div>
+                  {touched && validation.errors.takeProfitPrice ? (
+                    <span className="grid-field-error">{validation.errors.takeProfitPrice}</span>
+                  ) : null}
+                </label>
+                <label className="grid-field">
+                  <span>Stop loss</span>
+                  <div className="grid-input-wrap">
+                    <input
+                      value={form.stopLossPrice}
+                      onChange={(event) => setField("stopLossPrice", event.target.value)}
+                      inputMode="decimal"
+                      placeholder="optional"
+                      aria-label="Stop loss"
+                    />
+                    <em>{quoteAsset}</em>
+                  </div>
+                  {touched && validation.errors.stopLossPrice ? (
+                    <span className="grid-field-error">{validation.errors.stopLossPrice}</span>
+                  ) : null}
+                </label>
+              </div>
+              <label className="grid-field">
+                <span>When price leaves the range</span>
+                <select
+                  value={form.rangeAction}
+                  onChange={(event) =>
+                    setField("rangeAction", event.target.value as GridFormValues["rangeAction"])
+                  }
+                  aria-label="Range exit action"
+                >
+                  <option value="pause">Pause grid</option>
+                  <option value="close">Close grid</option>
+                </select>
+              </label>
+            </div>
+          </details>
+
+          <div className="grid-ticket-actions">
+            <button
+              type="button"
+              className="grid-create-btn"
+              disabled={busy !== null || !target || !ready || !rules || (touched && !validation.ok)}
+              onClick={() => void onCreate()}
+            >
+              {busy === "create" ? "Creating grid…" : "Create Grid"}
+            </button>
+            <p className="grid-ticket-footnote">
+              {meta
+                ? `Arithmetic ladder · target ${meta.target} · ${baseAsset}/${quoteAsset} · exact tick/lot validation on the ledger`
+                : "Select a spot target to enable creation."}
+            </p>
+          </div>
+        </aside>
+      </div>
     </main>
   );
 }
