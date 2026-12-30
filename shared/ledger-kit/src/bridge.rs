@@ -726,7 +726,7 @@ where
             self.stats.failures += 1;
             if let Some(notice) = self.reconcile_failures.fail() {
                 warn!(
-                    %error,
+                    error = %error_chain(&error),
                     attempts = notice.attempts,
                     elapsed_ms = notice.elapsed_ms,
                     suppressed = notice.suppressed,
@@ -761,7 +761,7 @@ where
                                 self.stats.failures += 1;
                                 if let Some(notice) = self.reconcile_failures.fail() {
                                     warn!(
-                                        %error,
+                                        error = %error_chain(&error),
                                         attempts = notice.attempts,
                                         elapsed_ms = notice.elapsed_ms,
                                         suppressed = notice.suppressed,
@@ -776,6 +776,10 @@ where
             }
         }
     }
+}
+
+fn error_chain(error: &anyhow::Error) -> String {
+    format!("{error:#}")
 }
 
 fn truncate_reason(reason: &str) -> String {
@@ -1304,5 +1308,17 @@ mod tests {
     fn reason_is_bounded_by_characters() {
         let reason = "é".repeat(600);
         assert_eq!(truncate_reason(&reason).chars().count(), 512);
+    }
+
+    #[test]
+    fn error_chain_keeps_the_underlying_cause() {
+        let error = Err::<(), _>(TestError)
+            .context("read spot escrow account")
+            .context("bridge reconciliation")
+            .unwrap_err();
+        let rendered = error_chain(&error);
+        assert!(rendered.contains("bridge reconciliation"), "{rendered}");
+        assert!(rendered.contains("read spot escrow account"), "{rendered}");
+        assert!(rendered.contains("test error"), "{rendered}");
     }
 }

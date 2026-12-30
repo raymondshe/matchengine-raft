@@ -633,10 +633,57 @@ pub struct IngestReport {
     pub cursor: Option<EventId>,
 }
 
+/// Ledger operations needed by the multi-shard spot router.
+#[async_trait]
+pub trait SpotRouterLedger: Send + Sync {
+    async fn router_cursor(
+        &mut self,
+        target: u64,
+        engine_id: u64,
+    ) -> Result<Option<EventId>, IngestError>;
+
+    async fn router_order_by_sequence(
+        &self,
+        target: u64,
+        sequence: u64,
+    ) -> Result<Option<crate::types::OrderView>, IngestError>;
+
+    async fn router_submit(&self, command: &LedgerCommand) -> Result<LedgerResponse, IngestError>;
+}
+
+#[async_trait]
+impl SpotRouterLedger for LedgerClient {
+    async fn router_cursor(
+        &mut self,
+        target: u64,
+        engine_id: u64,
+    ) -> Result<Option<EventId>, IngestError> {
+        self.cursor(target, engine_id)
+            .await
+            .map_err(IngestError::from_client)
+    }
+
+    async fn router_order_by_sequence(
+        &self,
+        target: u64,
+        sequence: u64,
+    ) -> Result<Option<crate::types::OrderView>, IngestError> {
+        self.order_by_sequence_shared(target, sequence)
+            .await
+            .map_err(IngestError::from_client)
+    }
+
+    async fn router_submit(&self, command: &LedgerCommand) -> Result<LedgerResponse, IngestError> {
+        self.submit_shared(command)
+            .await
+            .map_err(IngestError::from_client)
+    }
+}
+
 /// One spot shard the multi-shard router can post into.
-pub struct SpotRouterCell {
+pub struct SpotRouterCell<L = LedgerClient> {
     pub cell: u32,
-    pub ledger: LedgerClient,
+    pub ledger: L,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -649,7 +696,15 @@ pub struct SpotRouterStats {
     pub skipped: u64,
     pub failures: u64,
     pub unbound_retries: u64,
+    pub close_only_publishes: u64,
+    pub close_only_publish_failures: u64,
     pub halted: bool,
+}
+
+#[derive(Debug)]
+enum SpotRouteError {
+    Unbound(u64),
+    Ledger(IngestError),
 }
 
 #[derive(Debug, Clone)]
@@ -713,9 +768,9 @@ fn ignorable_unbound_lifecycle(kind: EngineEventKind) -> bool {
 /// resolves sequences through the shards' replicated order tables, keeps
 /// same-shard fills atomic, and splits cross-shard fills into one clearing
 /// posting per shard.
-pub struct SpotRouter<E: EngineEventSource> {
+pub struct SpotRouter<E: EngineEventSource, L: SpotRouterLedger = LedgerClient> {
     engine: E,
-    cells: Vec<SpotRouterCell>,
+    cells: Vec<SpotRouterCell<L>>,
     target: u64,
     engine_id: u64,
     page_limit: usize,
@@ -725,15 +780,18 @@ pub struct SpotRouter<E: EngineEventSource> {
     bindings: std::collections::HashMap<u64, u32>,
     engine_failures: FailureLog,
     ledger_failures: FailureLog,
+    close_only_failures: FailureLog,
+    close_only_reason: Option<String>,
+    close_only_published: Vec<bool>,
     retry_backoff: Backoff,
     stats: SpotRouterStats,
     unbound_grace: Duration,
 }
 
-impl<E: EngineEventSource> SpotRouter<E> {
+impl<E: EngineEventSource, L: SpotRouterLedger> SpotRouter<E, L> {
     pub fn new(
         engine: E,
-        cells: Vec<SpotRouterCell>,
+        cells: Vec<SpotRouterCell<L>>,
         target: u64,
         engine_id: u64,
         page_limit: usize,
@@ -766,6 +824,9 @@ impl<E: EngineEventSource> SpotRouter<E> {
             bindings: std::collections::HashMap::new(),
             engine_failures: FailureLog::new(ROUTER_LOG_INTERVAL),
             ledger_failures: FailureLog::new(ROUTER_LOG_INTERVAL),
+            close_only_failures: FailureLog::new(ROUTER_LOG_INTERVAL),
+            close_only_reason: None,
+            close_only_published: vec![false; cell_count],
             retry_backoff: Backoff::new(
                 poll.max(Duration::from_millis(25)),
                 ROUTER_RECONNECT_BACKOFF_MAX,
@@ -796,9 +857,8 @@ impl<E: EngineEventSource> SpotRouter<E> {
         for cell in &mut self.cells {
             cursors.push(
                 cell.ledger
-                    .cursor(self.target, self.engine_id)
-                    .await
-                    .map_err(IngestError::from_client)?,
+                    .router_cursor(self.target, self.engine_id)
+                    .await?,
             );
         }
         self.cell_cursors = cursors;
@@ -827,9 +887,8 @@ impl<E: EngineEventSource> SpotRouter<E> {
             let cell = self.cells[index].cell;
             let found = self.cells[index]
                 .ledger
-                .order_by_sequence_shared(self.target, sequence)
-                .await
-                .map_err(IngestError::from_client)?;
+                .router_order_by_sequence(self.target, sequence)
+                .await?;
             if found.is_some() {
                 self.bindings.insert(sequence, cell);
                 return Ok(Some(cell));
@@ -841,7 +900,7 @@ impl<E: EngineEventSource> SpotRouter<E> {
     async fn route_page(
         &mut self,
         events: &[EngineEvent],
-    ) -> Result<(BTreeMap<u32, Vec<SpotRouterOp>>, u64), u64> {
+    ) -> Result<(BTreeMap<u32, Vec<SpotRouterOp>>, u64), SpotRouteError> {
         let mut ops: BTreeMap<u32, Vec<SpotRouterOp>> = BTreeMap::new();
         let mut cross_cell = 0u64;
         for event in events {
@@ -849,17 +908,17 @@ impl<E: EngineEventSource> SpotRouter<E> {
                 EngineEventKind::Fill => {
                     let taker = match self.resolve_cell(event.order_sequence).await {
                         Ok(Some(cell)) => cell,
-                        Ok(None) => return Err(event.order_sequence),
-                        Err(_) => return Err(event.order_sequence),
+                        Ok(None) => return Err(SpotRouteError::Unbound(event.order_sequence)),
+                        Err(error) => return Err(SpotRouteError::Ledger(error)),
                     };
                     let maker_sequence = match event.counterparty_sequence {
                         Some(sequence) => sequence,
-                        None => return Err(event.order_sequence),
+                        None => return Err(SpotRouteError::Unbound(event.order_sequence)),
                     };
                     let maker = match self.resolve_cell(maker_sequence).await {
                         Ok(Some(cell)) => cell,
-                        Ok(None) => return Err(maker_sequence),
-                        Err(_) => return Err(maker_sequence),
+                        Ok(None) => return Err(SpotRouteError::Unbound(maker_sequence)),
+                        Err(error) => return Err(SpotRouteError::Ledger(error)),
                     };
                     if taker == maker {
                         push_spot_event(&mut ops, taker, *event);
@@ -895,9 +954,9 @@ impl<E: EngineEventSource> SpotRouter<E> {
                             Ok(None) => match self.resolve_cell(previous).await {
                                 Ok(Some(_)) => Some(previous),
                                 Ok(None) => None,
-                                Err(_) => return Err(event.order_sequence),
+                                Err(error) => return Err(SpotRouteError::Ledger(error)),
                             },
-                            Err(_) => return Err(event.order_sequence),
+                            Err(error) => return Err(SpotRouteError::Ledger(error)),
                         }
                     };
                     let Some(sequence) = sequence else {
@@ -907,7 +966,7 @@ impl<E: EngineEventSource> SpotRouter<E> {
                     };
                     let cell = match self.bindings.get(&sequence).copied() {
                         Some(cell) => cell,
-                        None => return Err(event.order_sequence),
+                        None => return Err(SpotRouteError::Unbound(event.order_sequence)),
                     };
                     // The engine may fill the amended order later in this same
                     // page. Remember its new sequence locally until the page
@@ -927,8 +986,8 @@ impl<E: EngineEventSource> SpotRouter<E> {
                     let cell = match self.resolve_cell(event.order_sequence).await {
                         Ok(Some(cell)) => cell,
                         Ok(None) if ignorable_unbound_lifecycle(event.kind) => continue,
-                        Ok(None) => return Err(event.order_sequence),
-                        Err(_) => return Err(event.order_sequence),
+                        Ok(None) => return Err(SpotRouteError::Unbound(event.order_sequence)),
+                        Err(error) => return Err(SpotRouteError::Ledger(error)),
                     };
                     let posting = spot_posting_for(
                         event,
@@ -946,6 +1005,7 @@ impl<E: EngineEventSource> SpotRouter<E> {
 
     pub async fn tick(&mut self) {
         if self.stats.halted {
+            self.retry_close_only().await;
             sleep(self.poll).await;
             return;
         }
@@ -1023,7 +1083,7 @@ impl<E: EngineEventSource> SpotRouter<E> {
         loop {
             let routed = match self.route_page(&events).await {
                 Ok(routed) => routed,
-                Err(sequence) if !grace.is_zero() => {
+                Err(SpotRouteError::Unbound(sequence)) if !grace.is_zero() => {
                     self.stats.unbound_retries = self.stats.unbound_retries.saturating_add(1);
                     let delay = unbound_retry.min(grace);
                     sleep(delay).await;
@@ -1038,11 +1098,26 @@ impl<E: EngineEventSource> SpotRouter<E> {
                     }
                     continue;
                 }
-                Err(sequence) => {
+                Err(SpotRouteError::Unbound(sequence)) => {
                     self.close_only(&format!(
                         "router could not resolve engine sequence {sequence}"
                     ))
                     .await;
+                    return;
+                }
+                Err(SpotRouteError::Ledger(error)) => {
+                    self.stats.failures = self.stats.failures.saturating_add(1);
+                    if let Some(notice) = self.ledger_failures.fail() {
+                        warn!(
+                            %error,
+                            target = self.target,
+                            attempts = notice.attempts,
+                            elapsed_ms = notice.elapsed_ms,
+                            suppressed = notice.suppressed,
+                            "spot router could not read shard bindings; retrying with backoff"
+                        );
+                    }
+                    sleep(self.retry_backoff.next_delay()).await;
                     return;
                 }
             };
@@ -1142,21 +1217,90 @@ impl<E: EngineEventSource> SpotRouter<E> {
     }
 
     async fn close_only(&mut self, reason: &str) {
+        if self.stats.halted {
+            return;
+        }
         self.stats.halted = true;
         self.stats.failures = self.stats.failures.saturating_add(1);
-        warn!(
-            target = self.target,
-            reason, "spot router moved target close-only"
-        );
-        for cell in &mut self.cells {
-            let _ = cell
-                .ledger
-                .submit(&LedgerCommand::SetTargetStatus {
-                    target: self.target,
-                    close_only: true,
-                    reason: reason.to_string(),
-                })
-                .await;
+        self.close_only_reason = Some(reason.to_string());
+        self.close_only_published.fill(false);
+        self.retry_close_only().await;
+    }
+
+    /// Publishes the close-only gate to every shard, retrying failed shards
+    /// while the router remains halted. A silent publish failure would leave a
+    /// target trading with a stopped event router, so this state is retained
+    /// until every shard has acknowledged the replicated gate.
+    async fn retry_close_only(&mut self) {
+        let Some(reason) = self.close_only_reason.clone() else {
+            return;
+        };
+        let mut last_error: Option<String> = None;
+        for index in 0..self.cells.len() {
+            if self.close_only_published[index] {
+                continue;
+            }
+            let cell = self.cells[index].cell;
+            let command = LedgerCommand::SetTargetStatus {
+                target: self.target,
+                close_only: true,
+                reason: reason.clone(),
+            };
+            match self.cells[index].ledger.router_submit(&command).await {
+                Ok(response) => match response.outcome {
+                    LedgerOutcome::TargetStatus {
+                        target,
+                        close_only: true,
+                    } if target == self.target => {
+                        self.close_only_published[index] = true;
+                    }
+                    other => {
+                        last_error = Some(format!(
+                            "cell {cell} returned unexpected close-only response: {other:?}"
+                        ));
+                    }
+                },
+                Err(error) => {
+                    last_error = Some(format!("cell {cell}: {error}"));
+                }
+            }
+        }
+        if self.close_only_published.iter().all(|published| *published) {
+            self.stats.close_only_publishes = self.stats.close_only_publishes.saturating_add(1);
+            self.close_only_reason = None;
+            if let Some(recovered) = self.close_only_failures.succeed() {
+                info!(
+                    target = self.target,
+                    reason,
+                    cells = self.cells.len(),
+                    attempts = recovered.attempts,
+                    elapsed_ms = recovered.elapsed_ms,
+                    suppressed = recovered.suppressed,
+                    "spot router close-only gate publish recovered"
+                );
+            }
+            warn!(
+                target = self.target,
+                reason,
+                cells = self.cells.len(),
+                "spot router moved target close-only"
+            );
+        } else {
+            self.stats.close_only_publish_failures =
+                self.stats.close_only_publish_failures.saturating_add(1);
+            if let Some(notice) = self.close_only_failures.fail() {
+                warn!(
+                    target = self.target,
+                    reason,
+                    error = last_error
+                        .as_deref()
+                        .unwrap_or("unknown close-only publish error"),
+                    attempts = notice.attempts,
+                    elapsed_ms = notice.elapsed_ms,
+                    suppressed = notice.suppressed,
+                    "spot router could not publish close-only gate; retrying"
+                );
+            }
         }
     }
 }
@@ -1165,8 +1309,8 @@ impl<E: EngineEventSource> SpotRouter<E> {
 /// cursor to `page_cursor`. Ops stay sequential within the shard so a rejected
 /// page never advances past the failed command; the final cursor write is
 /// omitted when the last op already reached the page boundary.
-async fn apply_spot_cell_ops(
-    ledger: &LedgerClient,
+async fn apply_spot_cell_ops<L: SpotRouterLedger + ?Sized>(
+    ledger: &L,
     target: u64,
     engine_id: u64,
     ops: Vec<SpotRouterOp>,
@@ -1203,23 +1347,19 @@ async fn apply_spot_cell_ops(
                 )
             }
         };
-        let response = ledger
-            .submit_shared(&command)
-            .await
-            .map_err(IngestError::from_client)?;
+        let response = ledger.router_submit(&command).await?;
         check_spot_response(response)?;
         last_cursor = Some(last_cursor.map_or(cursor, |previous| previous.max(cursor)));
     }
     if last_cursor.is_none_or(|cursor| cursor < page_cursor) {
         let response = ledger
-            .submit_shared(&LedgerCommand::ApplySpotPostings {
+            .router_submit(&LedgerCommand::ApplySpotPostings {
                 target,
                 engine_id,
                 cursor: page_cursor,
                 postings: Vec::new(),
             })
-            .await
-            .map_err(IngestError::from_client)?;
+            .await?;
         check_spot_response(response)?;
     }
     Ok(posted)
@@ -2852,5 +2992,162 @@ mod tests {
         }
         assert_eq!(router.bindings.get(&1174618), Some(&1));
         assert_eq!(router.bindings.get(&1174650), Some(&1));
+    }
+
+    struct FakeRouterLedger {
+        calls: std::sync::Arc<AtomicUsize>,
+        fail_remaining: std::sync::Arc<AtomicUsize>,
+        lookup_fail_remaining: std::sync::Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SpotRouterLedger for FakeRouterLedger {
+        async fn router_cursor(
+            &mut self,
+            _target: u64,
+            _engine_id: u64,
+        ) -> Result<Option<EventId>, IngestError> {
+            Ok(None)
+        }
+
+        async fn router_order_by_sequence(
+            &self,
+            _target: u64,
+            _sequence: u64,
+        ) -> Result<Option<crate::types::OrderView>, IngestError> {
+            if self
+                .lookup_fail_remaining
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(IngestError::Ledger("shard read timed out".to_string()));
+            }
+            Ok(None)
+        }
+
+        async fn router_submit(
+            &self,
+            command: &LedgerCommand,
+        ) -> Result<LedgerResponse, IngestError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if self
+                .fail_remaining
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(IngestError::Ledger("wire version mismatch".to_string()));
+            }
+            match command {
+                LedgerCommand::SetTargetStatus {
+                    target, close_only, ..
+                } => Ok(LedgerResponse {
+                    seq: 0,
+                    outcome: LedgerOutcome::TargetStatus {
+                        target: *target,
+                        close_only: *close_only,
+                    },
+                    records: Vec::new(),
+                    batch: Vec::new(),
+                }),
+                other => Err(IngestError::Ledger(format!(
+                    "unexpected router command {other:?}"
+                ))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spot_router_retries_close_only_until_every_shard_accepts() {
+        let source = FakeSource {
+            page: page(Vec::new()),
+            last_after: None,
+        };
+        let calls_a = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_b = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut router: SpotRouter<FakeSource, FakeRouterLedger> = SpotRouter::new(
+            source,
+            vec![
+                SpotRouterCell {
+                    cell: 1,
+                    ledger: FakeRouterLedger {
+                        calls: calls_a.clone(),
+                        fail_remaining: std::sync::Arc::new(AtomicUsize::new(1)),
+                        lookup_fail_remaining: std::sync::Arc::new(AtomicUsize::new(0)),
+                    },
+                },
+                SpotRouterCell {
+                    cell: 2,
+                    ledger: FakeRouterLedger {
+                        calls: calls_b.clone(),
+                        fail_remaining: std::sync::Arc::new(AtomicUsize::new(0)),
+                        lookup_fail_remaining: std::sync::Arc::new(AtomicUsize::new(0)),
+                    },
+                },
+            ],
+            1,
+            7,
+            100,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        router.close_only("unresolved engine sequence 42").await;
+        assert!(router.stats.halted);
+        assert_eq!(router.stats.close_only_publish_failures, 1);
+        assert_eq!(router.stats.close_only_publishes, 0);
+        assert_eq!(
+            router.close_only_reason.as_deref(),
+            Some("unresolved engine sequence 42")
+        );
+        assert_eq!(router.close_only_published, vec![false, true]);
+        assert_eq!(calls_a.load(Ordering::Acquire), 1);
+        assert_eq!(calls_b.load(Ordering::Acquire), 1);
+
+        router.tick().await;
+        assert_eq!(router.close_only_published, vec![true, true]);
+        assert_eq!(router.close_only_reason, None);
+        assert_eq!(router.stats.close_only_publishes, 1);
+        assert_eq!(router.stats.close_only_publish_failures, 1);
+        assert_eq!(calls_a.load(Ordering::Acquire), 2);
+        assert_eq!(calls_b.load(Ordering::Acquire), 1);
+
+        router.tick().await;
+        assert_eq!(calls_a.load(Ordering::Acquire), 2);
+        assert_eq!(calls_b.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn spot_router_retries_transient_shard_read_errors_without_halting() {
+        let source = FakeSource {
+            page: page(vec![fill_event(42, 0, 10, 20)]),
+            last_after: None,
+        };
+        let mut router = SpotRouter::new(
+            source,
+            vec![SpotRouterCell {
+                cell: 1,
+                ledger: FakeRouterLedger {
+                    calls: std::sync::Arc::new(AtomicUsize::new(0)),
+                    fail_remaining: std::sync::Arc::new(AtomicUsize::new(0)),
+                    lookup_fail_remaining: std::sync::Arc::new(AtomicUsize::new(1)),
+                },
+            }],
+            1,
+            7,
+            100,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        router.tick().await;
+        assert!(!router.stats.halted);
+        assert_eq!(router.stats.failures, 1);
+        assert_eq!(router.stats.close_only_publish_failures, 0);
+        assert_eq!(router.stats.close_only_publishes, 0);
+        assert_eq!(router.close_only_reason, None);
+        assert_eq!(router.ledger_failures.attempts(), 1);
+        assert_eq!(router.cursor(), None);
     }
 }

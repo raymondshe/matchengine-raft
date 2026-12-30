@@ -24,6 +24,15 @@ server {
     gzip_types text/css application/javascript application/json image/svg+xml;
     gzip_min_length 1024;
 
+    # Large API reads (for example /options/v1/overview with its 200-order
+    # window is ~230 KiB) must stay in memory instead of being spooled to
+    # /tmp/proxy_temp on every poll. Typical responses fit in these buffers;
+    # larger ones stream through without a proxy temp file.
+    proxy_buffer_size 16k;
+    proxy_buffers 32 16k;
+    proxy_busy_buffers_size 64k;
+    proxy_max_temp_file_size 0;
+
     set $md_upstream ${MD_UPSTREAM};
     set $md_options_upstream ${MD_OPTIONS_UPSTREAM};
     set $desk_upstream ${DESK_UPSTREAM};

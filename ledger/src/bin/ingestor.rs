@@ -334,7 +334,7 @@ async fn run_spot_router(opt: Opt) -> anyhow::Result<()> {
         .await;
     let stats = router.stats();
     println!(
-        "spot router stopped: pages={} events={} applied={} postings={} cross_cell={} skipped={} failures={} unbound_retries={} halted={}",
+        "spot router stopped: pages={} events={} applied={} postings={} cross_cell={} skipped={} failures={} unbound_retries={} close_only_publishes={} close_only_publish_failures={} halted={}",
         stats.pages,
         stats.events,
         stats.applied,
@@ -343,6 +343,8 @@ async fn run_spot_router(opt: Opt) -> anyhow::Result<()> {
         stats.skipped,
         stats.failures,
         stats.unbound_retries,
+        stats.close_only_publishes,
+        stats.close_only_publish_failures,
         stats.halted
     );
     Ok(())

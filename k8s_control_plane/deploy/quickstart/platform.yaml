@@ -2756,8 +2756,8 @@ spec:
   cell: quickstart
   image: matchengine-ledger:0.5.0
   release:
-    wireVersion: 7
-    snapshotVersion: 9
+    wireVersion: 8
+    snapshotVersion: 11
   replicas: 1
   storage:
     className: local-path
@@ -2816,8 +2816,8 @@ spec:
   cell: quickstart
   image: matchengine-ledger:0.5.0
   release:
-    wireVersion: 7
-    snapshotVersion: 9
+    wireVersion: 8
+    snapshotVersion: 11
   replicas: 1
   storage:
     className: local-path
