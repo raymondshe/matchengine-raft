@@ -19,7 +19,7 @@ import { displayForInfo, displayForTarget, formatSymbolPrice, mergeDisplay } fro
 import { parseUserIdInput, sanitizeUserIdInput } from "../lib/userIdInput";
 import type { DeskTarget } from "../lib/types";
 
-export type TerminalView = "spot" | "perp" | "delivery" | "options" | "wallet";
+export type TerminalView = "spot" | "perp" | "delivery" | "options" | "wallet" | "grid";
 
 export function Header({
   targets,
@@ -155,6 +155,7 @@ export function Header({
   const connTone = status === "connected" ? "good" : status === "connecting" ? "warn" : "bad";
   const isWallet = view === "wallet";
   const isOptions = view === "options";
+  const isGrid = view === "grid";
   const isPerp = view === "perp";
   const isDelivery = view === "delivery";
   const tradeView = view === "spot" || view === "perp" || view === "delivery";
@@ -205,7 +206,7 @@ export function Header({
         <span className="brand-rest">terminal</span>
         <span
           className={`badge ${
-            isWallet
+            isWallet || isGrid
               ? "wallet"
               : isOptions
                 ? "options"
@@ -220,11 +221,13 @@ export function Header({
             ? "WALLET"
             : isOptions
               ? "OPTIONS"
-              : isDelivery
-                ? "DELIVERY"
-                : isPerp
-                  ? "PERP"
-                  : "SPOT"}
+              : isGrid
+                ? "GRID"
+                : isDelivery
+                  ? "DELIVERY"
+                  : isPerp
+                    ? "PERP"
+                    : "SPOT"}
         </span>
       </div>
       <div className="terminal-switch page-switch" role="group" aria-label="Terminal page">
@@ -251,6 +254,14 @@ export function Header({
           onClick={() => selectView("delivery")}
         >
           Delivery
+        </button>
+        <button
+          type="button"
+          className={isGrid ? "active" : ""}
+          disabled={spotSymbols.length === 0}
+          onClick={() => onView("grid")}
+        >
+          Grids
         </button>
         <button
           type="button"
@@ -356,6 +367,11 @@ export function Header({
             </div>
           </div>
         </>
+      ) : isGrid ? (
+        <div className="wallet-header-context">
+          <strong>Spot Grid</strong>
+          <span className="muted small">existing spot targets · ledger-side MVP</span>
+        </div>
       ) : isOptions ? (
         <div className="wallet-header-context options-header-context">
           <strong>{optionsUnderlying}/USD options</strong>
@@ -403,7 +419,7 @@ export function Header({
             }}
           />
         </label>
-        {!isWallet && !isOptions ? (
+        {!isWallet && !isOptions && !isGrid ? (
           <>
             {activeTarget?.marketHours ? (
               <span

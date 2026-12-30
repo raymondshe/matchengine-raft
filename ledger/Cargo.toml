@@ -1,6 +1,6 @@
 [package]
 name = "matchengine-ledger"
-version = "0.0.21"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -22,6 +22,7 @@ futures = "0.3.34"
 matchengine-raft = { path = "../match_engine" }
 matchengine-service = { path = "../shared/service" }
 matchengine-ledger-kit = { path = "../shared/ledger-kit" }
+matchengine-grid-core = { path = "../grid-core" }
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 # Keep the runtime crates and the serde append response on the same release;
 # the 0.10.x sub-crates are not mix-and-match.

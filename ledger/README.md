@@ -19,7 +19,7 @@ independently. The options ledger is not this spot schema (see the
 **Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
 batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and
 settlement, three-voter failover, follower reads, per-target ingestor Lease/HPA, reconciliation and
-the shared backup/restore drill (wire **v7**, snapshot **v9**).
+the shared backup/restore drill (wire **v8**, snapshot **v11**).
 
 ## 🗺️ Spot service map
 

@@ -943,6 +943,7 @@ fn owner_label(owner: AccountOwner) -> String {
         AccountOwner::Suspense => "suspense".to_string(),
         AccountOwner::Fee => "fee".to_string(),
         AccountOwner::Clearing => "clearing".to_string(),
+        AccountOwner::Strategy { user, strategy_id } => format!("strategy:{user}:{strategy_id}"),
     }
 }
 

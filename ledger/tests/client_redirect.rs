@@ -13,6 +13,8 @@ use matchengine_ledger::api::pb::AwaitPendingRequest;
 use matchengine_ledger::api::pb::ChangeMembershipRequest;
 use matchengine_ledger::api::pb::CursorRequest;
 use matchengine_ledger::api::pb::CursorResponse;
+use matchengine_ledger::api::pb::GridsRequest;
+use matchengine_ledger::api::pb::GridsResponse;
 use matchengine_ledger::api::pb::InitRequest;
 use matchengine_ledger::api::pb::ListOrdersRequest;
 use matchengine_ledger::api::pb::OrderRequest;
@@ -172,6 +174,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<PendingAmendsRequest>,
     ) -> Result<Response<PendingAmendsResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn list_grids(
+        &self,
+        _request: Request<GridsRequest>,
+    ) -> Result<Response<GridsResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -432,6 +441,26 @@ impl LedgerApi for Leader {
         )
         .unwrap();
         Ok(Response::new(PendingAmendsResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
+    }
+
+    async fn list_grids(
+        &self,
+        _request: Request<GridsRequest>,
+    ) -> Result<Response<GridsResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &matchengine_ledger::grid::GridListView {
+                policy: matchengine_ledger::grid::GridPolicy::default(),
+                grids: Vec::new(),
+            },
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(GridsResponse {
             payload: payload.into(),
             seq: 7,
         }))

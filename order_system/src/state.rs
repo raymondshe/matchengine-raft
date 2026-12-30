@@ -77,6 +77,8 @@ use crate::freeze::validate_leverage;
 use crate::ledger_flow::AssetBalance;
 use crate::ledger_flow::LedgerEnforcement;
 use crate::ledger_flow::LedgerIntent;
+
+mod grid;
 use crate::ledger_flow::validate_spot_order_terms;
 use crate::market_hours::MarketCalendar;
 use crate::market_hours::MarketHoursSpec;

@@ -40,6 +40,12 @@ jobs:
         env:
           MATCHENGINE_TEST_TIMEOUT_SCALE: "2"
         run: cargo test --manifest-path match_engine/Cargo.toml
+      - name: Grid core format
+        run: cargo fmt --manifest-path grid-core/Cargo.toml --all -- --check
+      - name: Grid core clippy
+        run: cargo clippy --manifest-path grid-core/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Grid core test
+        run: cargo test --manifest-path grid-core/Cargo.toml --locked
       - name: Spot ledger tests
         run: cargo test --manifest-path ledger/Cargo.toml --locked --tests
       - name: Demo format
@@ -224,3 +230,5 @@ jobs:
         run: cargo check --manifest-path k8s_control_plane/Cargo.toml --all-targets --locked
       - name: Check delivery-ledger MSRV
         run: cargo check --manifest-path delivery_ledger/Cargo.toml --all-targets --locked
+      - name: Check grid-core MSRV
+        run: cargo check --manifest-path grid-core/Cargo.toml --all-targets --locked

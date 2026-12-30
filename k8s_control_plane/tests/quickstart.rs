@@ -279,7 +279,7 @@ fn quickstart_ingresses_publish_terminal_console_and_orders() {
         .expect("rendered terminal Deployment");
     assert_eq!(
         deployment["spec"]["template"]["spec"]["containers"][0]["image"],
-        "matchengine-trading-terminal:0.0.41"
+        "matchengine-trading-terminal:0.5.0"
     );
     let kustomization = include_str!("../deploy/quickstart/kustomization.yaml");
     assert!(kustomization.contains("- ingress.yaml"));

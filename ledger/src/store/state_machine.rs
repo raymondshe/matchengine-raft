@@ -32,6 +32,8 @@ use crate::state::CanonicalStateV4;
 use crate::state::CanonicalStateV5;
 use crate::state::CanonicalStateV6;
 use crate::state::CanonicalStateV7;
+use crate::state::CanonicalStateV9;
+use crate::state::CanonicalStateV10;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
@@ -45,10 +47,14 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
 /// v5 adds `OutboxState::Quarantined` and the replicated target close-only
 /// gate. v6 adds the replicated dispatcher outbox leases. v7 adds the
 /// terminal-order retention watermark. v8 adds the durable
-/// `order_id -> clientOrderId` mapping. v4/v5/v6/v7 bodies use their explicit
-/// canonical shapes because postcard has no field defaults; the migrations
-/// set the newer fields empty.
-const SNAPSHOT_VERSION: u32 = 9;
+/// `order_id -> clientOrderId` mapping. v10 adds replicated grid strategies,
+/// transfers, policy, strategy holds and outbox traffic classes. v11 adds the
+/// per-strategy engine symbol id map. v4..v10 bodies use their explicit
+/// canonical shapes because postcard has no field defaults; the migrations set
+/// the newer fields empty.
+const SNAPSHOT_VERSION: u32 = 11;
+const SNAPSHOT_VERSION_V10: u32 = 10;
+const SNAPSHOT_VERSION_V9: u32 = 9;
 const SNAPSHOT_VERSION_V8: u32 = 8;
 const SNAPSHOT_VERSION_V7: u32 = 7;
 const SNAPSHOT_VERSION_V6: u32 = 6;
@@ -86,6 +92,20 @@ pub struct LedgerStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV10<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV10,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV9<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV9,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -318,6 +338,13 @@ impl LedgerStateMachine {
     /// Pending outbox records in dispatch order.
     pub async fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
         self.inner.lock().await.state.pending_outbox(limit)
+    }
+
+    /// Grid list projection for one user and the applied sequence watermark
+    /// under one state lock.
+    pub async fn grid_list_with_seq(&self, user: u64) -> (crate::grid::GridListView, u64) {
+        let inner = self.inner.lock().await;
+        (inner.state.grid_views(user), inner.state.seq())
     }
 
     /// Dispatched-amend views awaiting ordered-event confirmation, with the
@@ -586,6 +613,8 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .expect("slice length checked"),
     );
     if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V10
+        && version != SNAPSHOT_VERSION_V9
         && version != SNAPSHOT_VERSION_V8
         && version != SNAPSHOT_VERSION_V7
         && version != SNAPSHOT_VERSION_V6
@@ -612,7 +641,21 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
         ));
     }
 
-    let (meta, state) = if version == SNAPSHOT_VERSION_V4 {
+    let (meta, state) = if version == SNAPSHOT_VERSION_V10 {
+        let payload: SnapshotFileV10<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V9 || version == SNAPSHOT_VERSION_V8 {
+        let payload: SnapshotFileV9<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V4 {
         let payload: SnapshotFileV4<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (
@@ -641,8 +684,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             LedgerState::from_canonical(payload.state.into()),
         )
     } else {
-        // v8 and v9 share the CanonicalState shape; v9 adds the Clearing
-        // account owner and routed posting command without changing fields.
+        // v10 adds replicated grid state; v8/v9 decode via CanonicalStateV9.
         let payload: SnapshotFile<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (payload.meta, LedgerState::from_canonical(payload.state))

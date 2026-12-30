@@ -9,6 +9,8 @@ mod error;
 mod event_hub;
 mod exchange_api;
 mod freeze;
+mod grid;
+mod grid_api;
 mod grpc_runtime;
 mod health;
 mod ledger_flow;
@@ -972,6 +974,11 @@ async fn main() -> anyhow::Result<()> {
             .service(metrics::latency_status)
             .service(api::public_backends)
             .service(api::assets)
+            .service(grid_api::grids)
+            .service(grid_api::create_grid)
+            .service(grid_api::grid_policy)
+            .service(grid_api::grid_action)
+            .service(grid_api::grid_funds)
             .service(private_assets::private_assets)
             .service(private_events::private_events)
             .service(private_stream::private_stream)

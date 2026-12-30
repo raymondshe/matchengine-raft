@@ -323,10 +323,37 @@ Base path: `http://<bff>/api/v1`. Mutations require the action header (`X-Demo-A
 | `POST` | `/symbol?target=…` | Configure the one symbol before trading (operator/lab) |
 | `POST` | `/wallet/transfer` | Spot ↔ perp/options collateral transfer |
 | `GET` | `/wallet/transfers?user_id=…` | Merged transfer history |
+| `GET` | `/grids?target=…&user_id=…` | ForEx grid list for one user plus the replicated grid policy (`policy`, `grids`, `seq`) |
+| `POST` | `/grids` | Create and immediately activate a ForEx EUR/USD grid (ledger `CreateGrid`) |
+| `POST` | `/grids/policy` | Operator/lab: update the replicated grid policy and kill switch on every shard of the target cell |
+| `POST` | `/grids/{strategy_id}/{action}` | Grid lifecycle fence: `action` is `pause`, `resume`, `stop` or `close`; body `{target, user_id, client_command_id?}` |
+| `POST` | `/grids/{strategy_id}/funds/{direction}` | Live parent↔strategy transfer: `direction` is `add` or `take`; body `{target, user_id, asset, amount, client_transfer_id?, expected_revision?}` |
 | `GET` | `/health`, `/ready` (BFF root, not `/api/v1`) | BFF liveness/readiness |
 
 The spot and perpetual BFF share the same place/cancel/amend/state shapes. The product comes from
 the target (`product: "spot"` or `"perpetual"`).
+
+#### 3.1.1 Spot grid MVP routes
+
+The grid MVP runs on existing spot targets (`gbpusd`, `spyiusd`, ...). The target's replicated
+symbol config supplies base/quote asset ids, price tick, lot step and engine symbol id; the grid's
+ledger target is the target's configured ledger target (for example `gbpusd` target `1`,
+`spyiusd` target `5`). All mutations require `X-Demo-Action: submit` and are idempotent at the
+ledger; reads are scoped to the user's ledger shard. Full paths:
+
+- `GET /api/v1/grids` — list the user's grids for the target plus the replicated policy and
+  `target` metadata (`symbol`, `base_asset`/`quote_asset`, `price_tick`, `quantity_step`,
+  `price_decimals`, `quantity_decimals`, `suggested_*` from the live book).
+- `POST /api/v1/grids` — create/activate on a spot target (`lower_price`, `upper_price`,
+  `grid_count`, `quantity_per_grid`, `reference_price`, optional `take_profit_price`,
+  `stop_loss_price`, `range_action`); rules come from the target's symbol config.
+- `POST /api/v1/grids/policy` — operator/lab policy and kill switch.
+- `POST /api/v1/grids/{strategy_id}/{action}` — `pause`, `resume`, `stop`, `close`.
+- `POST /api/v1/grids/{strategy_id}/funds/{direction}` — `add` or `take` parent↔strategy funds
+  (`asset` is the target's base/quote code).
+
+Child orders are ledger outbox intents dispatched to the target's matching engine as post-only
+orders; the fill-driven replenishment hook is not wired yet in this MVP.
 
 ### 3.2 Place ticket
 

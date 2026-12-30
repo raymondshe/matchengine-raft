@@ -64,7 +64,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Packed
-  image: matchengine-raft:0.0.41
+  image: matchengine-raft:0.5.0
   replicas: 3
   httpWrites: false
   defaultProcessResources:
@@ -268,7 +268,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Packed
-  image: matchengine-raft:0.0.41
+  image: matchengine-raft:0.5.0
   replicas: 3
   httpWrites: false
   defaultProcessResources:
@@ -1630,7 +1630,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Packed
-  image: matchengine-raft:0.0.41
+  image: matchengine-raft:0.5.0
   replicas: 3
   # The catalog name follows <target>-<expiry-date>; the workload name stays
   # `quick-options` so the StatefulSet, Services and PVCs created for this
@@ -2558,7 +2558,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-marketdata:0.0.41
+  image: matchengine-marketdata:0.5.0
   # The client-facing service is a stateless read-only history reader so its
   # Deployment can roll and scale under the HPA. The single writable history
   # writer below owns TDengine bars and the ReadWriteOnce spool PVC.
@@ -2660,7 +2660,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-marketdata:0.0.41
+  image: matchengine-marketdata:0.5.0
   history:
     url: http://tdengine.match-quickstart.svc.cluster.local:6041
     database: market_bars
@@ -2754,7 +2754,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-ledger:0.0.41
+  image: matchengine-ledger:0.5.0
   release:
     wireVersion: 7
     snapshotVersion: 9
@@ -2814,7 +2814,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-ledger:0.0.41
+  image: matchengine-ledger:0.5.0
   release:
     wireVersion: 7
     snapshotVersion: 9
@@ -2867,7 +2867,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-perp-ledger:0.0.41
+  image: matchengine-perp-ledger:0.5.0
   release:
     wireVersion: 8
     snapshotVersion: 9
@@ -2969,7 +2969,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-perp-ledger:0.0.41
+  image: matchengine-perp-ledger:0.5.0
   release:
     wireVersion: 8
     snapshotVersion: 9
@@ -3068,7 +3068,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-options-ledger:0.0.41
+  image: matchengine-options-ledger:0.5.0
   replicas: 1
   storage:
     className: local-path
@@ -3363,7 +3363,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: router
-          image: matchengine-ledger:0.0.41
+          image: matchengine-ledger:0.5.0
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/ingestor"]
           args:
@@ -3441,7 +3441,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: router
-          image: matchengine-ledger:0.0.41
+          image: matchengine-ledger:0.5.0
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/ingestor"]
           args:
@@ -3519,7 +3519,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: router
-          image: matchengine-perp-ledger:0.0.41
+          image: matchengine-perp-ledger:0.5.0
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-ingestor"]
           args:
@@ -3571,7 +3571,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-order-system:0.0.41
+  image: matchengine-order-system:0.5.0
   port: 24300
   replicas: 1
   requireLedger: true
@@ -3691,7 +3691,7 @@ metadata:
     app.kubernetes.io/part-of: matchengine-quickstart
 spec:
   cell: quickstart
-  image: matchengine-trading-terminal:0.0.41
+  image: matchengine-trading-terminal:0.5.0
   replicas: 1
   port: 8080
   ingress: terminal.match-quickstart.example
@@ -4232,7 +4232,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: pricer
-          image: matchengine-options-ledger:0.0.41
+          image: matchengine-options-ledger:0.5.0
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/options-pricer"]
           args:
@@ -5028,7 +5028,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: seed
-          image: matchengine-ledger:0.0.41
+          image: matchengine-ledger:0.5.0
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           args:

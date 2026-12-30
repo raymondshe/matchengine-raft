@@ -270,6 +270,46 @@ impl LedgerEnforcement {
         Ok(first)
     }
 
+    /// Reads the user's grid strategies and replicated grid policy from the
+    /// shard that owns `user`.
+    pub async fn grid_list(
+        &self,
+        user: u64,
+    ) -> Result<(matchengine_ledger::grid::GridListView, u64), ApiError> {
+        let client = self.clients.for_user(user)?;
+        let view = client
+            .list_grids_shared(user, client.last_seq())
+            .await
+            .map_err(ledger_client_error)?;
+        Ok((view, client.last_seq()))
+    }
+
+    /// Applies a cell-wide replicated grid policy command to every shard route.
+    pub async fn grid_policy_all(&self, command: LedgerCommand) -> Result<(), ApiError> {
+        for index in 0..self.clients.routes().len() {
+            let response = self.submit_on(index, command.clone()).await?;
+            if let LedgerOutcome::Rejected { code } = response.outcome {
+                return Err(grid_error(code));
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits one grid command on the shard that owns `user` and maps ledger
+    /// grid rejections to typed API errors.
+    pub async fn grid_submit(
+        &self,
+        user: u64,
+        command: LedgerCommand,
+    ) -> Result<matchengine_ledger::types::LedgerResponse, ApiError> {
+        let index = self.clients.index_for_user(user)?;
+        let response = self.submit_on(index, command).await?;
+        if let LedgerOutcome::Rejected { code } = response.outcome {
+            return Err(grid_error(code));
+        }
+        Ok(response)
+    }
+
     /// Reads the user's ledger balances for the symbol's base and quote
     /// assets. The ledger is the authority; the order-system freeze remains a
     /// demo estimate.
@@ -1239,6 +1279,37 @@ fn ledger_client_error(error: LedgerClientError) -> ApiError {
         }
         LedgerClientError::Transport(message) => ApiError::unavailable(message),
         other => ApiError::decode(other.to_string()),
+    }
+}
+
+/// Maps ledger grid rejections to the BFF error contract.
+fn grid_error(code: LedgerErrorCode) -> ApiError {
+    match code {
+        LedgerErrorCode::GridDisabled => ApiError::conflict(
+            "grid_disabled",
+            "grid trading is disabled on this ledger cell",
+        ),
+        LedgerErrorCode::GridLimit => ApiError::conflict("grid_limit", "grid limit reached"),
+        LedgerErrorCode::GridInvalid => {
+            ApiError::bad_request("grid_invalid: invalid grid parameters or unknown strategy")
+        }
+        LedgerErrorCode::GridState => ApiError::conflict(
+            "grid_state_conflict",
+            "command conflicts with the current grid state",
+        ),
+        LedgerErrorCode::GridCrowding => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "grid_crowding_limit",
+            "grid concentration or traffic admission limit reached",
+        ),
+        LedgerErrorCode::InsufficientFunds => ApiError::conflict(
+            "grid_insufficient_funds",
+            "insufficient funds for this grid operation",
+        ),
+        LedgerErrorCode::TargetClosed => {
+            ApiError::conflict("grid_lifecycle_blocked", "trading target is close-only")
+        }
+        other => ledger_error(other),
     }
 }
 

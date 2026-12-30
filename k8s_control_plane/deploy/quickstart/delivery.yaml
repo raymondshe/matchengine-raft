@@ -109,7 +109,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Packed
-  image: matchengine-raft:0.0.41
+  image: matchengine-raft:0.5.0
   replicas: 3
   httpWrites: false
   # Delivery contracts are registered through MarketDataRegistration; the
@@ -267,7 +267,7 @@ metadata:
     app.kubernetes.io/part-of: matchengine-quickstart
 spec:
   cell: quickstart
-  image: matchengine-delivery-ledger:0.0.41
+  image: matchengine-delivery-ledger:0.5.0
   release:
     wireVersion: 1
     snapshotVersion: 1
@@ -409,7 +409,7 @@ metadata:
     app.kubernetes.io/part-of: matchengine-quickstart
 spec:
   cell: quickstart
-  image: matchengine-delivery-ledger:0.0.41
+  image: matchengine-delivery-ledger:0.5.0
   release:
     wireVersion: 1
     snapshotVersion: 1

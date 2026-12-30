@@ -1,0 +1,11 @@
+[package]
+name = "matchengine-grid-core"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Pure deterministic grid trading state machine shared by spot, perp and delivery ledgers"
+
+[workspace]
+
+[dependencies]

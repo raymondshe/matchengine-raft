@@ -1679,7 +1679,7 @@ checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
 name = "matchengine-delivery-ledger"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1713,8 +1713,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "matchengine-grid-core"
+version = "0.5.0"
+
+[[package]]
 name = "matchengine-ledger"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1724,6 +1728,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "futures",
+ "matchengine-grid-core",
  "matchengine-ledger-kit",
  "matchengine-raft",
  "matchengine-service",
@@ -1748,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-ledger-kit"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1772,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-options-ledger"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1808,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-perp-ledger"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1844,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-raft"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "actix-web",
  "async-stream",
@@ -1878,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-raft-demo"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "actix-web",
  "actix-ws",
@@ -1912,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "matchengine-service"
-version = "0.0.21"
+version = "0.5.0"
 dependencies = [
  "reqwest",
  "serde",

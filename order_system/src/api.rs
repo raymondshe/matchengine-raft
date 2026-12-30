@@ -491,7 +491,7 @@ pub async fn configure_symbol(
     }
 }
 
-fn action_headers_ok(request: &HttpRequest) -> bool {
+pub(crate) fn action_headers_ok(request: &HttpRequest) -> bool {
     let origin = request
         .headers()
         .get("origin")

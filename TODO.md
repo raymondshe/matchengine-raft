@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-29. Working roadmap only; completed work lives in
+Last reviewed: 2026-12-30. Working roadmap only; completed work lives in
 [`docs/HISTORY.md`](./docs/HISTORY.md) and git history (`git log -- TODO.md`). Measurements remain
 in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current
 branch state.
@@ -15,10 +15,26 @@ every-append fsync (`RAFT_WAL_FSYNC_MS=0`) and opt into async WAL (`raft.asyncWa
 `MATCHENGINE_ASYNC_WAL=1`) with `raft.coreWorkers: 2` (`RAFT_CORE_WORKERS=2`).
 
 The spot, perpetual, options and delivery-futures ledgers are separate OpenRaft services:
-`ledger/` (wire 7, snapshot 9), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`
+`ledger/` (wire 8, snapshot 11), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`
 (wire 3, snapshot 5) and `delivery_ledger/` (wire 1, snapshot 1, `MRDLVSNAP`). The spot and perp
 ledgers implement order intents, replicated outbox leases, ordered engine-event application,
-settlement and the spot escrow bridge.
+settlement and the spot escrow bridge. All Rust crates and the terminal are at version `0.5.0`;
+the quickstart manifests use `0.5.0` image tags.
+
+Grid trading is an **active product track** (docs in `docs/grid/`): `grid-core/` provides the pure
+deterministic grid state machine; the spot ledger owns `AccountOwner::Strategy` sub-accounts and
+append-only grid commands (`CreateGrid`/`FenceGrid`/`ResumeGrid`/`ApplyGridObservation`/
+`TransferStrategyFund`/`SetGridPolicy`/`PauseAllGrids`), pod-addressed strategy holds, `ListGrids`
+reads and per-strategy engine symbol ids (snapshot v11). The order BFF exposes `/api/v1/grids*`
+(target-aware create/list/pause/resume/stop/close/add-funds/take-funds/policy using each spot
+target's real symbol config), and the terminal has the Spot Grid workspace (`?view=grid`). The
+ledger/BFF/terminal MVP is live on the OrbStack lab for existing spot targets (GBP/USD, SPYI/USD)
+with child orders resting on the target books; fill-driven replenishment, the grid observer,
+private-stream grid frames and control-plane observer/limit wiring remain open. Design/decisions:
+[`docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md`](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md),
+[`docs/grid/GRID_TRADING_ARCHITECTURE.md`](./docs/grid/GRID_TRADING_ARCHITECTURE.md),
+[`docs/grid/GRID_TRADING_DECISIONS.md`](./docs/grid/GRID_TRADING_DECISIONS.md),
+[`docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md`](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
 The ledger gRPC APIs use zero-copy `Bytes` envelopes with a sharded bounded buffer pool,
 identical postcard wire versions, and an opt-in `RAFT_CORE_WORKERS` dedicated Raft runtime across
 all four ledger binaries (#41c).
@@ -39,7 +55,8 @@ projections and `backup --kind delivery-ledger`; remaining delivery follow-ups a
 
 The public REST functional integration suite is implemented in Rust under `tests/api/` (Phases
 0–3: 46 cases covering foundation, smoke, spot, perp, delivery, options and cross-product,
-131-route manifest with 125 implemented / 6 excluded / 0 unowned, exact-decimal oracle; OrbStack
+136-route manifest with 125 implemented / 5 planned (`/api/v1/grids*`) / 6 excluded / 0 unowned,
+exact-decimal oracle; OrbStack
 front door `http://127.0.0.1:8080` with fixed user `1000`; `./tests/api/run-all.sh`). Lifecycle
 fixture gaps are pinned in `tests/api/manifests/routes.json`; Track B semantic/recovery assurance
 remains **#68b**, detailed in [`docs/API_FUNCTIONAL_TEST_PLAN.md`](./docs/API_FUNCTIONAL_TEST_PLAN.md).
@@ -53,7 +70,8 @@ release/capacity gates, scheduled signed backups and a manager GUI/API. The quic
 perp user-range ledger shards, the delivery cells `delivery-btc`/`delivery-eth` with per-cell
 worker supervisors, the options ledger, the shared order BFF, market-data service and terminal.
 The React terminal
-(`trading_terminal/`) is the shared chain-first spot/perp/delivery/options desk. It is
+(`trading_terminal/`) is the shared chain-first spot/perp/delivery/options desk, plus the Spot Grid
+workspace (`?view=grid`) for the active Grid trading product track. It is
 WebSocket-first: the private-stream `SNAPSHOT` seeds own orders, assets and the perp/delivery
 account block; normalized frames patch locally; only explicit writes, errors, bounded
 reconciliation and a disconnected fallback use scoped REST (`openOrders`,
@@ -61,14 +79,14 @@ reconciliation and a disconnected fallback use scoped REST (`openOrders`,
 documents publish only sanitized public metadata. The live-terminal review follow-ups (#64) are
 complete in [`docs/HISTORY.md`](./docs/HISTORY.md).
 
-**Working order (2026-12-29).** The active ranked queue contains only unblocked work: the
-lab-verifiable public REST functional assurance first delivery (#68a, P0), the P1
+**Working order (2026-12-30).** The active ranked queue contains only unblocked work: the P1
 correctness/security/rollout/projection gates (#13a, #7b–#7c, #40a, #20a, #38a) plus Track B
 semantic/recovery assurance (#68b, P1), the P2 platform/evidence/product queue (#31, #33, #17,
 #25, #62g, #62h, #15, #24, #67f–#67i), and the P3 polish/hardening/enhancement items. Keep the
 P0 production gates and blocked/multi-host evidence (#1a/#1c/#1d/#1e, #61a, #9/#10),
 trigger-gated #12, benchmark-blocked #32, deferred #34/#43c/#43e/#53e and the #65 forecast in the
-non-ranked track below; postponed user-auth items stay out of the queue.
+non-ranked track below; postponed user-auth items stay out of the queue. The Grid trading track
+(#69) is merged into the ranked table: #69b/#69c are P1 and #69d–#69f head the P2 block.
 
 The ledger scale storage implementation (#43c) and the remaining #43e migration/fencing pieces are deferred; the static two-shard spot/perp user-range slice landed on 2026-12-20. The direct-etcd billboard service (#53e) is deferred.
 User-management and user-facing authentication work (#1b, #37g, #40b, #18d) is postponed until an
@@ -86,9 +104,9 @@ parked/blocked/deferred/forecast items carry no active rank and do not count as 
 lab. `Pri` is production severity. `Lab` says whether the full item can be reproduced on the
 single-host OrbStack lab: **yes** = end-to-end, **partial** = a meaningful subset, **no** = needs a
 second host, external object storage/CSI or a blocked benchmark, **n/a** = documentation. Product
-critical paths are the strategic exception to the lab-only ranking rule: options and delivery
-futures are the current product tracks. Within the lab tier: correctness/data integrity, security,
-rollout/evidence, performance, then docs/optional.
+critical paths are the strategic exception to the lab-only ranking rule: options, delivery futures
+and the active Grid trading track are the current product tracks. Within the lab tier:
+correctness/data integrity, security, rollout/evidence, performance, then docs/optional.
 
 ## Postponed: user management and user-facing authentication
 
@@ -148,14 +166,16 @@ deferred)** — product-scoped user-range cells, sequence→cell router and cros
 
 ## Ranked queue (authoritative)
 
-**Priority review (2026-12-29).** Only unblocked, actionable items carry ranks. The public REST
-functional assurance first delivery (#68a, Track A) is P0 and ranks first; Track B
-semantic/recovery assurance (#68b) is P1 and follows the unblocked production P1 gates. P1 also
-covers the correctness/security/rollout/projection gates; P2 covers the
-platform/evidence/product follow-up queue; P3 covers optional polish, hardening, deferred
-experiments and enhancements. Options remains the top product track, and delivery V1 follow-ups
-are now tracked explicitly as #66c–#66g; no unblocked P2/P3 item precedes an unblocked P1 item.
-The 2026-12-17 live terminal review findings are complete in `docs/HISTORY.md`. Blocked,
+**Priority review (2026-12-30).** Only unblocked, actionable items carry ranks. The active table
+starts with the unblocked P1 correctness/security/rollout/projection gates and Track B
+semantic/recovery assurance (#68b, P1); there is no lab-ranked P0 item (production P0 gates stay
+in the non-ranked track). Public REST functional assurance Track A (#68a) is delivered and
+recorded in `docs/HISTORY.md`. P2 covers the platform/evidence/product follow-up queue; P3 covers
+optional polish, hardening, deferred experiments and enhancements. Options remains the top
+product track; the active Grid trading track has P1 fill-replenishment/observer work (#69b/#69c)
+and P2 stream/control/assurance work (#69d–#69f) near the front of their blocks, and delivery V1
+follow-ups are tracked explicitly as #66c/#66g; no unblocked P2/P3 item precedes an unblocked P1
+item. The 2026-12-17 live terminal review findings are complete in `docs/HISTORY.md`. Blocked,
 trigger-gated, deferred and forecast work is listed in the non-ranked track after the active table.
 
 **Priority rubric.** `Pri` is the execution priority for the next rounds, not the size of the item
@@ -179,48 +199,53 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- |
-| 1 | #68a | #68 | P0 | Functional/Assurance | Public REST functional suite — Track A first delivery | done | yes | Phases 0–3 delivered: 46 cases (`API-CON-01`–`07`, `API-SMOKE-01`, `API-SPT-01`–`11`, `API-PER-01`–`08`, `API-DLV-01`–`07`, `API-OPT-01`–`08`, `API-X-01`–`04`), 131-route manifest 125 implemented / 6 excluded / 0 planned / 0 unowned, exact decimal oracle, CI `api-tests` job and release-gate `./tests/api/run-all.sh`; live fixture gaps pinned in `tests/api/manifests/routes.json`. Detailed plan: [`docs/API_FUNCTIONAL_TEST_PLAN.md`](./docs/API_FUNCTIONAL_TEST_PLAN.md). |
-| 2 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
-| 3 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
-| 4 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
-| 5 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
-| 6 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
-| 7 | #38a | #38 | P1 | Scale/Projection | PostgreSQL schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
-| 8 | #68b | #68 | P1 | Assurance/Correctness | Semantic and recovery assurance — Track B | open | partial | Golden matching/property/differential tests, ledger invariants/conservation, snapshot/restart, Raft fault injection, idempotent outbox, settlement-source faults; complements Track A REST proof without letting REST tests claim consensus certification. See #68 below. |
-| 9 | #31 | — | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
-| 10 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
-| 11 | #17 | — | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
-| 12 | #25 | — | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core; rule evaluation must not add blocking per-order service hops (use the `#67a`/`#67c` audit). |
-| 13 | #62g | #62 | P2 | Observability | Resilience metrics, alerts and manager degradation truth | partial | yes | Remaining: alerts/panels for quarantine age, history lag/dropped events/bar gaps, BFF probe failures/restarts, pricer source errors/index-feed restarts/stale underlying-mark age and chain 503/fallback request rate, missing-mark warning throttling, worker reconnect failures and terminal data-health/degraded banner state; surface degraded components in manager health instead of green counts; restore the scaled-zero observability stack first. Builds on completed #61m/#64c; coordinates with #15. |
-| 14 | #62h | #62 | P2 | Evidence | Resilience fault-injection and recovery soak suite | open | yes | Scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts. Builds on completed #18a/#18b/#64c; coordinates with #62g. |
-| 15 | #15 | — | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; wire the `#67a` per-hop latency histograms and load-band data into Grafana panels/alerts; restore the scaled-zero `match-observability` stack first. |
-| 16 | #24 | — | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
-| 17 | #67f | #67 | P2 | Performance/Order | Event-driven bind waits and order-completion hop removal | partial | yes | Baseline single binds 10.78/10.75/9.64 ms p50 (spot/perp/delivery); amend/cancel 9.2–11.0 ms p50; 10-order batches 10.8/10.2/9.5/10.8 ms p50; `bff_outbox_wait` 6.82/18.87 p50/p99. **2026-12-27 wait2:** added ledger `WaitOrders` applied-sequence watches (single + batch across all four ledgers, `Unimplemented` fallback), preview consumption in the spot dispatcher, shard-first spot ledger ownership, removed amend/cancel re-reads, per-target options ingestor loops; live p50 5.96–6.50 ms single, 6.42–8.33 ms batch. **2026-12-27 finish (`0.0.41-67finish1/3`):** deployed every-append async WAL + `RAFT_CORE_WORKERS=2` on all engine shards, inline WAL page-cache append/`save_committed`, OpenRaft `broadcast_submitted_on_append`, BFF options sequence/chain/backends caches; canonical place bound 9.45/9.02/4.63/5.04 ms (spot/perp include 5 ms REST poll; delivery/options ticket wait), dedicated place_wait 5.29/4.94/4.46/5.31 p50; amend/cancel p50 5.49/4.99/4.93/1.52 and 5.59/4.93/4.51/1.35; batch p50 8.12/7.21/6.92/6.50; `bff_outbox_wait` 4.19/10.49 p50/p99; engine leader `raft_client_write` p50 2.88 ms/p99 6.3–11.5, `wal_fsync` p50 1.18–1.44/p99 3.7–6.8. Target p50 ≤2/p99 ≤5 **not met** on canonical every-append fsync; partial. |
-| 18 | #67g | #67 | P2 | Performance/Order | Options order-path latency and server-side batch cancel | partial | yes | Baseline options place HTTP 6.60/10.61 p50/p95, place bound 6.62/10.63, cancel settle 10.81/13.86, batch bound 10.78/15.96, cancel-all 33.01/43.92 (ten sequential DELETEs + polling). **2026-12-27 opt67g4:** native `POST /options/v1/orders/cancel/batch` (1–128 explicit ids across contracts; one `GetOrders` + one `SubmitBatch` per options ledger + `WaitOrders` terminal wait per ledger; per-item `BatchOrderResult`, idempotent/close-only-safe, fallback polling on `Unimplemented`), removed zero-wait bound probe and synchronous entry target-status read; waited place/amend/cancel 5.83/6.25/6.33, batch place 9.28, batch cancel 9.29/14.57 vs old 32.72/65.18. **2026-12-27 finish:** options ledger 5 ms single-flight sequence probe, 100 ms chain coalescing+ETag, shared backends cache and 10 ms JSON TTLs; deployed finish1/3. Dedicated 20 warm accept 1.18/1.34 p50/p99; 80 warm accept 1.45/5.19; cold 4.36/14.92; waited place/amend/cancel 4.94/5.20/5.02 p50 (p99 5.91/6.24/6.10); batch place wait 7.19/16.00; batch cancel 6.95/9.14 p50/p99 vs sequential 30.39/44.96 (canonical 8.69/13.78 with outlier); options engine leader `raft_client_write` p50 2.88/p99 9.44, `wal_fsync` p50 1.31/p99 6.29. Accept p50 met; 20-sample p99 met (80-sample p99 5.19 >5); waited p50 ≤2 and batch cancel p50 ≤5 **not met**; partial. |
-| 19 | #67h | #67 | P2 | Performance/Reads | Read/event concurrency and paging-tail latency | partial | yes | Baseline sequential reads 0.68–3.59 ms p50, 16-worker state p50 5.42–5.95/p90 11.35–12.66, spot events p50 10.7–24.5/p90 86–91 at ~160 KB pages. **2026-12-27 67h7:** serialized state/event/backends/options caches, 100-event default pages, parallel state reads, typed options serializers. **2026-12-27 finish (`0.0.41-67finish3`):** front-door nginx upstream HTTP/1.1 keep-alive (no `Connection: close`), 10 ms JSON poll-coalescing TTLs, coalesced 5 ms options sequence probes and 100 ms chain/ETag cache. Historical measurements (then-public `/api/v1/state` and pre-sanitized `/api/v1/backends`): canonical httpx sequential p50 state 0.50/perp 0.51/delivery 0.50/options 0.49/book 0.71/events 0.55/backends 0.54/chain 0.51/overview 1.06/mark 0.47 ms, p99 ≤3.5 except backends 10.17 host stall; raw ingress sequential p50 0.23–0.82 ms; raw-ingress 16-worker state spot 11,114 rps at 1.17/2.10/3.42 and perp 10,424 rps at 1.31/2.21/3.17 p50/p90/p99; events spot 7,841 rps at 1.70/2.84/4.30, perp 1.77/3.05, options 1.92/2.84; canonical httpx 16-worker events 4.80/8.21 p50/p90 (met), while its state 4.43/7.37 and 5.46/9.23 sat at the harness `/health` floor 4.69/8.05 ms (client-bound). **2026-12-28:** public `/api/v1/state` retired in favor of the private-stream `SNAPSHOT` and scoped reads, so the legacy state-concurrency gate is retired and the state rows are historical provenance only. **Remaining:** canonical `httpx` re-baseline of scoped user reads (`openOrders`, `/api/v1/perp/account`) and sanitized discovery, options overview p50 1.06→≤1 ms, and rare host p99 outliers; partial. |
-| 20 | #67i | #67 | P2 | Performance/Write-tail | Engine/BFF write tail and admission under HFT load | partial | yes | Four-node no-fsync sequential p50 186.8 µs/p99 368.9 µs, but preconnected 512–1,024 in-flight p99 5.76–8.74 ms; open-loop 5k service p99 3.57 ms HTTP/4.26 ms gRPC; BFF inline 5k service p99 11.29 ms. **2026-12-27 67i1:** process-wide multi-thread BFF gRPC runtime, sync client cache, payload move, targeted write-side cache invalidation/bounded JSON caches, engine weighted write admission (`--max-inflight-write-orders` 8192 order units, `in_flight_orders`/`peak_orders`/`order_limit`, HTTP+gRPC weight). **2026-12-27 finish:** async-WAL inline page-cache append/`save_committed`, OpenRaft `broadcast_submitted_on_append`, control-plane `raft.asyncWal`/`coreWorkers` deployed on all engine shards (`RAFT_WAL_FSYNC_MS=0`, `MATCHENGINE_ASYNC_WAL=1`, `RAFT_CORE_WORKERS=2`). Local `e2e` 5k offered/s `RAFT_CORE_WORKERS=2` service p50 1.22/p90 2.75/p99 4.43 ms (from 8.47; `raft_client_write` p50 0.59/p99 2.36), microburst p50 10.73/p99 13.21; 4-node no-fsync preconnected 256/512/1024 p99 3.80/13.87/6.97 ms; 4-node every-append async WAL seq p50 12.08/p99 18.28 ms (79 writes/s, leader `wal_fsync` p50 3.93/p99 12.58); live 3-voter leaders `raft_client_write` p50 2.88/p99 6.3–11.5, `wal_fsync` p50 1.18–1.44/p99 3.7–6.8. Targets 5k p99 ≤1, sustained p99 ≤5 at 512/1024 and durable ≤2 **not met**; partial. |
-| 21 | #29 | — | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
-| 22 | #61q | #61 | P3 | Ops-Console | Control-plane accessibility, focus and dialog semantics (OPS-17) | open | yes | Role=dialog/aria-modal/focus trap+restore for modals, fix nav aria semantics, add reduced-motion support, wrap tables and improve small-screen behavior. Review OPS-17. |
-| 23 | #61p | #61 | P3 | Ops-Console | Console proxy depth: /ready, metrics summary, pod selection, action-log shipping (OPS-16) | open | yes | Expose selected read-only `/ready`/metrics summaries through the proxy, ship persisted console action logs to an external sink, allow pod selection per process and tighten per-kind whitelists. Review OPS-16. |
-| 24 | #61r | #61 | P3 | Ops-Console | Operator workflow enhancements (OPS-18) | open | yes | Cell overview/health wall, global search/filter, bulk guarded actions with per-item results, change history/rollback, config diff, secret-reference preflight and SSE live updates. Review OPS-18. |
-| 25 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | 2026-12-22 landed: chart MA/EMA/BOLL/VWAP overlays with persisted toggles and OHLCV crosshair legend, mark/index lines, fullscreen, 30m interval and accessible data table; option direct contract search and favorite strikes/filter; wallet hide-zero balances and copy transfer IDs. Remaining: Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: chart drawings/alerts/multi-layout/compare and extra intervals, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, session/build-update persistence and Reload notice, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
-| 26 | #63n | #63 | P3 | Optional | BFF and market-data enhancement suite | open | partial | Remaining optional slices: WebSocket trading API, OCO/order lists, MMP (MMP/pre-margin evaluation coordinates `#67d`), portfolio/SPAN margin views (coordinate #46g D19), richer options risk analytics and full Binance SDK auth/signing (postponed under #37g/#1b), plus 2026-12-17 report protocol backlog: deeper depth defaults, ETag/304 adoption for discovery polling (chain ETag/304 landed under #67h) and options-mark history analytics. Source: interface review §5; live-terminal reports. |
-| 27 | #28 | — | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
-| 28 | #30 | — | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions; evaluate SBE/protobuf edge and compact binary/public-private market-data ideas using the `#67a` attribution, keeping JSON/REST/WS breadth and TLS. |
-| 29 | #27 | — | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4, plus responder/follower-apply/save-committed measurement gaps. Bench first; use the `#67a`/`#67b` per-hop and load-band harness; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
-| 30 | #66g | #66 | P3 | Delivery/Mark | Delivery SMA-basis and multi-venue USD index refinement | open | yes | Implement 30-second SMA basis and multi-venue USD index aggregation for `delivery-mark`; current V1 mark equals the Binance spot index proxy in live mode (`mockIndex` only for offline mode; live failures are unhealthy and not checkpointed). |
-| 31 | #66c | #66 | P3 | Delivery/Hardening | Delivery futures Phase 4 hardening | open | yes | Scale/perf/soak, failure/restart drills, quickstart expiry/settlement/rollover demo, optional Binance `/dapi/v1` compatibility, shared extraction cleanup and acceptance evidence. |
-| 32 | #67b | — | P3 | Performance/Evidence | Tail-oriented load-band and microburst regression suite | open | yes | Deterministic load-band/microburst/matched-load replays, a separate load-generator process, and a pinned/manual report for P99.9/max/worst-second recovery; keep shared CI gates on deterministic algorithmic/allocation bounds and document A/B symmetry for BFF replicas/voters. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §4.2–§4.4, §9.3 step 7.
-| 33 | #67d | — | P3 | Product/Performance | Pre-margin/risk-bypass product evaluation (MMP-like) | open | partial | Measure per-request margin/stress/risk cost; evaluate bounded pre-collateralization/pre-held holds and market-maker eligibility with explicit freeze/cancel/breach semantics; keep ledger-authoritative risk and replay determinism; measure spreads/depth/fill/implementation shortfall as well as latency; no generic speed bump or default risk weakening. Coordinates `#63n` MMP, `#25` pre-trade rules and `#46g` D19. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §4.5, §9.3 steps 3/8.
-| 34 | #67e | — | P3 | Deployment/Performance | Low-latency deployment profile validation | open | partial | Optional opt-in Linux/Kubernetes profile for dedicated engine/ledger cells (dedicated node pool/Guaranteed QoS, static CPU manager/pinning and IRQ isolation guidance, placement/topology trade-offs) with measured pinned benchmark evidence; do not change defaults, promise cloud microsecond parity or remove TLS/DR guarantees; bare-metal/PTP workflow remains `#10`. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §9.3 step 4, §5.4.
-| 35 | #67k | #67 | P3 | Performance/Durability | Durable write path and WAL fsync tail | open | partial | Profile B single-node every-append is 262 writes/s with p50/p99 3.9/5.0 ms and fsync ~97% of sequential latency; 10 ms periodic p99 2.2–3.0 ms; 2026-12-27 local four-node every-append async WAL (`RAFT_CORE_WORKERS=2`) sequential 79 writes/s p50/p99 12.08/18.28 ms (leader `wal_fsync` p50 3.93/p99 12.58, follower p50 9.44/p99 18.87–20.97); live three-voter async-WAL leaders `wal_fsync` p50 1.31–1.44/p99 3.67–6.82 ms. Measure four-voter durable modes on Linux/NVMe; target durable p99 ≤2 ms without weakening the four-voter contract. |
-| 36 | #67l | #67 | P3 | Performance/Scale | Options-ledger 1M-position apply/risk tail | open | partial | Overlapping apply COW copy 2.59 ms at 100k → 88–152 ms at 1M; 128-contract risk sweep 25.7 → 313.9 ms; snapshot encode 206.9 ms / restore 829.2 ms. Move COW/risk/snapshot work off the apply hot path; target apply p99 ≤100 µs and no >1 ms apply stall at 1M positions. |
-| 37 | #67m | #67 | P3 | Performance/Market-data | Market-data end-to-end latency and fan-out efficiency | open | partial | Current evidence is throughput/bytes/RSS only (158–186k frames/s at 16–64 clients; 4,096×4 mixed 702,258 frames/5 s at ~6.5 cores and 764–969 MiB; public/private ordering median −36 µs) with no publish→Aeron/NATS→WebSocket p50/p99. Add wire-timestamp histograms under load/microburst; target lab p50 ≤500 µs/p99 ≤2 ms and bounded-queue recovery; reduce fan-out copies/CPU. |
+| 1 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
+| 2 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
+| 3 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
+| 4 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
+| 5 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
+| 6 | #38a | #38 | P1 | Scale/Projection | PostgreSQL schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
+| 7 | #68b | #68 | P1 | Assurance/Correctness | Semantic and recovery assurance — Track B | open | partial | Golden matching/property/differential tests, ledger invariants/conservation, snapshot/restart, Raft fault injection, idempotent outbox, settlement-source faults; complements Track A REST proof without letting REST tests claim consensus certification. See #68 below. |
+| 8 | #69b | #69 | P1 | Grid/Ledger | Fill-driven replenishment and child lifecycle | open | yes | In the same spot-ledger apply entry as fill settlement, create the opposite child hold/intent/outbox for the filled quantity at the adjacent level (partial-fill slices, post-only rejection dormant, fee/lot rounding, max-order fence); reconcile external cancels/terminal children, update working_children, avoid duplicate/replayed children. Required before grids run unattended. See [`docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md`](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md). |
+| 9 | #69c | #69 | P1 | Grid/Observer | Stateless grid-observer and admission controls | open | yes | Start-trigger activation, TP/SL and range exits with deterministic evidence-bearing commands and mark/epoch staleness; replicated config-fingerprint/trigger/TP-SL concentration caps, per-symbol grid traffic budget, outbox traffic classes with reserved risk/manual capacity, strategy-aware order-count budget and durable pending_action/fence path. |
+| 10 | #69d | #69 | P2 | Grid/Stream | Grid private-stream frames and terminal refinements | open | yes | Additive GRID_SNAPSHOT/GRID_UPDATE/GRID_ALERT frames on the desk socket with cursor/backfill/RESYNC; terminal transfer history, drain/close status, TP/SL editing, exact-decimal polish and extended grid terminal tests. |
+| 11 | #69e | #69 | P2 | Grid/Control | Grid control plane, lifecycle gates and scale evidence | open | partial | Grid enablement/limits/observer settings and rendering in LedgerService/OrderSystem, replicated spot market-hours/session gate, operator kill-switch drill, capacity/benchmark evidence in docs/PERFORMANCE.md, snapshot v11 migration tests; perp/delivery adapters after spot is proven. |
+| 12 | #69f | #69 | P2 | Grid/Assurance | Public grid API cases and docs sync | open | partial | Implement tests/api/API-GRD-* cases replacing the 5 planned /api/v1/grids* manifest entries; extend docs/API_REFERENCE.md, READMEs, route counts and check-docs.py as routes/frames expand. |
+| 13 | #31 | — | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
+| 14 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
+| 15 | #17 | — | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
+| 16 | #25 | — | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core; rule evaluation must not add blocking per-order service hops (use the `#67a`/`#67c` audit). |
+| 17 | #62g | #62 | P2 | Observability | Resilience metrics, alerts and manager degradation truth | partial | yes | Remaining: alerts/panels for quarantine age, history lag/dropped events/bar gaps, BFF probe failures/restarts, pricer source errors/index-feed restarts/stale underlying-mark age and chain 503/fallback request rate, missing-mark warning throttling, worker reconnect failures and terminal data-health/degraded banner state; surface degraded components in manager health instead of green counts; restore the scaled-zero observability stack first. Builds on completed #61m/#64c; coordinates with #15. |
+| 18 | #62h | #62 | P2 | Evidence | Resilience fault-injection and recovery soak suite | open | yes | Scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts. Builds on completed #18a/#18b/#64c; coordinates with #62g. |
+| 19 | #15 | — | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; wire the `#67a` per-hop latency histograms and load-band data into Grafana panels/alerts; restore the scaled-zero `match-observability` stack first. |
+| 20 | #24 | — | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
+| 21 | #67f | #67 | P2 | Performance/Order | Event-driven bind waits and order-completion hop removal | partial | yes | Baseline single binds 10.78/10.75/9.64 ms p50 (spot/perp/delivery); amend/cancel 9.2–11.0 ms p50; 10-order batches 10.8/10.2/9.5/10.8 ms p50; `bff_outbox_wait` 6.82/18.87 p50/p99. **2026-12-27 wait2:** added ledger `WaitOrders` applied-sequence watches (single + batch across all four ledgers, `Unimplemented` fallback), preview consumption in the spot dispatcher, shard-first spot ledger ownership, removed amend/cancel re-reads, per-target options ingestor loops; live p50 5.96–6.50 ms single, 6.42–8.33 ms batch. **2026-12-27 finish (`0.0.41-67finish1/3`):** deployed every-append async WAL + `RAFT_CORE_WORKERS=2` on all engine shards, inline WAL page-cache append/`save_committed`, OpenRaft `broadcast_submitted_on_append`, BFF options sequence/chain/backends caches; canonical place bound 9.45/9.02/4.63/5.04 ms (spot/perp include 5 ms REST poll; delivery/options ticket wait), dedicated place_wait 5.29/4.94/4.46/5.31 p50; amend/cancel p50 5.49/4.99/4.93/1.52 and 5.59/4.93/4.51/1.35; batch p50 8.12/7.21/6.92/6.50; `bff_outbox_wait` 4.19/10.49 p50/p99; engine leader `raft_client_write` p50 2.88 ms/p99 6.3–11.5, `wal_fsync` p50 1.18–1.44/p99 3.7–6.8. Target p50 ≤2/p99 ≤5 **not met** on canonical every-append fsync; partial. |
+| 22 | #67g | #67 | P2 | Performance/Order | Options order-path latency and server-side batch cancel | partial | yes | Baseline options place HTTP 6.60/10.61 p50/p95, place bound 6.62/10.63, cancel settle 10.81/13.86, batch bound 10.78/15.96, cancel-all 33.01/43.92 (ten sequential DELETEs + polling). **2026-12-27 opt67g4:** native `POST /options/v1/orders/cancel/batch` (1–128 explicit ids across contracts; one `GetOrders` + one `SubmitBatch` per options ledger + `WaitOrders` terminal wait per ledger; per-item `BatchOrderResult`, idempotent/close-only-safe, fallback polling on `Unimplemented`), removed zero-wait bound probe and synchronous entry target-status read; waited place/amend/cancel 5.83/6.25/6.33, batch place 9.28, batch cancel 9.29/14.57 vs old 32.72/65.18. **2026-12-27 finish:** options ledger 5 ms single-flight sequence probe, 100 ms chain coalescing+ETag, shared backends cache and 10 ms JSON TTLs; deployed finish1/3. Dedicated 20 warm accept 1.18/1.34 p50/p99; 80 warm accept 1.45/5.19; cold 4.36/14.92; waited place/amend/cancel 4.94/5.20/5.02 p50 (p99 5.91/6.24/6.10); batch place wait 7.19/16.00; batch cancel 6.95/9.14 p50/p99 vs sequential 30.39/44.96 (canonical 8.69/13.78 with outlier); options engine leader `raft_client_write` p50 2.88/p99 9.44, `wal_fsync` p50 1.31/p99 6.29. Accept p50 met; 20-sample p99 met (80-sample p99 5.19 >5); waited p50 ≤2 and batch cancel p50 ≤5 **not met**; partial. |
+| 23 | #67h | #67 | P2 | Performance/Reads | Read/event concurrency and paging-tail latency | partial | yes | Baseline sequential reads 0.68–3.59 ms p50, 16-worker state p50 5.42–5.95/p90 11.35–12.66, spot events p50 10.7–24.5/p90 86–91 at ~160 KB pages. **2026-12-27 67h7:** serialized state/event/backends/options caches, 100-event default pages, parallel state reads, typed options serializers. **2026-12-27 finish (`0.0.41-67finish3`):** front-door nginx upstream HTTP/1.1 keep-alive (no `Connection: close`), 10 ms JSON poll-coalescing TTLs, coalesced 5 ms options sequence probes and 100 ms chain/ETag cache. Historical measurements (then-public `/api/v1/state` and pre-sanitized `/api/v1/backends`): canonical httpx sequential p50 state 0.50/perp 0.51/delivery 0.50/options 0.49/book 0.71/events 0.55/backends 0.54/chain 0.51/overview 1.06/mark 0.47 ms, p99 ≤3.5 except backends 10.17 host stall; raw ingress sequential p50 0.23–0.82 ms; raw-ingress 16-worker state spot 11,114 rps at 1.17/2.10/3.42 and perp 10,424 rps at 1.31/2.21/3.17 p50/p90/p99; events spot 7,841 rps at 1.70/2.84/4.30, perp 1.77/3.05, options 1.92/2.84; canonical httpx 16-worker events 4.80/8.21 p50/p90 (met), while its state 4.43/7.37 and 5.46/9.23 sat at the harness `/health` floor 4.69/8.05 ms (client-bound). **2026-12-28:** public `/api/v1/state` retired in favor of the private-stream `SNAPSHOT` and scoped reads, so the legacy state-concurrency gate is retired and the state rows are historical provenance only. **Remaining:** canonical `httpx` re-baseline of scoped user reads (`openOrders`, `/api/v1/perp/account`) and sanitized discovery, options overview p50 1.06→≤1 ms, and rare host p99 outliers; partial. |
+| 24 | #67i | #67 | P2 | Performance/Write-tail | Engine/BFF write tail and admission under HFT load | partial | yes | Four-node no-fsync sequential p50 186.8 µs/p99 368.9 µs, but preconnected 512–1,024 in-flight p99 5.76–8.74 ms; open-loop 5k service p99 3.57 ms HTTP/4.26 ms gRPC; BFF inline 5k service p99 11.29 ms. **2026-12-27 67i1:** process-wide multi-thread BFF gRPC runtime, sync client cache, payload move, targeted write-side cache invalidation/bounded JSON caches, engine weighted write admission (`--max-inflight-write-orders` 8192 order units, `in_flight_orders`/`peak_orders`/`order_limit`, HTTP+gRPC weight). **2026-12-27 finish:** async-WAL inline page-cache append/`save_committed`, OpenRaft `broadcast_submitted_on_append`, control-plane `raft.asyncWal`/`coreWorkers` deployed on all engine shards (`RAFT_WAL_FSYNC_MS=0`, `MATCHENGINE_ASYNC_WAL=1`, `RAFT_CORE_WORKERS=2`). Local `e2e` 5k offered/s `RAFT_CORE_WORKERS=2` service p50 1.22/p90 2.75/p99 4.43 ms (from 8.47; `raft_client_write` p50 0.59/p99 2.36), microburst p50 10.73/p99 13.21; 4-node no-fsync preconnected 256/512/1024 p99 3.80/13.87/6.97 ms; 4-node every-append async WAL seq p50 12.08/p99 18.28 ms (79 writes/s, leader `wal_fsync` p50 3.93/p99 12.58); live 3-voter leaders `raft_client_write` p50 2.88/p99 6.3–11.5, `wal_fsync` p50 1.18–1.44/p99 3.7–6.8. Targets 5k p99 ≤1, sustained p99 ≤5 at 512/1024 and durable ≤2 **not met**; partial. |
+| 25 | #29 | — | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
+| 26 | #61q | #61 | P3 | Ops-Console | Control-plane accessibility, focus and dialog semantics (OPS-17) | open | yes | Role=dialog/aria-modal/focus trap+restore for modals, fix nav aria semantics, add reduced-motion support, wrap tables and improve small-screen behavior. Review OPS-17. |
+| 27 | #61p | #61 | P3 | Ops-Console | Console proxy depth: /ready, metrics summary, pod selection, action-log shipping (OPS-16) | open | yes | Expose selected read-only `/ready`/metrics summaries through the proxy, ship persisted console action logs to an external sink, allow pod selection per process and tighten per-kind whitelists. Review OPS-16. |
+| 28 | #61r | #61 | P3 | Ops-Console | Operator workflow enhancements (OPS-18) | open | yes | Cell overview/health wall, global search/filter, bulk guarded actions with per-item results, change history/rollback, config diff, secret-reference preflight and SSE live updates. Review OPS-18. |
+| 29 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | 2026-12-22 landed: chart MA/EMA/BOLL/VWAP overlays with persisted toggles and OHLCV crosshair legend, mark/index lines, fullscreen, 30m interval and accessible data table; option direct contract search and favorite strikes/filter; wallet hide-zero balances and copy transfer IDs. Remaining: Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: chart drawings/alerts/multi-layout/compare and extra intervals, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, session/build-update persistence and Reload notice, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
+| 30 | #63n | #63 | P3 | Optional | BFF and market-data enhancement suite | open | partial | Remaining optional slices: WebSocket trading API, OCO/order lists, MMP (MMP/pre-margin evaluation coordinates `#67d`), portfolio/SPAN margin views (coordinate #46g D19), richer options risk analytics and full Binance SDK auth/signing (postponed under #37g/#1b), plus 2026-12-17 report protocol backlog: deeper depth defaults, ETag/304 adoption for discovery polling (chain ETag/304 landed under #67h) and options-mark history analytics. Source: interface review §5; live-terminal reports. |
+| 31 | #28 | — | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
+| 32 | #30 | — | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions; evaluate SBE/protobuf edge and compact binary/public-private market-data ideas using the `#67a` attribution, keeping JSON/REST/WS breadth and TLS. |
+| 33 | #27 | — | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4, plus responder/follower-apply/save-committed measurement gaps. Bench first; use the `#67a`/`#67b` per-hop and load-band harness; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
+| 34 | #66g | #66 | P3 | Delivery/Mark | Delivery SMA-basis and multi-venue USD index refinement | open | yes | Implement 30-second SMA basis and multi-venue USD index aggregation for `delivery-mark`; current V1 mark equals the Binance spot index proxy in live mode (`mockIndex` only for offline mode; live failures are unhealthy and not checkpointed). |
+| 35 | #66c | #66 | P3 | Delivery/Hardening | Delivery futures Phase 4 hardening | open | yes | Scale/perf/soak, failure/restart drills, quickstart expiry/settlement/rollover demo, optional Binance `/dapi/v1` compatibility, shared extraction cleanup and acceptance evidence. |
+| 36 | #67b | — | P3 | Performance/Evidence | Tail-oriented load-band and microburst regression suite | open | yes | Deterministic load-band/microburst/matched-load replays, a separate load-generator process, and a pinned/manual report for P99.9/max/worst-second recovery; keep shared CI gates on deterministic algorithmic/allocation bounds and document A/B symmetry for BFF replicas/voters. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §4.2–§4.4, §9.3 step 7. |
+| 37 | #67d | — | P3 | Product/Performance | Pre-margin/risk-bypass product evaluation (MMP-like) | open | partial | Measure per-request margin/stress/risk cost; evaluate bounded pre-collateralization/pre-held holds and market-maker eligibility with explicit freeze/cancel/breach semantics; keep ledger-authoritative risk and replay determinism; measure spreads/depth/fill/implementation shortfall as well as latency; no generic speed bump or default risk weakening. Coordinates `#63n` MMP, `#25` pre-trade rules and `#46g` D19. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §4.5, §9.3 steps 3/8. |
+| 38 | #67e | — | P3 | Deployment/Performance | Low-latency deployment profile validation | open | partial | Optional opt-in Linux/Kubernetes profile for dedicated engine/ledger cells (dedicated node pool/Guaranteed QoS, static CPU manager/pinning and IRQ isolation guidance, placement/topology trade-offs) with measured pinned benchmark evidence; do not change defaults, promise cloud microsecond parity or remove TLS/DR guarantees; bare-metal/PTP workflow remains `#10`. Source: `docs/DERIBIT_LATENCY_INVESTIGATION.md` §9.3 step 4, §5.4. |
+| 39 | #67k | #67 | P3 | Performance/Durability | Durable write path and WAL fsync tail | open | partial | Profile B single-node every-append is 262 writes/s with p50/p99 3.9/5.0 ms and fsync ~97% of sequential latency; 10 ms periodic p99 2.2–3.0 ms; 2026-12-27 local four-node every-append async WAL (`RAFT_CORE_WORKERS=2`) sequential 79 writes/s p50/p99 12.08/18.28 ms (leader `wal_fsync` p50 3.93/p99 12.58, follower p50 9.44/p99 18.87–20.97); live three-voter async-WAL leaders `wal_fsync` p50 1.31–1.44/p99 3.67–6.82 ms. Measure four-voter durable modes on Linux/NVMe; target durable p99 ≤2 ms without weakening the four-voter contract. |
+| 40 | #67l | #67 | P3 | Performance/Scale | Options-ledger 1M-position apply/risk tail | open | partial | Overlapping apply COW copy 2.59 ms at 100k → 88–152 ms at 1M; 128-contract risk sweep 25.7 → 313.9 ms; snapshot encode 206.9 ms / restore 829.2 ms. Move COW/risk/snapshot work off the apply hot path; target apply p99 ≤100 µs and no >1 ms apply stall at 1M positions. |
+| 41 | #67m | #67 | P3 | Performance/Market-data | Market-data end-to-end latency and fan-out efficiency | open | partial | Current evidence is throughput/bytes/RSS only (158–186k frames/s at 16–64 clients; 4,096×4 mixed 702,258 frames/5 s at ~6.5 cores and 764–969 MiB; public/private ordering median −36 µs) with no publish→Aeron/NATS→WebSocket p50/p99. Add wire-timestamp histograms under load/microburst; target lab p50 ≤500 µs/p99 ≤2 ms and bounded-queue recovery; reduce fan-out copies/CPU. |
 
-The active table is **1 P0 (lab-ranked), 7 P1, 12 P2 and 17 P3** items. #62g is partial and its
-note lists only the remaining work. Ranked rows point at the Round-sized work breakdown below for
-active pieces; #68a/#68b details remain in
-[`docs/API_FUNCTIONAL_TEST_PLAN.md`](./docs/API_FUNCTIONAL_TEST_PLAN.md).
+The active table is **0 P0 (lab-ranked), 9 P1, 15 P2 and 17 P3** items (41 open items). #62g is
+partial and its note lists only the remaining work. Ranked rows point at the Round-sized work
+breakdown below for active pieces; Track B #68b details remain in
+[`docs/API_FUNCTIONAL_TEST_PLAN.md`](./docs/API_FUNCTIONAL_TEST_PLAN.md) (Track A #68a is
+delivered in `docs/HISTORY.md`).
 
 Behind the active queue, once their parents land: **#20b/#20c** (P1) after #20a;
 **#38b–#38e** (P1) after #38a; **#40c** (P1) after #40a; **#39c** (P1) after #38. #46g compliance
@@ -331,35 +356,16 @@ supervisor engine shard, per-cell worker supervisors and live Binance spot-index
 reserve, reject live mock-only/empty-source marks and `maxMarkDeviationBps` jumps at the BFF and
 checkpoint gates, and label the delivery ledger console as Delivery futures.
 
-- **#66a (done)** — Phase 2 engine/BFF/risk vertical slice: `delivery-dispatcher`,
-  `delivery-ingestor`, `delivery-bridge`, `delivery-mark` (rolling 1,800-sample window, live spot
-  index with unhealthy-on-failure and offline-only mockIndex; V1 mark equals index), `delivery-liquidator`,
-  `order_system/src/delivery_flow.rs`, `Product::Delivery`/target wiring, `delivery_api.rs` and
-  quickstart bridge/order flows.
-- **#66b (done)** — Phase 3 expiry/control-plane/terminal base landed: `delivery-expiry` and
-  `delivery-worker-supervisor`, `DeliveryLedgerService` CRD/model/render/status/catalog/API,
-  `OrderSystem` delivery targets, native `/delivery/v1`, terminal delivery mode and per-cell
-  quickstart migration. The remaining follow-ups were split out to #66c–#66g (#66d–#66f landed
-  2026-12-22).
 - **#66c (P3; open)** — Phase 4 hardening: scale/perf/soak, failure drills, quickstart
   expiry/settlement/rollover demo, optional `/dapi/v1` compatibility, shared extraction cleanup
   and acceptance evidence; reuse `#67b` tail/load-band reporting where relevant.
-- **#66d (done)** — Quarterly delivery listing/rollover planner in the operator: pure
-  `delivery_plan` computes last-Friday Mar/Jun/Sep/Dec UTC expiries and deterministic
-  contract/symbol ids, dated slugs and supervisor slots; `delivery_chain` materializes current +
-  next quarter `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`, patches
-  `DeliveryLedgerService.spec.contracts` for alias rollover and retires obsolete generated objects.
-  Static contracts remain supported when `spec.listing` is absent/disabled.
-- **#66e (done)** — Delivery `LiveContract` (`LiveProduct::Delivery`) and per-contract
-  `MarketDataRegistration` projections with feed-ready status; the market-data renderer derives
-  delivery mark sources and egress from delivery cells; quickstart delivery shard pins the
-  registry prefix and no longer lists delivery feed groups/mark sources explicitly.
-- **#66f (done)** — Delivery backup/restore kind: `backup --kind delivery-ledger` selects
-  `match-delivery-ledger` PVCs and catalog objects, accepts `delivery` aliases, validates/verifies
-  `MRDLVSNAP` snapshot bundles and supports restore drills; CLI/API/status/tests/docs updated.
 - **#66g (P3; open)** — Delivery mark refinement: 30-second SMA basis and multi-venue USD index
   aggregation for `delivery-mark`; V1 currently publishes the Binance spot index proxy in live
   mode (offline-only per-contract `mockIndex`).
+
+Completed delivery foundation slices (#66a/#66b workers/BFF/terminal/control plane, #66d
+quarterly planner, #66e LiveContract projections, #66f backup/restore kind) are recorded in
+[`docs/HISTORY.md`](./docs/HISTORY.md) (2026-12-21 and 2026-12-22).
 
 **#67 — latency measurement, tail budgets and hot-path performance (P2/P3;
 [`docs/DERIBIT_LATENCY_INVESTIGATION.md`](./docs/DERIBIT_LATENCY_INVESTIGATION.md))**
@@ -511,27 +517,12 @@ discipline and hot-path audits, not exchange-side headline ratios or arrangement
   recovery, and reduce fan-out copies/CPU (shared `Bytes`, conflation/byte-budget tuning) without
   weakening gap/dedup semantics.
 
-**#68 — public REST functional assurance (Track A P0 first delivery; Track B P1)**
+**#68 — public REST functional assurance (Track A delivered; Track B #68b open)**
 Work items merged from [`docs/API_FUNCTIONAL_TEST_PLAN.md`](./docs/API_FUNCTIONAL_TEST_PLAN.md);
-the plan document remains the detailed scope, gap, case catalogue and matrix reference.
+the plan document remains the detailed scope, gap, case catalogue and matrix reference. Track A
+(#68a, Phases 0–3, 46 cases, route manifest and CI `api-tests` job) is recorded in
+[`docs/HISTORY.md`](./docs/HISTORY.md).
 
-- **#68a (P0; done — Phases 0–3 delivered)** — Track A public REST functional suite.
-  - **Phase 0 (done):** Rust crate/harness (`tests/api/`), 131-route coverage manifest,
-    deterministic OrbStack profile (default open API `http://127.0.0.1:8080`, fixed user `1000`,
-    unique-user seeding mode retained), exact-decimal oracle, `API-CON-01`–`API-CON-07` and
-    public-REST spot+perp `API-SMOKE-01`, green on the OrbStack lab.
-  - **Phase 1 (done):** spot and perpetual functional matrix — `API-SPT-01`–`11` and
-    `API-PER-01`–`08` (all exposed order types, cancel/amend/batch/mass-cancel, position
-    lifecycles, transfers, funding, mark health/price-band gates and liquidation).
-  - **Phase 2 (done):** delivery and options functional matrix — `API-DLV-01`–`07` and
-    `API-OPT-01`–`08` (inverse delivery lifecycle/expiry halt/settlement/bridge, options
-    chain/lifecycle/TIF/STP/margin/close-only/batch/listen-key REST).
-  - **Phase 3 (done):** cross-product hardening and CI — `API-X-01`–`04` (isolation, rolling
-    replica read-after-restart continuity, fee/PnL/transfer/funding conservation, parallel
-    idempotency/cancel-amend/batch/rate-burst behavior), route manifest 125 implemented / 6
-    excluded / 0 planned, CI `api-tests` job, JSON/JUnit reports and release-gate
-    `./tests/api/run-all.sh`; controlled clock/mark/expiry and worker/ledger restart gaps are
-    explicitly pinned in `tests/api/manifests/routes.json`.
 - **#68b (P1; open)** — Track B semantic and recovery assurance:
   - golden matching, property and differential tests;
   - ledger invariants/conservation and idempotent outbox tests;
@@ -548,6 +539,19 @@ the plan document remains the detailed scope, gap, case catalogue and matrix ref
   retired-contract/overview/default-leverage/expiry/stale-cutoff/pricer-checkpoint gaps, and
   single-worker/ledger restart continuity (`restart-worker-ledger-continuity-fixture-required`);
   43 gaps total, all pinned by tests or profile flags.
+
+**#69 — grid trading (P1/P2; active product track; foundation #69a in `docs/HISTORY.md`)**
+Design/spec/plan: [`docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md`](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md),
+[`docs/grid/GRID_TRADING_ARCHITECTURE.md`](./docs/grid/GRID_TRADING_ARCHITECTURE.md),
+[`docs/grid/GRID_TRADING_DECISIONS.md`](./docs/grid/GRID_TRADING_DECISIONS.md),
+[`docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md`](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
+Open ranked work:
+
+- **#69b (P1; open)** — Fill-driven replenishment and child lifecycle in the spot ledger: atomic fill settlement + opposite child hold/intent/outbox in the same `apply` entry, partial-fill slices, post-only rejection dormant, fee/lot rounding, max-orders fence, external cancel/terminal reconciliation and `working_children` updates.
+- **#69c (P1; open)** — Stateless `grid-observer` and admission controls: deterministic evidence-bearing trigger/TP/SL/range decisions with mark/epoch staleness, config-fingerprint/trigger/TP-SL concentration caps, per-symbol grid traffic budget, outbox traffic classes with reserved risk/manual capacity and strategy-aware order-count budget.
+- **#69d (P2; open)** — Private-stream and terminal refinements: additive `GRID_SNAPSHOT`/`GRID_UPDATE`/`GRID_ALERT` frames with cursor/backfill/RESYNC; terminal transfer history, drain/close status, TP/SL editing and exact-decimal polish.
+- **#69e (P2; open, partial)** — Control plane, lifecycle gates and scale evidence: grid settings/limits/observer rendering in `LedgerService`/`OrderSystem`, replicated spot market-hours gate, kill-switch drill, capacity evidence in `docs/PERFORMANCE.md`, snapshot v11 migration tests and later perp/delivery adapters.
+- **#69f (P2; open, partial)** — Public API assurance and docs sync: implement `tests/api/API-GRD-*` cases replacing the 5 planned `/api/v1/grids*` manifest entries; keep API reference, READMEs, route counts and `check-docs.py` aligned.
 
 **#61 — control-plane operator review follow-ups (P0/P1/P2/P3; [`docs/CONTROL_PLANE_OPERATOR_REVIEW.md`](./docs/CONTROL_PLANE_OPERATOR_REVIEW.md))**
 Open operator-review pieces: #61a is the production authentication gate; #61p–#61r are
@@ -640,10 +644,10 @@ the lab. User-facing authentication (#1b), the signed API (#37g) and withdrawals
 postponed with user management. The ranked queue above is authoritative; these passes summarize
 the production-gate sequence.
 
-1. **Public REST functional assurance** — #68a Track A Phases 0–3 are live and green on OrbStack
-   (`./tests/api/run-all.sh`; 46 cases, 125/131 routes implemented, 6 explicit exclusions) with the
-   CI `api-tests` job. Remaining lifecycle fixture gaps are pinned in the manifest; Track B #68b
-   semantic/recovery assurance is P1.
+1. **Public REST functional assurance** — Track A (#68a) is delivered and recorded in
+   `docs/HISTORY.md` (46 cases; route manifest now 136 routes with 125 implemented / 5 planned
+   `/api/v1/grids*` / 6 excluded; CI `api-tests` job). Remaining lifecycle fixture gaps are pinned
+   in the manifest; Track B #68b semantic/recovery assurance is open P1 (rank 7).
 2. **Platform correctness/security and rollout** — #13a feed race, #7b/#7c
    namespace/RBAC/default-deny, #40a ledger service auth and #20a automated incompatible-upgrade
    drill; #1a/#1c/#1d/#1e/#61a remain P0 production gates that cannot be fully verified on one

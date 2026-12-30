@@ -42,6 +42,10 @@ service LedgerApi {
   // confirmation. Bodies are a versioned postcard `Vec<OrderView>`. Additive;
   // older servers return Unimplemented.
   rpc PendingAmends(PendingAmendsRequest) returns (PendingAmendsResponse);
+  // Grid strategy list for one user plus the replicated grid policy. Body is a
+  // versioned postcard `GridListView`. Additive; older servers return
+  // Unimplemented.
+  rpc ListGrids(GridsRequest) returns (GridsResponse);
   // Leader-only replicated claim for dispatcher replicas. The lease is stored
   // in the ledger state (snapshot v6).
   rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
@@ -179,6 +183,19 @@ message PendingAmendsRequest {
 
 message PendingAmendsResponse {
   // Versioned postcard `Vec<OrderView>`.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
+  uint64 seq = 2;
+}
+
+message GridsRequest {
+  uint64 user = 1;
+  // Optional read-your-writes barrier; 0 skips.
+  uint64 min_seq = 2;
+}
+
+message GridsResponse {
+  // Versioned postcard `GridListView`.
   bytes payload = 1;
   // Applied ledger sequence at the time of the response.
   uint64 seq = 2;

@@ -2,6 +2,46 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2026-12-30 — #69a Grid trading design and MVP foundation (complete; open follow-ups #69b–#69f).**
+  - **Design records:** produced the Grid trading functional specification, architecture
+    comparison (Option C — product-ledger-native strategy sub-accounts with pure deterministic
+    `grid-core`, Option A/B/D rejected), decision record D1–D14 and MVP-first implementation plan
+    under `docs/grid/`; scope covers spot/perp/delivery with existing spot targets GBP/USD and
+    SPYI/USD as the MVP demo targets.
+  - **`grid-core/` crate:** added the standalone pure state machine (18-scale checked `Fixed`
+    arithmetic, deterministic keys, arithmetic/geometric level generation, plan/fill/observation/
+    transfer/fence/resume/required-reserve transitions, spot + optional ForEx product support,
+    property/reference-model tests, GBP/USD `spot_demo` example), with CI format/clippy/test and
+    Rust 1.95 steps.
+  - **Spot ledger:** added `AccountOwner::Strategy` sub-accounts, append-only grid commands
+    (`CreateGrid`/`FenceGrid`/`ResumeGrid`/`ApplyGridObservation`/`TransferStrategyFund`/
+    `SetGridPolicy`/`PauseAllGrids`), `ListGrids` gRPC read, strategy holds and ownership checks,
+    replicated policy, user-owned shard routing, per-strategy engine symbol id, snapshot **v11**
+    (wire **v8**) with v10→v11 migration; GBP/USD ledger state-machine tests, live add/take
+    funds, `spot_grid_lab` example and `scripts/demo-spot-grid.sh`.
+  - **BFF and docs:** added target-aware `/api/v1/grids` routes (list/create/policy/action/funds)
+    with symbol-config tick/lot/assets, book-derived create suggestions, typed grid errors and
+    route documentation/manifest updates (136 routes: 125 implemented / 5 planned / 6 excluded).
+  - **Terminal:** added the Spot Grid workspace (`?view=grid`, `GridPage`, `lib/grid.ts`,
+    view/session/persistence wiring) with target selector (GBP/USD, SPYI/USD), target-driven
+    tick/lot validation, suggested defaults, grid cards, lifecycle actions, funds table and live
+    add/take funds; added grid validation/navigation tests.
+  - **Packaging, rollout and verification:** bumped all component versions and quickstart image
+    tags to **0.5.0**, updated Docker build inputs for `grid-core`, deployed `0.5.0` ledger,
+    order-system and terminal images through the manager API on OrbStack `match-quickstart`, and
+    created a live GBP/USD grid (`strategy_id 4`, 8 post-only children resting on the `gbpusd`
+    book, 30.76 GBP / 39.94 USD held) while confirming SPYI/USD target metadata (`0.01` tick,
+    `1` lot). Updated READMEs to five product services with Grid design/implementation status.
+  - **Open follow-ups:** #69b fill-driven replenishment/child lifecycle, #69c grid observer and
+    traffic/concentration controls, #69d private-stream grid frames and terminal polish, #69e
+    control-plane/lifecycle/scale/perp-delivery adapters, #69f public `API-GRD-*` cases and docs
+    sync.
+
+- **2026-12-29 — #68a public REST functional suite Track A (complete; Track B #68b open).**
+  - **Harness and manifest:** added the Rust `tests/api/` functional crate and directory-discovered cases with an OrbStack profile (default `http://127.0.0.1:8080`, fixed user `1000`, unique-user seeding mode), exact-decimal oracle, JSON/JUnit reports and the CI `api-tests` job. The route coverage manifest started at 131 routes and is now 136 routes after the Grid routes (125 implemented / 5 planned `/api/v1/grids*` / 6 excluded / 0 unowned).
+  - **Phases 0–3:** delivered 46 cases spanning foundation/contract (`API-CON-01`–`07`), smoke (`API-SMOKE-01`), spot (`API-SPT-01`–`11`), perpetual (`API-PER-01`–`08`), delivery (`API-DLV-01`–`07`), options (`API-OPT-01`–`08`) and cross-product isolation/recovery/conservation checks (`API-X-01`–`04`), including cancel/amend/batch/mass-cancel, position lifecycles, transfers, funding, mark gates, liquidation, delivery expiry/settlement/bridge, options chain/lifecycle/margin/close-only/batch/listen-key REST.
+  - **Assurance boundary and gaps:** Track A is public-REST assurance only, not consensus certification; lifecycle fixture gaps are explicitly pinned in `tests/api/manifests/routes.json` (43 known gaps) and Track B semantic/recovery assurance remains open as #68b. Detailed plan: [`docs/API_FUNCTIONAL_TEST_PLAN.md`](./API_FUNCTIONAL_TEST_PLAN.md).
+
 - **2026-12-28 — #64o simulator account isolation and clean demo user (complete; #64 closed).**
   - **External `liquidity-rs`:** spot/perp/delivery makers now default to dedicated account `9001`,
     the trade simulator to `9002`, and the options maker to `9003` (code defaults, `.env.example`,
@@ -1546,7 +1586,7 @@ Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git l
   - **Checks:** `k8s_control_plane` fmt, clippy and full tests pass; `scripts/check-docs.py` and
     `git diff --check` pass.
 
-- **2026-12-21 — Delivery futures V1 end to end (workers, BFF, terminal, control plane, quickstart and docs).**
+- **2026-12-21 — Delivery futures V1 end to end (#66a/#66b; workers, BFF, terminal, control plane, quickstart and docs).**
   - **Ledger and workers (`delivery_ledger/`):** added `delivery-dispatcher`, `delivery-ingestor`,
     `delivery-bridge`, `delivery-mark`, `delivery-expiry`, `delivery-liquidator` and
     `delivery-worker-supervisor` alongside the wire v1 / snapshot v1 (`MRDLVSNAP`) ledger; inverse

@@ -582,6 +582,65 @@ pub enum LedgerCommand {
         engine_id: u64,
         engine_sequence: u64,
     },
+    /// Create a grid strategy in this product ledger. Immediate grids fund and
+    /// activate atomically; triggered grids arm without moving funds.
+    /// Appended last so existing postcard variant indices stay stable.
+    CreateGrid {
+        client_strategy_id: String,
+        user: UserId,
+        target: TargetId,
+        /// Engine configured symbol id for the target's symbol.
+        symbol_id: u32,
+        params: crate::grid::GridParams,
+        risk: crate::grid::GridRisk,
+        reference_price: Option<Fixed>,
+        trigger: Option<crate::grid::GridTrigger>,
+        created_ts_ms: u64,
+    },
+    /// Fence an active/armed/paused grid (`target`: 0 none, 1 pause, 2 stop, 3 close).
+    FenceGrid {
+        user: UserId,
+        strategy_id: u64,
+        fence_target: u8,
+        reason: u8,
+        client_command_id: String,
+    },
+    /// Resume a safely drained paused grid.
+    ResumeGrid {
+        user: UserId,
+        strategy_id: u64,
+        client_command_id: String,
+    },
+    /// Evidence-bearing observer decision (`kind`: 0 start, 1 TP, 2 SL, 3 range).
+    ApplyGridObservation {
+        user: UserId,
+        strategy_id: u64,
+        decision_id: u64,
+        epoch: u64,
+        revision: u64,
+        kind: u8,
+        price: Fixed,
+        source: u8,
+    },
+    /// Idempotent live parent↔strategy transfer (`direction`: 0 add, 1 take).
+    TransferStrategyFund {
+        user: UserId,
+        strategy_id: u64,
+        direction: u8,
+        asset: AssetId,
+        amount: Fixed,
+        client_transfer_id: String,
+        expected_revision: Option<u64>,
+    },
+    /// Replicated operator policy and kill switch.
+    SetGridPolicy {
+        enabled: bool,
+        max_grids_per_user: u32,
+        max_children_per_grid: u32,
+        max_active_grids: u32,
+    },
+    /// Operator/product fence for all grids on one target.
+    PauseAllGrids { target: TargetId, fence: bool },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -626,6 +685,11 @@ pub enum LedgerErrorCode {
     /// event is treated as already applied (#45g).
     AmendMismatch,
     TargetClosed,
+    GridDisabled,
+    GridLimit,
+    GridInvalid,
+    GridState,
+    GridCrowding,
 }
 
 impl LedgerErrorCode {
@@ -658,6 +722,11 @@ impl LedgerErrorCode {
             Self::MatchDataUnavailable => "match_data_unavailable",
             Self::AmendMismatch => "amend_mismatch",
             Self::TargetClosed => "target_closed",
+            Self::GridDisabled => "grid_disabled",
+            Self::GridLimit => "grid_limit",
+            Self::GridInvalid => "grid_invalid",
+            Self::GridState => "grid_state",
+            Self::GridCrowding => "grid_crowding",
         }
     }
 }
@@ -725,6 +794,11 @@ pub enum LedgerOutcome {
         applied: u32,
         skipped: u32,
         cursor: EventId,
+    },
+    /// A grid command committed: strategy id, revision and ledger sequence.
+    Grid {
+        strategy_id: u64,
+        revision: u64,
     },
 }
 
@@ -878,6 +952,53 @@ impl std::fmt::Display for LedgerCommand {
                 "apply_spot_postings(target={target},engine={engine_id},postings={})",
                 postings.len()
             ),
+            Self::CreateGrid {
+                client_strategy_id,
+                user,
+                target,
+                ..
+            } => write!(
+                f,
+                "create_grid(client={client_strategy_id},user={user},target={target})"
+            ),
+            Self::FenceGrid {
+                strategy_id,
+                fence_target,
+                reason,
+                ..
+            } => write!(
+                f,
+                "fence_grid(strategy={strategy_id},target={fence_target},reason={reason})"
+            ),
+            Self::ResumeGrid { strategy_id, .. } => {
+                write!(f, "resume_grid(strategy={strategy_id})")
+            }
+            Self::ApplyGridObservation {
+                strategy_id,
+                decision_id,
+                epoch,
+                ..
+            } => write!(
+                f,
+                "grid_observation(strategy={strategy_id},decision={decision_id},epoch={epoch})"
+            ),
+            Self::TransferStrategyFund {
+                strategy_id,
+                direction,
+                asset,
+                amount,
+                ..
+            } => write!(
+                f,
+                "transfer_strategy_fund(strategy={strategy_id},direction={direction},asset={asset},amount={})",
+                amount.raw()
+            ),
+            Self::SetGridPolicy { enabled, .. } => {
+                write!(f, "set_grid_policy(enabled={enabled})")
+            }
+            Self::PauseAllGrids { target, fence } => {
+                write!(f, "pause_all_grids(target={target},fence={fence})")
+            }
         }
     }
 }
@@ -961,6 +1082,14 @@ impl std::fmt::Display for LedgerResponse {
             LedgerOutcome::Batch { applied } => {
                 write!(f, "batch(seq={},applied={applied})", self.seq)
             }
+            LedgerOutcome::Grid {
+                strategy_id,
+                revision,
+            } => write!(
+                f,
+                "grid(seq={},strategy={strategy_id},revision={revision})",
+                self.seq
+            ),
         }
     }
 }

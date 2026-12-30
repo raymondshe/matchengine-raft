@@ -19,7 +19,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Snapshot v11](https://img.shields.io/badge/snapshot-v11-blue.svg)](./docs)
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
-[![Spot ledger wire v6](https://img.shields.io/badge/spot%20ledger%20wire-v7-blue.svg)](./ledger/README.md)
+[![Spot ledger wire v8](https://img.shields.io/badge/spot%20ledger%20wire-v8-blue.svg)](./ledger/README.md)
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![Options wire/snapshot v3](https://img.shields.io/badge/options%20wire%2Fsnapshot-v3-blue.svg)](./options_ledger/README.md)
 [![Delivery wire/snapshot v1](https://img.shields.io/badge/delivery%20wire%2Fsnapshot-v1-blue.svg)](./delivery_ledger/README.md)
@@ -36,17 +36,27 @@ clearing workflows, market-data transport and Kubernetes-native operations for t
 experimentation. It is **not a turnkey exchange, brokerage, clearing agency, custodian, payment
 service, or virtual-currency trading solution**.
 
+> **Grid trading — in design and implementation.** The platform is actively designing and
+> implementing a Grid trading service: product-ledger-native strategy sub-accounts, the pure
+> deterministic `grid-core` state machine, BFF `/api/v1/grids` routes and a Spot Grid terminal
+> workspace. The ledger/BFF/terminal MVP is live on existing spot targets (GBP/USD and SPYI/USD);
+> fill-driven replenishment, the grid observer and private-stream grid frames are in progress.
+> See the [Grid trading functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md) and the
+> [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
+
 **This page:** ☁️ [Cloud-native](#cloud-native-by-design) · 🚚 [Delivery futures](#delivery-futures) ·
 📈 [Options](#options-service) · ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) ·
+🧮 [Grid trading — design + implementation in progress](#five-product-services-one-platform) ·
 🧱 [Shared platform](#shared-foundation-for-all-services) · 🏗️ [Architecture](#architecture) ·
 🚀 [Quick start](#quick-start) · 📊 [Performance](#performance) ·
-📚 [Documentation](#documentation-and-testing).
+📚 [Documentation](#documentation-and-testing) · ⚖️ [Scope and compliance](#scope-and-compliance).
 
 ## ✨ Why Matchengine Raft
 
-- **One core, four products.** A deterministic price-time engine powers spot, perpetual, options
-  and delivery-futures markets. Product-specific ledgers and risk models stay isolated behind
-  replicated outbox pipelines, so one market's traffic or snapshots never touch another's balances.
+- **One core, five product services.** A deterministic price-time engine powers spot, perpetual,
+  options and delivery-futures markets plus the Grid trading service built on the spot ledger.
+  Product-specific ledgers and risk models stay isolated behind replicated outbox pipelines, so
+  one market's traffic or snapshots never touch another's balances.
 - **Cloud-native by design.** Kubernetes is the control plane, not an afterthought: the
   `matching.io/v1` CRDs hold desired state in the API server, a Lease-elected operator reconciles
   workloads with quorum/release/capacity gates, and stateless BFF, terminal, market-data and worker
@@ -57,9 +67,9 @@ service, or virtual-currency trading solution**.
   a replicated lease elects the sole dispatcher that writes to the engine, and the ingestor applies
   fills in deterministic log order. Replay, snapshots and backup/restore preserve that history.
 - **A real trader front end.** The shared React/TS terminal includes Spot, Perpetual, Delivery,
-  Options and Wallet pages: live WebSocket books and tape, charts, order tickets, positions and
-  risk, TP/SL, collateral transfers, dollar-denominated delivery contract selection, a chain-first
-  options workspace and a responsive mobile layout.
+  Options, Grid and Wallet pages: live WebSocket books and tape, charts, order tickets, positions
+  and risk, TP/SL, collateral transfers, dollar-denominated delivery contract selection, a
+  chain-first options workspace, a Spot Grid workspace and a responsive mobile layout.
 - **A complete local lab in one script.** The OrbStack quickstart deploys spot, perpetual,
   delivery futures and a live multi-expiry QQQ/USD options chain together with market data, the
   terminal, history storage and the Kubernetes control plane.
@@ -93,17 +103,17 @@ container. The control plane, lifecycle and operations are declarative and cloud
   into production clusters. Metrics, `/health`/`/ready` probes, embedded ledger consoles, Grafana
   dashboards and structured logs make the platform observable by default.
 
-<a name="three-services-one-platform"></a>
-## 🌐 Four product services, one platform
+<a name="three-services-one-platform"></a><a name="five-product-services-one-platform"></a>
+## 🌐 Five product services, one platform
 
-| | 🚚 **Delivery futures service** | 📈 **Options service** | ♾️ **Perpetual service** | 💱 **Spot service** |
-|---|---|---|---|---|
-| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement |
-| **Ledger** | [`delivery_ledger/`](./delivery_ledger/README.md) — separate OpenRaft group, wire **v1**, snapshot **v1** (`MRDLVSNAP`) | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v7**, snapshot **v9** |
-| **Order path** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → inverse position | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees |
-| **Risk model** | Isolated base-coin margin, no funding, mark-price liquidation/ADL, close-only cutoff, expiry window settlement and insurance/shortfall | Stress IM/MM, 5×/8× writer caps, close-only and forced liquidation | Isolated margin, leverage tiers, mark, funding, liquidation/ADL/insurance | Pre-trade holds, exact fee deduction, no position risk |
-| **Highlights** | Current+next quarter with date-qualified selector, 30-minute index-average settlement, spot↔delivery base-coin bridge, worker supervisor, `DeliveryLedgerService` cell | Chain-first terminal, windowed 500-strike chain, daily expiry rotation, Binance-compatible API | Mark-triggered TP/SL, multi-venue mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting |
-| **Try it** | `./scripts/quickstart-orbstack.sh` → `/?view=delivery` | `./scripts/quickstart-orbstack.sh` | `./scripts/demo-perp-mvp.sh` | `./scripts/demo-local-mvp.sh --terminal` |
+| | 🚚 **Delivery futures service** | 📈 **Options service** | ♾️ **Perpetual service** | 💱 **Spot service** | 🧮 **Grid trading service** *(design + implementation)* |
+|---|---|---|---|---|---|
+| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement | Spot grid strategies on existing spot targets (GBP/USD, SPYI/USD): arithmetic price ladder, isolated strategy sub-account, TP/SL, live add/take funds. **Status: ledger/BFF/terminal MVP live; fill-driven replenishment, grid observer and private-stream frames in progress** |
+| **Ledger** | [`delivery_ledger/`](./delivery_ledger/README.md) — separate OpenRaft group, wire **v1**, snapshot **v1** (`MRDLVSNAP`) | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v11** | [`grid-core/`](./grid-core/README.md) pure state machine + [`ledger/`](./ledger/README.md) strategy sub-accounts and grid commands (wire **v8**, snapshot **v11**) |
+| **Order path** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → inverse position | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → strategy sub-account + child intents in the spot ledger → dispatcher → engine (post-only ladder); fill hook pending |
+| **Risk model** | Isolated base-coin margin, no funding, mark-price liquidation/ADL, close-only cutoff, expiry window settlement and insurance/shortfall | Stress IM/MM, 5×/8× writer caps, close-only and forced liquidation | Isolated margin, leverage tiers, mark, funding, liquidation/ADL/insurance | Pre-trade holds, exact fee deduction, no position risk | Isolated strategy account, base/quote funding envelope, deterministic `required_reserve`/`takeable`, target tick/lot rules, replicated policy and kill switch |
+| **Highlights** | Current+next quarter with date-qualified selector, 30-minute index-average settlement, spot↔delivery base-coin bridge, worker supervisor, `DeliveryLedgerService` cell | Chain-first terminal, windowed 500-strike chain, daily expiry rotation, Binance-compatible API | Mark-triggered TP/SL, multi-venue mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | Deterministic `grid-core`, `AccountOwner::Strategy` sub-accounts, `/api/v1/grids` routes, Spot Grid terminal (`?view=grid`), live GBP/USD + SPYI/USD targets; see the [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
+| **Try it** | `./scripts/quickstart-orbstack.sh` → `/?view=delivery` | `./scripts/quickstart-orbstack.sh` | `./scripts/demo-perp-mvp.sh` | `./scripts/demo-local-mvp.sh --terminal` | `/?view=grid` on the OrbStack lab · `./scripts/demo-spot-grid.sh` |
 
 **Liquidity:** [liquidity-rs](https://github.com/raymondshe/liquidity-rs) is the liquidity solution
 for the exchange, covering the spot, perpetual, options and delivery-futures markets.
@@ -921,14 +931,15 @@ bridge for engine/market-data `/metrics`. Installation, verification and the oth
 - [Options ledger acceptance](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) — 100k/1M-position scale, snapshot, read/apply, BFF cold-cache and worker-roll evidence.
 - [Options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — V1 component architecture, contract-family supervisor, separate ledger, pricing/risk and expiry settlement.
 - [Options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — condensed market/feature survey, design principles, reuse map and decisions O1–O12.
+- [Grid trading — design and implementation in progress](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP-first plan and current status (ledger/BFF/terminal MVP live; fill hook, observer, private-stream frames pending); see the [functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md), [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and [decision record](./docs/grid/GRID_TRADING_DECISIONS.md).
 
 **Shared platform**
 - [Engine README](./match_engine/README.md) — build/run, configuration and internals.
 - [Order desk](./order_system/README.md) — shared spot/perp/options/delivery BFF, wallet, inverse delivery economics, REST subsets and WebSocket surfaces.
 - [Market data](./market_data_system/README.md) — Aeron/NATS/JSONL feeds, Binance-style streams, history and `markPrice`.
-- [Trading terminal](./trading_terminal/README.md) — shared React/TS desk: spot/perp/delivery/options/wallet, date-qualified delivery contracts, chain-first options UX and mobile layout.
+- [Trading terminal](./trading_terminal/README.md) — shared React/TS desk: spot/perp/delivery/options/grid/wallet, date-qualified delivery contracts, chain-first options UX, Spot Grid workspace and mobile layout.
 - [Kubernetes control plane](./k8s_control_plane/README.md) — CRDs (including `DeliveryLedgerService`), operator, rendering/rollouts, manager GUI/API, cells and signed backups.
-- [Product API reference](./docs/API_REFERENCE.md) — Spot, Perpetual, Options and Delivery futures BFF REST, shared public market-data WebSocket, unified desk private stream and options listen-key stream.
+- [Product API reference](./docs/API_REFERENCE.md) — Spot, Perpetual, Options, Delivery futures and Grid trading BFF REST, shared public market-data WebSocket, unified desk private stream and options listen-key stream.
 - [Generated client API docs](https://raymondshe.github.io/docs/api/index.html) · [Rust crate docs](https://raymondshe.github.io/docs/rust/index.html) — trader-facing REST JSON, public/private WebSocket references, generated route catalogue and rustdoc; regenerate into `../docs` with `python3 scripts/generate-rust-docs.py`.
 - [Engine API](./docs/API.md) — HTTP application/admin routes, the gRPC Raft service and `MatchEngineApi`.
 - [Storage](./docs/STORAGE.md) — WAL, snapshots, recovery and dump tools.

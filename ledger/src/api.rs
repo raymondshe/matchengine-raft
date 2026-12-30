@@ -58,6 +58,8 @@ use pb::AwaitPendingRequest;
 use pb::ChangeMembershipRequest;
 use pb::CursorRequest;
 use pb::CursorResponse;
+use pb::GridsRequest;
+use pb::GridsResponse;
 use pb::InitRequest;
 use pb::ListOrdersRequest;
 use pb::Member;
@@ -182,7 +184,12 @@ impl UserRangeSet {
             | LedgerCommand::Deposit { user, .. }
             | LedgerCommand::Withdraw { user, .. }
             | LedgerCommand::BridgeWithdraw { user, .. }
-            | LedgerCommand::Reserve { user, .. } => self.check_user(*user),
+            | LedgerCommand::Reserve { user, .. }
+            | LedgerCommand::CreateGrid { user, .. }
+            | LedgerCommand::FenceGrid { user, .. }
+            | LedgerCommand::ResumeGrid { user, .. }
+            | LedgerCommand::ApplyGridObservation { user, .. }
+            | LedgerCommand::TransferStrategyFund { user, .. } => self.check_user(*user),
             LedgerCommand::Transfer { from, to, .. } => {
                 self.check_user(*from)?;
                 self.check_user(*to)
@@ -743,6 +750,21 @@ impl LedgerApi for LedgerApiService {
         let buffer = encode_value_pooled(&views, &self.buffers)
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(PendingAmendsResponse {
+            payload: buffer,
+            seq,
+        }))
+    }
+
+    async fn list_grids(
+        &self,
+        request: Request<GridsRequest>,
+    ) -> Result<Response<GridsResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let (view, seq) = self.state_machine.grid_list_with_seq(request.user).await;
+        let buffer = encode_value_pooled(&view, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(GridsResponse {
             payload: buffer,
             seq,
         }))

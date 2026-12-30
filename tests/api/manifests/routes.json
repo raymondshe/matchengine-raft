@@ -11,7 +11,7 @@
       "/latency"
     ],
     "excluded_internal_paths": [],
-    "expected_public_route_count": 131
+    "expected_public_route_count": 136
   },
   "surfaces": {
     "native": {
@@ -708,6 +708,56 @@
         "API-SPT-01",
         "API-X-04"
       ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grids",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/grids",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/grids/policy",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/grids/{strategy_id}/funds/{direction}",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/grids/{strategy_id}/{action}",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
     },
     {
       "method": "POST",

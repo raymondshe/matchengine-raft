@@ -13,6 +13,7 @@ import { StarGate, hasStarred, rememberSkipped, rememberStarred } from "./compon
 import { Ticket } from "./components/Ticket";
 import { Trades } from "./components/Trades";
 import { WalletPage } from "./components/WalletPage";
+import { GridPage } from "./components/grid/GridPage";
 import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
@@ -272,6 +273,9 @@ export function App() {
       } else if (event.key === "5") {
         event.preventDefault();
         setView("wallet");
+      } else if (event.key === "6") {
+        event.preventDefault();
+        setView("grid");
       } else if (event.key.toLowerCase() === "b") {
         event.preventDefault();
         window.dispatchEvent(new CustomEvent("terminal:side", { detail: "Buy" }));
@@ -335,7 +339,7 @@ export function App() {
             </div>
           </div>
         ) : null}
-        {live && desk.warning && view !== "options" ? (
+        {live && desk.warning && view !== "options" && view !== "grid" ? (
           <div className="warning-banner" role="status">
             {humanizeDeskError(desk.warning)}
           </div>
@@ -366,6 +370,13 @@ export function App() {
             activeTarget={tradingView ? feed.symbol : null}
             activeAssets={tradingView ? desk.assets : null}
             activeState={tradingView ? desk.state?.perp ?? null : null}
+          />
+        ) : view === "grid" ? (
+          <GridPage
+            targets={targets}
+            ready={desk.backends !== null}
+            catalogError={desk.catalogError}
+            userId={userId}
           />
         ) : view === "options" ? (
           <OptionsPage
@@ -441,9 +452,11 @@ export function App() {
               ? "terminal standing by · live in another tab"
               : view === "options"
                 ? "options chain · order entry · pricer marks"
-                : view === "wallet"
-                  ? "wallet · spot, perpetual, delivery and options collateral"
-                  : desk.reconnecting
+                : view === "grid"
+                  ? "spot grid · GBP/USD and SPYI/USD ledger MVP"
+                  : view === "wallet"
+                    ? "wallet · spot, perpetual, delivery and options collateral"
+                    : desk.reconnecting
                     ? "order desk reconnecting…"
                     : debug && activeTarget
                       ? `${activeTarget.product ?? "spot"} · ${activeTarget.id} · user ${userId}`

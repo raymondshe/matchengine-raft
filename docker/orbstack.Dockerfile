@@ -50,6 +50,8 @@ WORKDIR /src
 COPY shared/Cargo.toml shared/Cargo.lock ./shared/
 COPY shared/service ./shared/service
 COPY shared/ledger-kit ./shared/ledger-kit
+COPY grid-core/Cargo.toml grid-core/Cargo.lock grid-core/README.md ./grid-core/
+COPY grid-core/src ./grid-core/src
 
 # The manager embeds the backup/restore runbook and recovery guide.
 COPY docs/RUNBOOK.md docs/RAFT_BACKUP_RESTORE.md ./docs/

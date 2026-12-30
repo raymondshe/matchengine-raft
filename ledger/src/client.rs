@@ -16,6 +16,7 @@ use crate::api::pb::AddLearnerRequest;
 use crate::api::pb::AwaitPendingRequest;
 use crate::api::pb::ChangeMembershipRequest;
 use crate::api::pb::CursorRequest;
+use crate::api::pb::GridsRequest;
 use crate::api::pb::InitRequest;
 use crate::api::pb::ListOrdersRequest;
 use crate::api::pb::Member;
@@ -570,6 +571,26 @@ impl LedgerClient {
             Err(status) => {
                 let mut leader = self.read_leader(status).await?;
                 leader.get_target_status(request).await?.into_inner()
+            }
+        };
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    /// Reads a user's grid strategies plus the replicated policy, advancing the
+    /// client watermark to the response sequence.
+    pub async fn list_grids_shared(
+        &self,
+        user: u64,
+        min_seq: u64,
+    ) -> Result<crate::grid::GridListView, ClientError> {
+        let request = GridsRequest { user, min_seq };
+        let mut client = self.read_client().await;
+        let response = match client.list_grids(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.list_grids(request).await?.into_inner()
             }
         };
         self.note_seq(response.seq);
