@@ -323,8 +323,14 @@ Base path: `http://<bff>/api/v1`. Mutations require the action header (`X-Demo-A
 | `POST` | `/symbol?target=…` | Configure the one symbol before trading (operator/lab) |
 | `POST` | `/wallet/transfer` | Spot ↔ perp/options collateral transfer |
 | `GET` | `/wallet/transfers?user_id=…` | Merged transfer history |
-| `GET` | `/grids?target=…&user_id=…` | ForEx grid list for one user plus the replicated grid policy (`policy`, `grids`, `seq`) |
-| `POST` | `/grids` | Create and immediately activate a ForEx EUR/USD grid (ledger `CreateGrid`) |
+| `GET` | `/grids?target=…&user_id=…` | Spot grid list for one user plus the replicated grid policy (`policy`, `grids`, `seq`) |
+| `GET` | `/grids/{strategy_id}?target=…&user_id=…` | Strategy detail with rebuilt ladder levels (`levels`), fills/cancelled state, pending action and fingerprint |
+| `GET` | `/grids/{strategy_id}/levels?target=…&user_id=…` | Ladder levels with side, working/dormant state, working-child counts and last order id |
+| `GET` | `/grids/{strategy_id}/orders?target=…&user_id=…` | Managed child orders with `level`, `slice`, state, engine sequence and filters (`level`, `side`, `state=working|terminal|all`), cursor-paged by `before_seq` + `before_order_id` |
+| `GET` | `/grids/{strategy_id}/fills?target=…&user_id=…` | Projected fill history with level/slice, fee asset, exact fee/notional and replay realized PnL, cursor-paged by `before_trade_id` |
+| `GET` | `/grids/{strategy_id}/pnl?target=…&user_id=…` | Realized/unrealized/total/gross PnL, fees, funding, matched cycles, inventory and average entry (optional `mark_price`) |
+| `GET` | `/grids/{strategy_id}/transfers?target=…&user_id=…` | Parent↔strategy add/take transfer history separate from trading PnL, cursor-paged by `before_seq` |
+| `POST` | `/grids` | Create and immediately activate a spot grid or arm a start-triggered grid (ledger `CreateGrid`) |
 | `POST` | `/grids/policy` | Operator/lab: update the replicated grid policy and kill switch on every shard of the target cell |
 | `POST` | `/grids/{strategy_id}/{action}` | Grid lifecycle fence: `action` is `pause`, `resume`, `stop` or `close`; body `{target, user_id, client_command_id?}` |
 | `POST` | `/grids/{strategy_id}/funds/{direction}` | Live parent↔strategy transfer: `direction` is `add` or `take`; body `{target, user_id, asset, amount, client_transfer_id?, expected_revision?}` |
@@ -345,15 +351,35 @@ ledger; reads are scoped to the user's ledger shard. Full paths:
   `target` metadata (`symbol`, `base_asset`/`quote_asset`, `price_tick`, `quantity_step`,
   `price_decimals`, `quantity_decimals`, `suggested_*` from the live book).
 - `POST /api/v1/grids` — create/activate on a spot target (`lower_price`, `upper_price`,
-  `grid_count`, `quantity_per_grid`, `reference_price`, optional `take_profit_price`,
-  `stop_loss_price`, `range_action`); rules come from the target's symbol config.
-- `POST /api/v1/grids/policy` — operator/lab policy and kill switch.
+  `grid_count`, `quantity_per_grid`, `reference_price` or `start_trigger_price` +
+  `start_trigger_direction`, optional `take_profit_price`, `stop_loss_price`, `range_action`);
+  rules come from the target's symbol config.
+- `POST /api/v1/grids/policy` — operator/lab policy and kill switch, including concentration
+  caps (`max_grids_per_symbol`, `max_same_fingerprint`, `max_trigger_bucket`,
+  `max_tp_sl_bucket`, `price_bucket_ticks`), order budgets
+  (`max_grid_children_per_user`, `max_grid_children_per_symbol`), dispatcher
+  `reserved_risk_slots`, and the `entries_enabled` entry kill switch.
 - `POST /api/v1/grids/{strategy_id}/{action}` — `pause`, `resume`, `stop`, `close`.
 - `POST /api/v1/grids/{strategy_id}/funds/{direction}` — `add` or `take` parent↔strategy funds
-  (`asset` is the target's base/quote code).
+  (`asset` is the target's base/quote code); pass `client_transfer_id` to retry idempotently.
+- `GET /api/v1/grids/{strategy_id}` — strategy detail plus rebuilt ladder levels.
+- `GET /api/v1/grids/{strategy_id}/levels` — ladder levels with working/dormant state and child counts.
+- `GET /api/v1/grids/{strategy_id}/orders` — managed child orders (`level`, `slice`), filterable
+  by level/side/state and cursor-paged.
+- `GET /api/v1/grids/{strategy_id}/fills` — projected fills with fee asset, notional and replay PnL;
+  `available=false` when the PostgreSQL history projection is not configured.
+- `GET /api/v1/grids/{strategy_id}/pnl` — realized/unrealized/total PnL, fees, funding, cycles and
+  inventory; `mark_price` optionally overrides the live book mid used for unrealized PnL.
+- `GET /api/v1/grids/{strategy_id}/transfers` — parent↔strategy transfer history (newest first).
 
 Child orders are ledger outbox intents dispatched to the target's matching engine as post-only
-orders; the fill-driven replenishment hook is not wired yet in this MVP.
+orders. Fill settlement, opposite-child replenishment (partial-fill slices, fee/lot rounding,
+durable pending-action fences), managed-child protection and `working_children` reconciliation
+commit atomically in the same ledger apply entry. Grid status responses expose
+`filled_qty`, `cancelled_qty`, `dormant_levels`, `pending_action`, `last_decision_id` and
+`config_fingerprint`. The terminal Grid workspace supports interactive chart-bound drag controls,
+per-strategy orders/fills/PnL/transfers detail, live refresh triggers from the existing private desk
+stream and shared bot widgets under `components/bots/`; dedicated `GRID_*` stream frames remain #69d.
 
 ### 3.2 Place ticket
 
@@ -477,8 +503,8 @@ Legacy cursors remain accepted: a numeric cursor excludes that entire trade, and
 | `GET` | `/api/v3/klines` | Forwards `symbol`, `interval`, `startTime`/`endTime`, `limit` (1..=1500), `timeZone` to the target's market-data `/klines` with the feed symbol substituted; history requires a configured market-data service |
 | `GET` | `/api/v3/ticker/24hr` | Engine-window rolling ticker (`priceChange`, `priceChangePercent` as a percentage, `weightedAvgPrice`, `lastPrice`/`lastQty`, `bidPrice`/`bidQty`, `askPrice`/`askQty`, `openPrice`, `highPrice`, `lowPrice`, `volume`, `quoteVolume`, `openTime`, `closeTime`, `firstId`, `lastId`, `count`); optional `symbol`, otherwise an array over all spot targets |
 | `GET` | `/api/v3/ticker/bookTicker` | Top-of-book (`symbol`, `bidPrice`, `bidQty`, `askPrice`, `askQty`, `time`, `lastUpdateId`); optional `symbol` or array |
-| `GET` | `/api/v3/allOrders` | User order history across all lifecycle states (`symbol`, `userId`, `orderId?` exact, `fromId?` created-seq floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` exclusive created-seq); newest-first `ExchangeOrder` rows with durable `clientOrderId`/`intentId`, real placement `time`/`transactTime`; `X-Next-Cursor`/`X-Has-More` headers when paged |
-| `GET` | `/api/v3/myTrades` | User fill history from the retained engine event window (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` opaque time cursor, legacy trade-id cursors accepted); newest-first rows by `time` (then `tradeId`/`orderId`) with real `tradeId`/`id`, `orderId`, `intentId`, `clientOrderId`, `price`, `qty`, `quoteQty`, `commission`, `commissionAsset`, `time`, `isBuyer`, `isMaker`, `isBestMatch`; `X-Next-Cursor`/`X-Has-More` headers |
+| `GET` | `/api/v3/allOrders` | PostgreSQL-projected when `PROJECTION_DATABASE_URL` is configured (else retained ledger intents): user order history across all lifecycle states (`symbol`, `userId`, `orderId?` exact, `fromId?` created-seq floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` exclusive created-seq); newest-first `ExchangeOrder` rows with durable `clientOrderId`/`intentId`, real placement `time`/`transactTime`; `X-Next-Cursor`/`X-Has-More` headers when paged |
+| `GET` | `/api/v3/myTrades` | PostgreSQL-projected when configured (else retained engine event window): user fill history (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000 default 500, `cursor`/`before` opaque time cursor, legacy trade-id cursors accepted); newest-first rows by `time` (then `tradeId`/`orderId`) with real `tradeId`/`id`, `orderId`, `intentId`, `clientOrderId`, `price`, `qty`, `quoteQty`, `commission`, `commissionAsset`, `time`, `isBuyer`, `isMaker`, `isBestMatch`; `X-Next-Cursor`/`X-Has-More` headers |
 
 Spot order queries report `cummulativeQuoteQty` as the sum of execution notionals,
 including fills before repricing. A value of `-1` means the retained events cannot
@@ -522,9 +548,9 @@ A perpetual target uses the same `/api/v1` place/cancel/amend and user-scoped ac
 | `POST` | `/api/v1/wallet/transfer` | Spot ↔ perp collateral bridge |
 | `POST/DELETE/GET` | `/fapi/v1/order` | Perp order place/cancel/query with `newOrderRespType=ACK|RESULT|FULL`, `waitMs` (0..=2000), explicit lifecycle statuses and `origClientOrderId` lookup |
 | `DELETE` | `/fapi/v1/allOpenOrders` | Required `symbol`; cancels every open perp order for `userId` on that target with per-order `cancelled`/`pending`/`errors` outcomes |
-| `GET` | `/fapi/v1/allOrders` | Perp order history across all lifecycle states (`symbol`, `userId`, `orderId?` exact, `fromId?` created-seq floor, `startTime?`, `endTime?`, `limit` 1..=1000, `cursor`/`before` exclusive created-seq) with durable `clientOrderId`/`intentId` and `X-Next-Cursor`/`X-Has-More` headers |
-| `GET` | `/fapi/v1/userTrades` | User fill history (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000, `cursor`/`before` opaque time cursor, legacy trade-id cursors accepted); newest-first rows by `time` (then `tradeId`/`orderId`) with real `tradeId`, `orderId`, `intentId`, `clientOrderId`, `side`, `buyer`, `maker`, `price`, `qty`, `quoteQty`, `realizedPnl` (replayed per user position for the retained fills), `commission`, `commissionAsset`, `time`, `positionSide`, `marginAsset` |
-| `GET` | `/fapi/v1/income` | Income history projection (`symbol?`, `userId`, `incomeType?` comma list, `startTime?`, `endTime?`, `limit` 1..=1000, opaque `cursor`/`before` + `X-Next-Cursor`): `REALIZED_PNL` and signed `COMMISSION` rows from fills plus completed `TRANSFER` rows with `income`, `asset`, `time`, `tradeId`/`transactionId`, `orderId`/`intentId`, `info` |
+| `GET` | `/fapi/v1/allOrders` | PostgreSQL-projected perp order history when `PROJECTION_DATABASE_URL` is configured (else retained ledger intents) across all lifecycle states (`symbol`, `userId`, `orderId?` exact, `fromId?` created-seq floor, `startTime?`, `endTime?`, `limit` 1..=1000, `cursor`/`before` exclusive created-seq) with durable `clientOrderId`/`intentId` and `X-Next-Cursor`/`X-Has-More` headers |
+| `GET` | `/fapi/v1/userTrades` | PostgreSQL-projected when configured (else retained engine window): user fill history (`symbol`, `userId`, `orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`, `endTime?`, `limit` 1..=1000, `cursor`/`before` opaque time cursor, legacy trade-id cursors accepted); newest-first rows by `time` (then `tradeId`/`orderId`) with real `tradeId`, `orderId`, `intentId`, `clientOrderId`, `side`, `buyer`, `maker`, `price`, `qty`, `quoteQty`, `realizedPnl` (replayed per user fills), `commission`, `commissionAsset`, `time`, `positionSide`, `marginAsset` |
+| `GET` | `/fapi/v1/income` | Income history projection (`symbol?`, `userId`, `incomeType?` comma list, `startTime?`, `endTime?`, `limit` 1..=1000, opaque `cursor`/`before` + `X-Next-Cursor`): `REALIZED_PNL` and signed `COMMISSION` rows from fills plus completed `TRANSFER` rows with `income`, `asset`, `time`, `tradeId`/`transactionId`, `orderId`/`intentId`, `info`; reads projected fills/transfers when `PROJECTION_DATABASE_URL` is configured, else retained fills + live perp bridge |
 | `GET` | `/fapi/v1/positionRisk` | Required `symbol`, optional `userId`. Read-only projection of the replicated perp position risk: `symbol`, `positionSide`, `positionAmt`, `entryPrice`, `markPrice`, `unRealizedProfit`, `liquidationPrice`, `isolatedMargin`/`isolatedWallet`, `notional`, `marginAsset`, `updateTime`, plus additive `maintenanceMargin`, `equity`, `health` and `adlRank` (`0` when no mark/risk checkpoint exists) |
 
 Conditional ticket:
@@ -1230,7 +1256,7 @@ WebSocket, fill-history, depth-consistency, error/cutoff and listen-key checks i
 | `POST /api/v3/order/test` | ✗ | No test-order path; use the demo BFF or a tiny live order |
 | `POST /api/v3/order/cancelReplace`, `PUT /api/v3/order/amend/keepPriority` | ◐ | `cancelReplace` (`STOP_ON_FAILURE`/`ALLOW_FAILURE`) is implemented; amend exists as `/api/v1/orders/amend`; keep-priority is not exposed |
 | OCO / order lists (`/api/v3/orderList/oco`, `/allOrderList`, `/openOrderList`) | ✗ | No OCO or contingent order lists |
-| `GET /api/v3/allOrders`, `/myTrades`, `/myAllocations`, `/myPreventedMatches` | ✅/◐ | `/allOrders` projects durable ledger intents (all lifecycle states); `/myTrades` projects user-attributed fills from the retained engine event window with real fees/timestamps and `orderId`/`fromId`/time/cursor filters; allocations/prevented-matches remain missing |
+| `GET /api/v3/allOrders`, `/myTrades`, `/myAllocations`, `/myPreventedMatches` | ✅/◐ | `/allOrders` and `/myTrades` serve durable order/fill history (PostgreSQL projection when configured, else ledger intents/retained engine window) with real fees/timestamps and `orderId`/`fromId`/time/cursor filters; allocations/prevented-matches remain missing |
 | `GET /api/v3/depth`, `/trades`, `/historicalTrades`, `/aggTrades`, `/klines`, `/uiKlines`, `/avgPrice` | ✅/◐ | BFF serves depth/trades/historicalTrades/aggTrades and proxies `/klines` to the market-data history service (engine depth caps at 200 levels per side; trades/aggregates cover the retained engine event window); `uiKlines`/`avgPrice` remain missing |
 | `GET /api/v3/ticker/24hr`, `/ticker/price`, `/ticker/bookTicker`, `/ticker/tradingDay`, `/ticker/rollingWindow`, `/rateLimit/order` | ◐ | `/ticker/24hr`, `/ticker/bookTicker` and `/rateLimit/order` (10s/1m ORDERS counts/limits) are served by the BFF; `/ticker/price`, tradingDay and rollingWindow remain missing |
 | `POST /api/v3/userDataStream`, `PUT/DELETE /api/v3/userDataStream`; WS `executionReport`, `outboundAccountPosition`, `balanceUpdate`, `listStatus` | ◐ | Listen-key lifecycle is implemented on `POST/PUT/DELETE /api/v3/userDataStream` and shared with perp/options; the unified `/api/v1/private/stream` and `/private/stream` push normalized `executionReport` frames with `clientOrderId`/`intentId`/`eventId` and cursor backfill. Routes are unsigned demo adapters; `outboundAccountPosition`, `balanceUpdate` and `listStatus` are not emitted |
@@ -1248,7 +1274,7 @@ WebSocket, fill-history, depth-consistency, error/cutoff and listen-key checks i
 |---|---|---|
 | `POST/DELETE/PUT/GET /fapi/v1/order`, `/order/test`, `/batchOrders`, `/countdownCancelAll` | ◐ | `POST/DELETE/GET /fapi/v1/order` implement the perp order subset with ACK/RESULT/FULL and bounded waits; `/order/test`, `/batchOrders` and `/countdownCancelAll` are not exposed on `/fapi/v1`, while native `/api/v1/orders/batch` and `/api/v1/orders/cancel/batch` support perp placement/cancel |
 | `DELETE /fapi/v1/allOpenOrders` | ✅ | Symbol-required scoped mass cancel for the perp target with per-order outcomes |
-| `GET /fapi/v1/openOrders`, `/allOrders`, `/myTrades`, `/income`, `/commissionRate`, `/forceOrders` | ◐ | `/openOrders`, `/allOrders`, `/userTrades` and `/income` are served from the ledger/retained window with user-scoped desk metadata, pagination, real fees and replayed realized PnL; `/myTrades` alias, `commissionRate` and `forceOrders` remain missing (custom `/api/v1/perp/positions`, `/api/v1/perp/account` and conditionals exist) |
+| `GET /fapi/v1/openOrders`, `/allOrders`, `/myTrades`, `/income`, `/commissionRate`, `/forceOrders` | ◐ | `/openOrders`, `/allOrders`, `/userTrades` and `/income` are served from the PostgreSQL perp history projection when configured (else ledger/retained window) with user-scoped desk metadata, pagination, real fees and replayed realized PnL; `/myTrades` alias, `commissionRate` and `forceOrders` remain missing (custom `/api/v1/perp/positions`, `/api/v1/perp/account` and conditionals exist) |
 | `GET /fapi/v2/account`, `/balance`, `/fapi/v2/positionRisk` | ◐ | `/fapi/v1/positionRisk` exposes the isolated position, liquidation price, mark/uPnL and additive `adlRank`/`health`; `/api/v3`-style account/balance remain on `/api/v1/perp/positions`/`state` and `/fapi/v2` aliases are not present |
 | `POST /fapi/v1/leverage`, `/marginType`, `/positionMargin`, `/positionMode`, `/multiAssetsMargin` | ✗ | Leverage is chosen on the order ticket; no account-level leverage/margin-mode mutation routes |
 | `POST/PUT/DELETE /fapi/v1/listenKey`; WS `ACCOUNT_UPDATE`, `ORDER_TRADE_UPDATE`, `MARGIN_CALL`, `ACCOUNT_CONFIG_UPDATE`, `TRADE_LITE` | ◐ | Shared listen-key lifecycle is implemented on `POST/PUT/DELETE /fapi/v1/listenKey`; the unified private sockets push normalized `ORDER_TRADE_UPDATE` and `ACCOUNT_UPDATE` frames with `clientOrderId`/`intentId`/`eventId` and cursor backfill. `MARGIN_CALL`, `ACCOUNT_CONFIG_UPDATE`, `TRADE_LITE` and orders/leverage `/fapi` mutations remain missing |

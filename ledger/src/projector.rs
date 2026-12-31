@@ -27,6 +27,12 @@ use tokio_postgres::Transaction;
 
 use crate::client::ClientError;
 use crate::client::LedgerClient;
+use matchengine_raft::order_book::OrderType;
+use matchengine_raft::order_book::TimeInForce;
+use matchengine_raft::order_book::VolumeUnit;
+
+use crate::projection::ProjectedFill;
+use crate::projection::ProjectedOrder;
 use crate::projection::ProjectionDelta;
 use crate::projection::ProjectionEntry;
 use crate::projection::ProjectionFeedPage;
@@ -38,10 +44,16 @@ use crate::projection::order_side_code;
 use crate::projection::outbox_kind_code;
 
 /// Ordered SQL migrations embedded in the binary.
-pub const MIGRATIONS: &[(&str, &str)] = &[(
-    "0001_initial",
-    include_str!("../migrations/0001_initial.sql"),
-)];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_initial",
+        include_str!("../migrations/0001_initial.sql"),
+    ),
+    (
+        "0002_history",
+        include_str!("../migrations/0002_history.sql"),
+    ),
+];
 
 /// Advisory-lock key serializing schema migrations across projector replicas.
 const MIGRATION_LOCK_KEY: i64 = 0x4d41_5443_4850_524a;
@@ -415,7 +427,220 @@ async fn replace_stream(
     }
     let seq = seq_i64(snapshot.seq)?;
     let delta = snapshot.clone().into_replace_delta();
-    apply_row_delta(transaction, stream, seq, &delta).await
+    apply_row_delta(transaction, stream, seq, &delta).await?;
+    // Current-state order rows were just replaced, but historical reads are
+    // append-only: merge the retained snapshot orders into history without
+    // deleting rows that aged out of ledger retention.
+    for chunk in snapshot.orders.chunks(32) {
+        futures::future::try_join_all(chunk.iter().map(|(order_id, order)| {
+            upsert_order_history(transaction, stream, seq, *order_id, order)
+        }))
+        .await?;
+    }
+    Ok(())
+}
+
+fn order_kind_code(live: OrderType) -> i16 {
+    match live {
+        OrderType::Limit => 0,
+        OrderType::Market => 1,
+    }
+}
+
+fn volume_unit_code(unit: VolumeUnit) -> i16 {
+    match unit {
+        VolumeUnit::Base => 0,
+        VolumeUnit::Quote => 1,
+    }
+}
+
+fn time_in_force_label(tif: TimeInForce) -> &'static str {
+    match tif {
+        TimeInForce::Gtc | TimeInForce::Day => "GTC",
+        TimeInForce::Ioc => "IOC",
+        TimeInForce::Fok => "FOK",
+        TimeInForce::Gtd(_) => "GTD",
+    }
+}
+
+async fn upsert_order_history(
+    transaction: &Transaction<'_>,
+    stream: &str,
+    seq: i64,
+    order_id: u128,
+    projected: &ProjectedOrder,
+) -> Result<(), ProjectorError> {
+    let order_id = id_decimal(order_id);
+    let intent = &projected.intent;
+    let user = user_decimal(intent.user);
+    let target = intent.target.to_string();
+    let client_key = id_decimal(intent.client_key);
+    let side = order_side_code(intent.side);
+    let base_asset = i64::from(intent.base_asset);
+    let quote_asset = i64::from(intent.quote_asset);
+    let price = fixed_decimal(intent.price);
+    let volume = fixed_decimal(intent.volume);
+    let filled = fixed_decimal(intent.filled_volume);
+    let state = intent.state.as_str();
+    let engine_id = intent.engine_id.map(|id| id.to_string());
+    let engine_sequence = intent.engine_sequence.map(|id| id.to_string());
+    let client_order_id = projected.client_order_id.as_deref();
+    let engine_timestamp = i64::try_from(intent.engine_order.timestamp).map_err(|_| {
+        ProjectorError::Protocol(format!(
+            "engine timestamp {} exceeds bigint",
+            intent.engine_order.timestamp
+        ))
+    })?;
+    let order_kind = order_kind_code(intent.engine_order.live);
+    let post_only = intent.engine_order.post_only;
+    let time_in_force = time_in_force_label(intent.engine_order.tif);
+    let stop_price = fixed_decimal(intent.engine_order.stop_price);
+    let display_volume = fixed_decimal(intent.engine_order.display_volume);
+    let volume_unit = volume_unit_code(intent.engine_order.volume_unit);
+    let requested_volume = fixed_decimal(intent.engine_order.requested_volume);
+    let created_seq = seq_i64(intent.created_seq)?;
+    let updated_seq = seq_i64(intent.updated_seq)?;
+    transaction
+        .execute(
+            "INSERT INTO spot_order_history
+             (stream, order_id, user_id, target_id, client_key, side, base_asset, quote_asset,
+              price, volume, filled_volume, state, cancel_pending, pending_amend,
+              engine_id, engine_sequence, client_order_id, engine_timestamp, order_kind,
+              post_only, time_in_force, stop_price, display_volume, volume_unit,
+              requested_volume, created_seq, updated_seq, last_seq)
+             VALUES ($1, CAST($2::text AS numeric(39, 0)), CAST($3::text AS numeric(39, 0)),
+                     CAST($4::text AS numeric(39, 0)), CAST($5::text AS numeric(39, 0)), $6, $7, $8,
+                     CAST($9::text AS numeric(39, 18)), CAST($10::text AS numeric(39, 18)),
+                     CAST($11::text AS numeric(39, 18)), $12, $13, $14,
+                     CAST($15::text AS numeric(39, 0)), CAST($16::text AS numeric(39, 0)),
+                     $17, $18, $19, $20, $21,
+                     CAST($22::text AS numeric(39, 18)), CAST($23::text AS numeric(39, 18)),
+                     $24, CAST($25::text AS numeric(39, 18)), $26, $27, $28)
+             ON CONFLICT (stream, order_id) DO UPDATE
+             SET user_id = EXCLUDED.user_id, target_id = EXCLUDED.target_id,
+                 client_key = EXCLUDED.client_key, side = EXCLUDED.side,
+                 base_asset = EXCLUDED.base_asset, quote_asset = EXCLUDED.quote_asset,
+                 price = EXCLUDED.price, volume = EXCLUDED.volume,
+                 filled_volume = EXCLUDED.filled_volume, state = EXCLUDED.state,
+                 cancel_pending = EXCLUDED.cancel_pending,
+                 pending_amend = EXCLUDED.pending_amend, engine_id = EXCLUDED.engine_id,
+                 engine_sequence = EXCLUDED.engine_sequence,
+                 client_order_id = EXCLUDED.client_order_id,
+                 engine_timestamp = EXCLUDED.engine_timestamp,
+                 order_kind = EXCLUDED.order_kind, post_only = EXCLUDED.post_only,
+                 time_in_force = EXCLUDED.time_in_force, stop_price = EXCLUDED.stop_price,
+                 display_volume = EXCLUDED.display_volume, volume_unit = EXCLUDED.volume_unit,
+                 requested_volume = EXCLUDED.requested_volume,
+                 created_seq = EXCLUDED.created_seq, updated_seq = EXCLUDED.updated_seq,
+                 last_seq = EXCLUDED.last_seq",
+            &[
+                &stream,
+                &order_id,
+                &user,
+                &target,
+                &client_key,
+                &side,
+                &base_asset,
+                &quote_asset,
+                &price,
+                &volume,
+                &filled,
+                &state,
+                &intent.cancel_pending,
+                &intent.pending_amend.is_some(),
+                &engine_id,
+                &engine_sequence,
+                &client_order_id,
+                &engine_timestamp,
+                &order_kind,
+                &post_only,
+                &time_in_force,
+                &stop_price,
+                &display_volume,
+                &volume_unit,
+                &requested_volume,
+                &created_seq,
+                &updated_seq,
+                &seq,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn insert_fill(
+    transaction: &Transaction<'_>,
+    stream: &str,
+    seq: i64,
+    fill: &ProjectedFill,
+) -> Result<(), ProjectorError> {
+    let target = fill.target.to_string();
+    let engine_id = fill.engine_id.to_string();
+    let log_index = fill.log_index.to_string();
+    let ordinal = i32::try_from(fill.ordinal).map_err(|_| {
+        ProjectorError::Protocol(format!("fill ordinal {} exceeds integer", fill.ordinal))
+    })?;
+    let order_id = id_decimal(fill.order_id);
+    let order_sequence = fill.order_sequence.to_string();
+    let user = user_decimal(fill.user);
+    let client_order_id = fill.client_order_id.as_deref();
+    let side = order_side_code(fill.side);
+    let is_maker = fill.is_maker;
+    let price = fixed_decimal(fill.price);
+    let volume = fixed_decimal(fill.volume);
+    let notional = fixed_decimal(fill.notional);
+    let fee = fixed_decimal(fill.fee);
+    let fee_asset = i64::from(fill.fee_asset);
+    let realized_pnl = fixed_decimal(fill.realized_pnl);
+    let time_ms = i64::try_from(fill.time_ms).map_err(|_| {
+        ProjectorError::Protocol(format!("fill time {} exceeds bigint", fill.time_ms))
+    })?;
+    let trade_id = fill.trade_id().to_string();
+    transaction
+        .execute(
+            "INSERT INTO spot_fills
+             (stream, target_id, engine_id, log_index, ordinal, order_id, order_sequence,
+              user_id, client_order_id, side, is_maker, price, volume, notional, fee,
+              fee_asset, realized_pnl, time_ms, trade_id, last_seq)
+             VALUES ($1, CAST($2::text AS numeric(39, 0)), CAST($3::text AS numeric(39, 0)),
+                     CAST($4::text AS numeric(39, 0)), $5, CAST($6::text AS numeric(39, 0)),
+                     CAST($7::text AS numeric(39, 0)), CAST($8::text AS numeric(39, 0)),
+                     $9, $10, $11, CAST($12::text AS numeric(39, 18)),
+                     CAST($13::text AS numeric(39, 18)), CAST($14::text AS numeric(39, 18)),
+                     CAST($15::text AS numeric(39, 18)), $16,
+                     CAST($17::text AS numeric(39, 18)), $18, CAST($19::text AS numeric(39, 0)), $20)
+             ON CONFLICT (stream, target_id, engine_id, log_index, ordinal, order_id)
+             DO UPDATE SET order_sequence = EXCLUDED.order_sequence,
+                           client_order_id = EXCLUDED.client_order_id,
+                           is_maker = EXCLUDED.is_maker, fee = EXCLUDED.fee,
+                           fee_asset = EXCLUDED.fee_asset, realized_pnl = EXCLUDED.realized_pnl,
+                           time_ms = EXCLUDED.time_ms, trade_id = EXCLUDED.trade_id,
+                           last_seq = EXCLUDED.last_seq",
+            &[
+                &stream,
+                &target,
+                &engine_id,
+                &log_index,
+                &ordinal,
+                &order_id,
+                &order_sequence,
+                &user,
+                &client_order_id,
+                &side,
+                &is_maker,
+                &price,
+                &volume,
+                &notional,
+                &fee,
+                &fee_asset,
+                &realized_pnl,
+                &time_ms,
+                &trade_id,
+                &seq,
+            ],
+        )
+        .await?;
+    Ok(())
 }
 
 async fn apply_row_delta(
@@ -424,7 +649,17 @@ async fn apply_row_delta(
     seq: i64,
     delta: &ProjectionDelta,
 ) -> Result<(), ProjectorError> {
-    for (key, value) in &delta.accounts {
+    macro_rules! write_rows {
+        ($rows:expr, |$pattern:pat_param| $body:block) => {
+            for chunk in $rows.chunks(32) {
+                futures::future::try_join_all(
+                    chunk.iter().map(|$pattern| async move $body)
+                )
+                .await?;
+            }
+        };
+    }
+    write_rows!(&delta.accounts, |(key, value)| {
         let columns = account_columns(key);
         let owner_user = user_decimal(columns.owner_user);
         let strategy_id = id_decimal(u128::from(columns.strategy_id));
@@ -449,7 +684,7 @@ async fn apply_row_delta(
                         &seq,
                     ],
                 )
-                .await?;
+                    .await?;
         } else {
             transaction
                 .execute(
@@ -469,8 +704,9 @@ async fn apply_row_delta(
                 )
                 .await?;
         }
-    }
-    for (hold_id, value) in &delta.holds {
+        Ok::<(), ProjectorError>(())
+    });
+    write_rows!(&delta.holds, |(hold_id, value)| {
         let hold_id = id_decimal(*hold_id);
         if let Some(hold) = value {
             let user = user_decimal(hold.user);
@@ -497,17 +733,18 @@ async fn apply_row_delta(
                         &seq,
                     ],
                 )
-                .await?;
+                    .await?;
         } else {
             transaction
                 .execute(
                     "DELETE FROM holds WHERE stream = $1 AND hold_id = CAST($2::text AS numeric(39, 0))",
                     &[&stream, &hold_id],
                 )
-                .await?;
+                    .await?;
         }
-    }
-    for (order_id, value) in &delta.orders {
+        Ok::<(), ProjectorError>(())
+    });
+    write_rows!(&delta.orders, |(order_id, value)| {
         let order_id = id_decimal(*order_id);
         if let Some(projected) = value {
             let intent = &projected.intent;
@@ -640,10 +877,11 @@ async fn apply_row_delta(
                     "DELETE FROM order_intents WHERE stream = $1 AND order_id = CAST($2::text AS numeric(39, 0))",
                     &[&stream, &order_id],
                 )
-                .await?;
+                    .await?;
         }
-    }
-    for ((order_id, kind), value) in &delta.outbox {
+        Ok::<(), ProjectorError>(())
+    });
+    write_rows!(&delta.outbox, |((order_id, kind), value)| {
         let order_id = id_decimal(*order_id);
         let kind_code = outbox_kind_code(*kind);
         if let Some(record) = value {
@@ -676,9 +914,16 @@ async fn apply_row_delta(
                      WHERE stream = $1 AND order_id = CAST($2::text AS numeric(39, 0)) AND kind = $3",
                     &[&stream, &order_id, &kind_code],
                 )
-                .await?;
+                    .await?;
         }
-    }
+        Ok::<(), ProjectorError>(())
+    });
+    write_rows!(&delta.order_history, |(order_id, projected)| {
+        upsert_order_history(transaction, stream, seq, *order_id, projected).await
+    });
+    write_rows!(&delta.fills, |fill| {
+        insert_fill(transaction, stream, seq, fill).await
+    });
     Ok(())
 }
 

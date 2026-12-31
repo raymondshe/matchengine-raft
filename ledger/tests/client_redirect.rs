@@ -13,6 +13,10 @@ use matchengine_ledger::api::pb::AwaitPendingRequest;
 use matchengine_ledger::api::pb::ChangeMembershipRequest;
 use matchengine_ledger::api::pb::CursorRequest;
 use matchengine_ledger::api::pb::CursorResponse;
+use matchengine_ledger::api::pb::GridCandidatesRequest;
+use matchengine_ledger::api::pb::GridCandidatesResponse;
+use matchengine_ledger::api::pb::GridTransfersRequest;
+use matchengine_ledger::api::pb::GridTransfersResponse;
 use matchengine_ledger::api::pb::GridsRequest;
 use matchengine_ledger::api::pb::GridsResponse;
 use matchengine_ledger::api::pb::InitRequest;
@@ -29,6 +33,8 @@ use matchengine_ledger::api::pb::PendingAmendsRequest;
 use matchengine_ledger::api::pb::PendingAmendsResponse;
 use matchengine_ledger::api::pb::ProjectionFeedRequest;
 use matchengine_ledger::api::pb::ProjectionFeedResponse;
+use matchengine_ledger::api::pb::ProjectionSnapshotRequest;
+use matchengine_ledger::api::pb::ProjectionSnapshotResponse;
 use matchengine_ledger::api::pb::SequenceRequest;
 use matchengine_ledger::api::pb::StateDigestRequest;
 use matchengine_ledger::api::pb::StateDigestResponse;
@@ -158,6 +164,13 @@ impl LedgerApi for Follower {
         Err(self.redirect())
     }
 
+    async fn projection_snapshot(
+        &self,
+        _request: Request<ProjectionSnapshotRequest>,
+    ) -> Result<Response<ProjectionSnapshotResponse>, Status> {
+        Err(self.redirect())
+    }
+
     async fn pending_outbox(
         &self,
         _request: Request<OutboxRequest>,
@@ -190,6 +203,20 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<GridsRequest>,
     ) -> Result<Response<GridsResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn grid_decision_candidates(
+        &self,
+        _request: Request<GridCandidatesRequest>,
+    ) -> Result<Response<GridCandidatesResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn list_grid_transfers(
+        &self,
+        _request: Request<GridTransfersRequest>,
+    ) -> Result<Response<GridTransfersResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -404,6 +431,13 @@ impl LedgerApi for Leader {
         Err(Status::unimplemented("projection_feed"))
     }
 
+    async fn projection_snapshot(
+        &self,
+        _request: Request<ProjectionSnapshotRequest>,
+    ) -> Result<Response<ProjectionSnapshotResponse>, Status> {
+        Err(Status::unimplemented("projection_snapshot"))
+    }
+
     async fn pending_outbox(
         &self,
         _request: Request<OutboxRequest>,
@@ -477,6 +511,44 @@ impl LedgerApi for Leader {
         )
         .unwrap();
         Ok(Response::new(GridsResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
+    }
+
+    async fn grid_decision_candidates(
+        &self,
+        _request: Request<GridCandidatesRequest>,
+    ) -> Result<Response<GridCandidatesResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &matchengine_ledger::grid::GridCandidatePage {
+                policy: matchengine_ledger::grid::GridPolicy::default(),
+                candidates: Vec::new(),
+                next_after_strategy_id: None,
+            },
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(GridCandidatesResponse {
+            payload: payload.into(),
+            seq: 7,
+        }))
+    }
+
+    async fn list_grid_transfers(
+        &self,
+        _request: Request<GridTransfersRequest>,
+    ) -> Result<Response<GridTransfersResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &Vec::<matchengine_ledger::grid::GridTransferRecord>::new(),
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(GridTransfersResponse {
             payload: payload.into(),
             seq: 7,
         }))
@@ -859,6 +931,31 @@ async fn account_min_seq_follows_the_leader_redirect() {
     assert_eq!(7, view.seq);
     assert_eq!(Fixed::from_units(10), view.available);
     assert_eq!(1, account_hits.load(Ordering::SeqCst));
+
+    leader_task.abort();
+    follower_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_grid_transfers_follows_the_leader_redirect() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_task) = serve(Leader {
+        hits: leader_hits.clone(),
+        account_hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+
+    let client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let rows = client.list_grid_transfers_shared(7, 1).await.unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(1, leader_hits.load(Ordering::SeqCst));
 
     leader_task.abort();
     follower_task.abort();

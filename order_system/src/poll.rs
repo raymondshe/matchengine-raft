@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicU64;
@@ -148,6 +149,73 @@ async fn wait_user_state_flight<T: Clone>(
 }
 
 static NEXT_SINGLE_FLIGHT: AtomicU64 = AtomicU64::new(1);
+
+static NEXT_KEYED_FLIGHT: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct KeyedFlight<T> {
+    rx: watch::Receiver<Option<Result<T, ApiError>>>,
+    id: u64,
+}
+
+/// In-flight reads keyed by a caller-supplied identity. Entries are removed as
+/// soon as the shared fetch completes, so this coalesces a burst without
+/// serving a result from an earlier call.
+pub(crate) type KeyedFlights<K, T> = Arc<Mutex<HashMap<K, KeyedFlight<T>>>>;
+
+pub(crate) fn new_keyed_flights<K, T>() -> KeyedFlights<K, T> {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// Runs at most one fetch per key at a time and shares its result with every
+/// concurrent caller for that key. The fetch runs in its own task so a
+/// cancelled HTTP caller does not fail the peers sharing it.
+pub(crate) async fn coalesce_keyed<K, T, F, Fut>(
+    flights: &KeyedFlights<K, T>,
+    key: K,
+    fetch: F,
+) -> Result<T, ApiError>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    T: Clone + Send + Sync + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, ApiError>> + Send + 'static,
+{
+    let mut guard = flights.lock().await;
+    if let Some(entry) = guard.get(&key) {
+        let mut rx = entry.rx.clone();
+        drop(guard);
+        return wait_keyed_flight(&mut rx).await;
+    }
+    let id = NEXT_KEYED_FLIGHT.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = watch::channel(None::<Result<T, ApiError>>);
+    guard.insert(key.clone(), KeyedFlight { rx: rx.clone(), id });
+    drop(guard);
+    let flights = flights.clone();
+    tokio::spawn(async move {
+        let result = fetch().await;
+        let mut guard = flights.lock().await;
+        if guard.get(&key).is_some_and(|entry| entry.id == id) {
+            guard.remove(&key);
+        }
+        drop(guard);
+        let _ = tx.send(Some(result));
+    });
+    let mut rx = rx;
+    wait_keyed_flight(&mut rx).await
+}
+
+async fn wait_keyed_flight<T: Clone>(
+    rx: &mut watch::Receiver<Option<Result<T, ApiError>>>,
+) -> Result<T, ApiError> {
+    loop {
+        if let Some(result) = rx.borrow_and_update().clone() {
+            return result;
+        }
+        if rx.changed().await.is_err() {
+            return Err(ApiError::unavailable("coalesced read cancelled"));
+        }
+    }
+}
 
 struct SingleFlightEntry<T> {
     id: u64,
@@ -461,5 +529,68 @@ mod tests {
         drop(leader);
         let next = flight.run(|| async { Ok(99u64) }).await;
         assert_eq!(next.unwrap(), 99);
+    }
+
+    #[tokio::test]
+    async fn keyed_coalescing_shares_only_the_same_key_and_does_not_cache() {
+        let flights: KeyedFlights<(u64, u64), u64> = new_keyed_flights();
+        let calls = Arc::new(AtomicU64::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let same_key = (7u64, 1u64);
+        let tasks = (0..6)
+            .map(|_| {
+                let flights = flights.clone();
+                let calls = calls.clone();
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    coalesce_keyed(&flights, same_key, move || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(42u64)
+                    })
+                    .await
+                }
+            })
+            .collect::<Vec<_>>();
+        let other_key = {
+            let flights = flights.clone();
+            let calls = calls.clone();
+            async move {
+                coalesce_keyed(&flights, (7u64, 2u64), move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(43u64)
+                })
+                .await
+            }
+        };
+        let releaser = async {
+            started.notified().await;
+            release.notify_one();
+        };
+        let (results, other, ()) =
+            tokio::join!(futures::future::join_all(tasks), other_key, releaser);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.as_ref().ok() == Some(&42))
+        );
+        assert_eq!(other.unwrap(), 43);
+        // One shared fetch for the six same-key callers plus one for the
+        // distinct key; the distinct key must not join the first flight.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let next = coalesce_keyed(&flights, same_key, {
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(44u64)
+            }
+        })
+        .await;
+        assert_eq!(next.unwrap(), 44);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

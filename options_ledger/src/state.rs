@@ -9762,3 +9762,289 @@ mod tests {
         )));
     }
 }
+
+#[cfg(test)]
+mod randomized_tests {
+    use super::*;
+    use crate::types::ContractStatus;
+    use crate::types::ExerciseStyle;
+    use crate::types::MarginMode;
+    use crate::types::OptionCommand;
+    use crate::types::OptionContractSpec;
+    use crate::types::OptionMark;
+    use crate::types::OptionOutcome;
+    use crate::types::OptionRight;
+    use crate::types::OptionRiskCheckpoint;
+    use crate::types::OptionRiskPolicy;
+    use crate::types::SettlementStyle;
+    use crate::types::asset_id;
+
+    fn fee_spec(usd: AssetId, qqq: AssetId) -> OptionContractSpec {
+        OptionContractSpec {
+            contract_id: 1,
+            target: 1,
+            symbol_id: 1,
+            underlying_id: qqq,
+            contract_multiplier: Fixed::from_units(100),
+            quote_asset: usd,
+            settlement_asset: usd,
+            premium_asset: usd,
+            expiry_ts: 2_000,
+            last_trade_ts: 1_500,
+            settlement_ts: 3_000,
+            strike: Fixed::from_units(500),
+            right: OptionRight::Call,
+            exercise_style: ExerciseStyle::European,
+            settlement_style: SettlementStyle::Cash,
+            price_tick: Fixed::from_units(1) / Fixed::from_units(100),
+            qty_step: Fixed::from_units(1),
+            min_order: Fixed::from_units(1),
+            max_order: Fixed::from_units(1_000),
+            max_position: Fixed::from_units(1_000),
+            max_exercise: Fixed::from_units(1_000),
+            status: ContractStatus::Trading,
+            auto_exercise: true,
+            price_band_bps: 500,
+            max_leverage: 5,
+            margin_tiers: Vec::new(),
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::from_units(1) / Fixed::from_units(100),
+            exercise_fee_rate: Fixed::ZERO,
+            settlement_fee_rate: Fixed::ZERO,
+            insurance_pool: 1,
+        }
+    }
+
+    fn option_engine_order(side: OrderSide, price: i128, volume: i128) -> Order {
+        let mut order = Order::new(
+            match side {
+                OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+                OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+            },
+            Fixed::from_units(price),
+            Fixed::from_units(volume),
+            0,
+        );
+        order.symbol_id = 1;
+        order
+    }
+
+    fn option_fill(
+        log_index: u64,
+        order_sequence: u64,
+        counterparty_sequence: Option<u64>,
+        side: OrderSide,
+        price: i128,
+        volume: i128,
+    ) -> OptionEvent {
+        OptionEvent {
+            event_id: EventId {
+                log_index,
+                ordinal: 0,
+            },
+            kind: OptionEventKind::Fill,
+            order_sequence,
+            counterparty_sequence,
+            previous_sequence: None,
+            side,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            notional: Fixed::from_units(price * volume),
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+        }
+    }
+
+    #[test]
+    fn randomized_options_fills_and_cancels_preserve_conservation_invariants() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.risk_policies.insert(
+            qqq,
+            OptionRiskPolicy {
+                underlying_id: qqq,
+                max_leverage_standard: 5,
+                max_leverage_market_maker: 8,
+                im_floor_rate: Fixed::from_units(5) / Fixed::from_units(100),
+                mm_floor_rate: Fixed::from_units(3) / Fixed::from_units(100),
+                im_buffer: Fixed::from_units(1),
+                mm_buffer: Fixed::from_units(1),
+                max_short_notional_per_account: Fixed::ZERO,
+                max_short_contracts_per_contract: Fixed::ZERO,
+                max_open_interest_per_contract: Fixed::ZERO,
+                close_only_health: Fixed::from_units(5) / Fixed::from_units(10),
+                liquidation_health: Fixed::from_units(2) / Fixed::from_units(10),
+                liquidation_penalty: Fixed::ZERO,
+                max_risk_age_ms: 5_000,
+            },
+        );
+        state.risk_checkpoints.insert(
+            qqq,
+            OptionRiskCheckpoint {
+                underlying_id: qqq,
+                underlying_price: Fixed::from_units(500),
+                epoch: 1,
+                ts_ms: 1_000,
+                marks: vec![OptionMark {
+                    contract: 1,
+                    mark: Fixed::from_units(100),
+                    iv: Fixed::ZERO,
+                    stress_im_per_contract: Fixed::from_units(10_000),
+                    stress_mm_per_contract: Fixed::from_units(3_000),
+                }],
+            },
+        );
+        for (user, transfer_id) in [(7u64, 1u128), (8u64, 2u128)] {
+            assert!(matches!(
+                state
+                    .apply(&OptionCommand::CreditCollateral {
+                        transfer_id,
+                        user,
+                        asset: usd,
+                        amount: Fixed::from_units(10_000_000),
+                    })
+                    .outcome,
+                OptionOutcome::Applied { .. }
+            ));
+        }
+
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut orders: Vec<(u128, u64, OrderSide, i128, i128)> = Vec::new();
+        let mut next_order = 1_000u128;
+        let mut next_sequence = 1u64;
+        let mut next_log = 1u64;
+        let mut fills = 0usize;
+        let mut cancels = 0usize;
+
+        for step in 0..250 {
+            let choice = next() % 10;
+            if choice <= 3 {
+                let order_id = next_order;
+                next_order += 1;
+                let user = if next() % 2 == 0 { 7 } else { 8 };
+                let side = if next() % 2 == 0 {
+                    OrderSide::Buy
+                } else {
+                    OrderSide::Sell
+                };
+                let price = 10 + i128::from(next() % 11);
+                let volume = 1 + i128::from(next() % 3);
+                let response = state.apply(&OptionCommand::PlaceOptionIntent {
+                    order_id,
+                    client_key: order_id,
+                    user,
+                    contract: 1,
+                    side,
+                    price: Fixed::from_units(price),
+                    volume: Fixed::from_units(volume),
+                    margin_mode: MarginMode::Standard,
+                    requested_leverage: 5,
+                    expected_risk_epoch: 1,
+                    max_initial_margin: Fixed::ZERO,
+                    reduce_only: false,
+                    hold_id: order_id,
+                    now_ms: 1_000,
+                    engine_order: option_engine_order(side, price, volume),
+                });
+                if matches!(response.outcome, OptionOutcome::Intent { .. }) {
+                    let bound = state.apply(&OptionCommand::BindOptionOrder {
+                        order_id,
+                        engine_id: 1,
+                        engine_sequence: next_sequence,
+                    });
+                    assert!(bound.is_ok(), "step {step} bind failed: {bound:?}");
+                    orders.push((order_id, next_sequence, side, price, volume));
+                    next_sequence += 1;
+                }
+            } else if choice <= 8 {
+                let open: Vec<_> = orders
+                    .iter()
+                    .filter(|(order_id, ..)| {
+                        state.orders.get(order_id).is_some_and(|order| {
+                            !order.state.is_terminal() && order.open_volume() > Fixed::ZERO
+                        })
+                    })
+                    .copied()
+                    .collect();
+                if open.len() < 2 {
+                    continue;
+                }
+                let taker = open[next() as usize % open.len()];
+                let opposite: Vec<_> = open
+                    .iter()
+                    .filter(|(_, _, side, ..)| *side != taker.2)
+                    .copied()
+                    .collect();
+                if opposite.is_empty() {
+                    continue;
+                }
+                let maker = opposite[next() as usize % opposite.len()];
+                let taker_open =
+                    state.orders[&taker.0].open_volume().raw() / 1_000_000_000_000_000_000;
+                let maker_open =
+                    state.orders[&maker.0].open_volume().raw() / 1_000_000_000_000_000_000;
+                let max_volume = taker_open.min(maker_open).max(1) as u64;
+                let volume = 1 + next() % max_volume.min(3);
+                let event = option_fill(
+                    next_log,
+                    taker.1,
+                    Some(maker.1),
+                    taker.2,
+                    maker.3,
+                    i128::from(volume),
+                );
+                let response = state.apply(&OptionCommand::ApplyOptionEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: std::sync::Arc::new(vec![event]),
+                });
+                assert!(
+                    matches!(response.outcome, OptionOutcome::Ingested { .. }),
+                    "step {step} fill failed: {:?}",
+                    response.outcome
+                );
+                next_log += 1;
+                fills += 1;
+            } else {
+                let open: Vec<_> = orders
+                    .iter()
+                    .filter(|(order_id, ..)| {
+                        state
+                            .orders
+                            .get(order_id)
+                            .is_some_and(|order| !order.state.is_terminal())
+                    })
+                    .map(|(order_id, ..)| *order_id)
+                    .collect();
+                if let Some(order_id) = open.get(next() as usize % open.len().max(1)).copied() {
+                    let response = state.apply(&OptionCommand::CancelOptionOrder { order_id });
+                    if response.is_ok() {
+                        cancels += 1;
+                    }
+                }
+            }
+            state.validate().unwrap_or_else(|error| {
+                panic!("step {step} broke an options invariant: {error}");
+            });
+            if step % 25 == 0 {
+                let restored = OptionState::from_canonical(state.canonical());
+                assert_eq!(restored.state_hash(), state.state_hash());
+                restored.validate().unwrap();
+            }
+        }
+        assert!(!orders.is_empty());
+        assert!(fills > 0);
+        assert!(cancels > 0);
+        let restored = OptionState::from_canonical(state.canonical());
+        assert_eq!(restored.state_hash(), state.state_hash());
+        restored.validate().unwrap();
+    }
+}

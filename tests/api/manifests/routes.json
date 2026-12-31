@@ -11,7 +11,7 @@
       "/latency"
     ],
     "excluded_internal_paths": [],
-    "expected_public_route_count": 136
+    "expected_public_route_count": 142
   },
   "surfaces": {
     "native": {
@@ -732,6 +732,66 @@
     {
       "method": "POST",
       "path": "/api/v1/grids/policy",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grids/{strategy_id}/transfers",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grids/{strategy_id}/pnl",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grids/{strategy_id}/fills",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grids/{strategy_id}/orders",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grids/{strategy_id}/levels",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/grids/{strategy_id}",
       "surface": "native",
       "source": "grid_api.rs",
       "case_ids": [

@@ -1,4 +1,4 @@
-# Lab PostgreSQL read model and spot-ledger projectors (#38a).
+# Lab PostgreSQL read model and spot/perp-ledger history projectors (#38a + BFF history).
 #
 # The ledger remains the authority; PostgreSQL is an asynchronous projection
 # written transactionally with a checkpoint. The lab uses a single-node
@@ -169,6 +169,9 @@ spec:
         - podSelector:
             matchLabels:
               matching.io/projector: "true"
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-order-system
       ports:
         - protocol: TCP
           port: 5432
@@ -294,6 +297,155 @@ spec:
             - quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
             - --stream
             - quick-spot-ledger-1
+            - --batch-size
+            - "512"
+            - --poll-ms
+            - "200"
+          env:
+            - name: PROJECTOR_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: quickstart-postgres
+                  key: url
+          resources:
+            requests:
+              cpu: 10m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+---
+# One projector per perp ledger shard. Same PostgreSQL projection database,
+# separate `perp_*` schema/release train and stream key per shard.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-perp-ledger-projector
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-perp-ledger
+    app.kubernetes.io/instance: quick-perp-ledger-projector
+    app.kubernetes.io/component: projector
+    app.kubernetes.io/part-of: matchengine-quickstart
+    matching.io/projector: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-ledger
+      app.kubernetes.io/instance: quick-perp-ledger-projector
+      app.kubernetes.io/component: projector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-ledger
+        app.kubernetes.io/instance: quick-perp-ledger-projector
+        app.kubernetes.io/component: projector
+        app.kubernetes.io/part-of: matchengine-quickstart
+        matching.io/projector: "true"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: projector
+          image: matchengine-perp-ledger:0.5.0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-projector"]
+          args:
+            - --ledger-addr
+            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+            - --stream
+            - quick-perp-ledger
+            - --batch-size
+            - "512"
+            - --poll-ms
+            - "200"
+          env:
+            - name: PROJECTOR_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: quickstart-postgres
+                  key: url
+          resources:
+            requests:
+              cpu: 10m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-perp-ledger-1-projector
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-perp-ledger
+    app.kubernetes.io/instance: quick-perp-ledger-1-projector
+    app.kubernetes.io/component: projector
+    app.kubernetes.io/part-of: matchengine-quickstart
+    matching.io/projector: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-ledger
+      app.kubernetes.io/instance: quick-perp-ledger-1-projector
+      app.kubernetes.io/component: projector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-ledger
+        app.kubernetes.io/instance: quick-perp-ledger-1-projector
+        app.kubernetes.io/component: projector
+        app.kubernetes.io/part-of: matchengine-quickstart
+        matching.io/projector: "true"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: projector
+          image: matchengine-perp-ledger:0.5.0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-projector"]
+          args:
+            - --ledger-addr
+            - quick-perp-ledger-1.match-quickstart.svc.cluster.local:7210
+            - --stream
+            - quick-perp-ledger-1
             - --batch-size
             - "512"
             - --poll-ms

@@ -5,10 +5,13 @@ directory-discovered cases in [`tests/api/`](../tests/api/README.md) against the
 (`http://127.0.0.1:8080`, fixed user `1000`; see also [`TESTING.md`](./TESTING.md)): foundation
 `API-CON-01`–`07`, smoke `API-SMOKE-01`, spot `API-SPT-01`–`11`, perpetual `API-PER-01`–`08`,
 delivery `API-DLV-01`–`07`, options `API-OPT-01`–`08` and cross-product `API-X-01`–`04`. The
-131-route manifest reports 125 implemented, 6 explicit exclusions and 0 unowned routes. Fixture
-or lifecycle gaps that the shared quickstart lab cannot exercise without destructive clock/mark
-or worker-restart control are pinned explicitly in tests and `routes.json.known_gaps` (43 gaps).
-Track B semantic/recovery assurance remains ranked #68b (P1).
+142-route manifest reports 125 implemented, 11 planned (`/api/v1/grids*`), 6 explicit exclusions
+and 0 unowned routes. Fixture or lifecycle gaps that the shared quickstart lab cannot exercise
+without destructive clock/mark or worker-restart control are pinned explicitly in tests and
+`routes.json.known_gaps` (43 gaps).
+Track B semantic/recovery assurance (#68b) is implemented below; it is independent of the REST
+contract evidence and neither suite alone is exchange certification or proof of consensus
+correctness.
 
 Inputs:
 
@@ -361,3 +364,35 @@ tests have owners and schedules.
 When implementation starts, update `docs/TESTING.md` with how to run the public REST suite and
 link this plan; update `docs/API_REFERENCE.md` wherever the contract inventory resolves a
 mismatch so docs, tests and implementation share one order-type and route allowlist.
+
+
+## 10. Track B semantic and recovery assurance (#68b delivered)
+
+Status (2026-12-31): the semantic/recovery cases below are checked into their owning crates and
+run in the ordinary `cargo test` CI matrix (the engine goldens also have `tests/replay/run-all.sh`
+and the RAFT matrix has its isolated acceptance runner). They prove internal economic and
+durability claims through deterministic or seeded in-process tests; they are not a substitute for
+the Track A public-REST suite and do not certify consensus or production safety by themselves.
+
+| Report item | Delivered evidence |
+|---|---|
+| T-001/T-002 price-time, quantization and golden matching | `match_engine/src/order_book/property_tests.rs` (randomized differential reference book plus mixed order/fee and schema-v11 invariants and deterministic replay), `conformance_tests.rs` (golden lifecycle matrix for FOK, iceberg, stops, amend, pegging, STP, expiry and v11 shapes), `tests/cluster/test_exactness.rs` (18-decimal exactness through API/events/snapshot) and `match_engine/tests/replay/` (checked-in order-to-event golden traces, including fee/overflow cases). |
+| T-003/T-004 ledger invariants, conservation and idempotent outbox | `ledger/src/state.rs` (`validate`, randomized intent lifecycle + snapshot/rollback/projection tests), `perp_ledger/src/state/tests.rs` (`randomized_margin_fills_and_rejects_preserve_conservation_invariants`, funding/liquidation/ADL waterfalls, deterministic replay), `options_ledger/src/state.rs` (`randomized_options_fills_and_cancels_preserve_conservation_invariants`, bridge/expiry/fee invariant suites), `delivery_ledger/src/state/tests.rs` (`randomized_delivery_fills_and_cancels_preserve_conservation_invariants`, `outbox_leases_are_exclusive_persist_snapshots_and_expire_once`) plus the per-ledger replicate-lease tests (`ledger`/`perp`/`options`/`delivery`) and dispatcher idempotency tests (`ledger/tests/dispatch_e2e.rs`, `dispatch_batch.rs`). |
+| T-005 Raft snapshot, restart and fault injection | `match_engine/tests/cluster/test_restart.rs`, `test_snapshot.rs`, `test_failure.rs`, `test_quorum.rs`, `test_partition.rs`, `test_log_reversion.rs`, `test_late_join.rs`, `test_determinism.rs`, `test_transport.rs` and `test_async_wal.rs` (the 20-case `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` suite), plus ledger HA/recovery suites `ledger/tests/cluster.rs`, `perp_ledger/tests/perp_ha.rs`, `options_ledger/tests/options_ha.rs` and the new `delivery_ledger/tests/semantic_recovery.rs` snapshot-restart outbox-lease case. |
+| T-006/T-007/T-008/T-009 mark, funding, margin, liquidation and ADL | `perp_ledger/src/state/tests.rs` (funding chunks, margin lifecycle, partial/full liquidation, insurance shortfall/ADL waterfall, reduce-only guards, deterministic state hash), `perp_ledger/src/mark.rs` (stale/quorum/divergence rejection and fixture parsing) and `perp_ledger/src/bin/perp-mark.rs` (failed/slow venue freshness and no duplicate trigger). `delivery_ledger/src/liquidation.rs`, `mark.rs` and `bin/delivery-mark.rs` cover the delivery mark/risk and never-publish-mock-on-live-failure paths. |
+| T-010/T-011 delivery close-only, expiry, inverse PnL and settlement faults | `delivery_ledger/src/state/tests.rs` (inverse fill/close/flip accounting, status gates, paged idempotent settlement, insurance shortfall, admin close) and new `delivery_ledger/tests/semantic_recovery.rs`: HTTP/source failure and unhealthy-window fail-closed behavior, static fallback only when the mark window is unusable, exact single settlement, replicated-settlement adoption by a restarted worker, and snapshot restart preserving an exclusive outbox lease. |
+| T-012/T-013/T-014 options payoff, exercise, settlement quorum and source faults | `options_ledger/src/pricing.rs` (Black-Scholes reference, put-call parity, IV round-trip, finite-difference Greeks), `options_ledger/src/risk.rs` (quorum outlier/stale filtering and move guard), `options_ledger/tests/options_e2e.rs` (payoff/exercise/insurance waterfalls, partial fills, snapshot/canonical parity), `options_ledger/tests/workers.rs` (`expiry_worker_advances_close_only_halt_and_settlement_across_restarts`, file-quorum outlier case, missing-source fail-closed case and new `expiry_worker_rejects_unhealthy_http_sources_then_settles_from_quorum` covering HTTP failure, malformed JSON, stale samples, quorum recovery and restarted-worker adoption). |
+| T-015 REST/WebSocket schema; T-016 FIX/SBE; T-017 Raft linearizability; T-018 soak | Track A owns the REST half of T-015; WebSocket schema and FIX/SBE/soak remain separate follow-ups (with the RAFT read-policy/failover/lease cases and benchmark/soak jobs recorded in `docs/TESTING.md`). They are not claimed as part of #68b's REST-independent semantic/recovery closure. |
+
+Run the fast deterministic matrix locally with:
+
+```shell
+cargo test --manifest-path match_engine/Cargo.toml
+cargo test --manifest-path ledger/Cargo.toml --locked
+cargo test --manifest-path perp_ledger/Cargo.toml --locked
+cargo test --manifest-path options_ledger/Cargo.toml --locked
+cargo test --manifest-path delivery_ledger/Cargo.toml --locked
+```
+
+The engine replay goldens are run with `./match_engine/tests/replay/run-all.sh`; the isolated
+Raft acceptance evidence is produced by `python3 scripts/raft-edge-acceptance.py`.

@@ -3247,6 +3247,8 @@ mod tests {
             order_entry: Some(OrderEntryMode::Inline),
             perp_ledger_addr: None,
             perp_ledger_shards: Vec::new(),
+            projection_stream: None,
+            perp_projection_stream: None,
             perp_instrument: None,
             perp_target: None,
             perp_mark_addr: None,

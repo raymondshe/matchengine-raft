@@ -154,12 +154,9 @@ const MAX_EVENTS_JSON_CACHE_ENTRIES: usize = 64;
 /// elapses the body is revalidated against the options/delivery ledger applied
 /// sequences, target phases and catalog revision.
 const BACKENDS_JSON_CACHE_TTL: Duration = Duration::from_millis(10);
-/// Shared full-book snapshot TTL. One engine read serves every user/depth
-/// view for this window; the BFF filters by owner locally.
-const FULL_BOOK_CACHE_TTL: Duration = Duration::from_millis(1_000);
 /// Bounded private-stream wait for the dispatcher's bind/confirm ledger entry
 /// to become visible after the engine event itself. With the adaptive delays
-/// below this covers ~29 ms before falling back to a fresh engine-book read.
+/// below this covers ~29 ms before falling back to a fresh per-sequence read.
 const STREAM_ORDER_BIND_ATTEMPTS: usize = 8;
 /// Replicated symbol configuration is immutable once trading starts. Cache the
 /// read briefly to remove a per-placement engine RPC; `ConfigureSymbol` clears
@@ -316,6 +313,10 @@ pub struct TargetSpec {
     /// requests route to the shard that owns the user.
     #[serde(default)]
     pub ledger_shards: Vec<crate::routing::ShardEndpoint>,
+    /// Optional spot projector stream override for the legacy single ledger
+    /// endpoint. Empty derives the first DNS label of `ledger_addr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_stream: Option<String>,
     /// Per-target override for the mutation path. `auto` (the default) uses
     /// the ledger outbox whenever `ledgerAddr` is set, otherwise the legacy
     /// inline engine write.
@@ -329,6 +330,10 @@ pub struct TargetSpec {
     /// present, `perp_ledger_addr` stays the primary/legacy endpoint.
     #[serde(default)]
     pub perp_ledger_shards: Vec<crate::routing::ShardEndpoint>,
+    /// Optional perp projector stream override for the legacy single ledger
+    /// endpoint. Empty derives the first DNS label of `perp_ledger_addr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_projection_stream: Option<String>,
     /// Replicated perp instrument id. Defaults to 1 for the demo.
     #[serde(default)]
     pub perp_instrument: Option<u32>,
@@ -529,15 +534,6 @@ struct CachedBackends {
 type EventsJsonKey = (Option<(u64, u32)>, usize);
 type EventsJsonSlot = Arc<AsyncMutex<Option<CachedEventsJson>>>;
 type EventsJsonCache = std::sync::Mutex<HashMap<EventsJsonKey, EventsJsonSlot>>;
-
-/// One shared full-book snapshot per engine target. All user views filter
-/// this snapshot instead of issuing an engine read per user.
-struct FullBookCache {
-    fetched_at: Instant,
-    version: Option<EventId>,
-    orders: Arc<Vec<Order>>,
-    stops: Arc<Vec<Order>>,
-}
 
 fn default_wallet_transfer_ref() -> String {
     let now = SystemTime::now()
@@ -848,6 +844,36 @@ fn default_ledger_target(id: &str) -> u64 {
     hash.max(1)
 }
 
+fn projection_streams(
+    shards: &[crate::routing::ShardEndpoint],
+    single_addr: Option<&str>,
+    single_override: Option<&str>,
+) -> Vec<(u64, Option<u64>, String)> {
+    if !shards.is_empty() {
+        return shards
+            .iter()
+            .map(|shard| {
+                let stream = if shard.projection_stream.trim().is_empty() {
+                    crate::history_projection::default_projection_stream(&shard.addr)
+                } else {
+                    shard.projection_stream.trim().to_string()
+                };
+                (shard.from_user, shard.to_user, stream)
+            })
+            .collect();
+    }
+    single_addr
+        .map(|addr| {
+            let stream = single_override
+                .map(str::trim)
+                .filter(|stream| !stream.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::history_projection::default_projection_stream(addr));
+            vec![(0, None, stream)]
+        })
+        .unwrap_or_default()
+}
+
 /// One demo backend: a connection to a running engine node and the product
 /// whose own orderbook that engine serves. Different targets/symbols are
 /// separate processes/clusters, so an order sequence is only unique within a
@@ -908,6 +934,9 @@ pub struct EngineBackend {
     pub engine_id: u64,
     pub http_addr: String,
     pub ledger_target: u64,
+    perp_instrument: Option<u32>,
+    /// History projection stream routes for this target's product.
+    history_streams: Vec<(u64, Option<u64>, String)>,
     /// Resolved mutation path for this target (`Ledger` or `Inline`).
     order_entry: OrderEntryMode,
     /// BFF deadline for the dispatcher to bind a ledger mutation.
@@ -968,9 +997,6 @@ pub struct EngineBackend {
     /// Coalesces concurrent engine `events_status` cursor checks so a burst of
     /// state pollers does not serialize behind one status RPC each.
     status_flight: crate::poll::SingleFlight<EventsStatus>,
-    /// One shared full-book snapshot per target. Refreshed at most once per
-    /// [`FULL_BOOK_CACHE_TTL`], regardless of client count.
-    full_book_cache: AsyncMutex<Option<FullBookCache>>,
     /// Highest write log index this BFF observed. Reads from a follower wait
     /// for this index so the post-write refresh is not served from stale state.
     min_applied: AtomicU64,
@@ -1037,6 +1063,24 @@ impl EngineBackend {
         let ledger_target = target
             .ledger_target
             .unwrap_or_else(|| default_ledger_target(&target.id));
+        let resolved_perp_instrument = if target.product == Product::Perpetual {
+            Some(target.perp_instrument.unwrap_or(1))
+        } else {
+            None
+        };
+        let history_streams = match target.product {
+            Product::Spot => projection_streams(
+                &target.ledger_shards,
+                target.ledger_addr.as_deref(),
+                target.projection_stream.as_deref(),
+            ),
+            Product::Perpetual => projection_streams(
+                &target.perp_ledger_shards,
+                target.perp_ledger_addr.as_deref(),
+                target.perp_projection_stream.as_deref(),
+            ),
+            _ => Vec::new(),
+        };
         let ledger = if target.product == Product::Spot {
             if target.ledger_shards.is_empty() {
                 target.ledger_addr.map(|addr| {
@@ -1232,6 +1276,8 @@ impl EngineBackend {
             engine_id: target.engine_id,
             http_addr: target.engine,
             ledger_target,
+            perp_instrument: resolved_perp_instrument,
+            history_streams,
             order_entry,
             order_wait,
             client,
@@ -1267,7 +1313,6 @@ impl EngineBackend {
             leverages: Mutex::new(HashMap::new()),
             events_json_cache: std::sync::Mutex::new(HashMap::new()),
             status_flight: crate::poll::SingleFlight::new(),
-            full_book_cache: AsyncMutex::new(None),
             min_applied: AtomicU64::new(0),
             trade_fills: AsyncMutex::new(TradeFillCache::default()),
             symbol_cache: AsyncMutex::new(None),
@@ -1301,6 +1346,28 @@ impl EngineBackend {
     /// `public_id`, this stays the raw target name for option contracts.
     pub fn target_id(&self) -> &str {
         &self.id
+    }
+
+    /// Projection stream owning `user` for this target's product, if the
+    /// target has a ledger and a configured history projection route.
+    pub(crate) fn history_projection_stream(&self, user: u64) -> Option<&str> {
+        self.history_streams
+            .iter()
+            .find(|(from, to, stream)| {
+                !stream.is_empty() && user >= *from && to.is_none_or(|end| user < end)
+            })
+            .map(|(_, _, stream)| stream.as_str())
+    }
+
+    /// Product-specific projection filter id: spot target id or perp target id.
+    pub(crate) fn history_projection_filter(&self, perp: bool) -> Option<u64> {
+        if perp {
+            self.perp_instrument.map(u64::from)
+        } else if self.product == Product::Spot {
+            Some(self.ledger_target)
+        } else {
+            None
+        }
     }
 
     /// Display label. An options contract shows its public symbol instead of
@@ -2212,7 +2279,6 @@ impl EngineBackend {
         // Symbol config is separate and immutable once trading starts; its
         // cache is cleared on ConfigureSymbol rather than every write.
         self.invalidate_json_caches();
-        *self.full_book_cache.lock().await = None;
         if let Some(perp) = &self.perp {
             perp.clear_user_state_cache().await;
         }
@@ -2589,10 +2655,20 @@ impl EngineBackend {
         })
     }
 
-    /// Resolve a private-stream event from the engine book when its ledger
-    /// bind/confirm is not visible. A ledger-backed target bypasses the 1 s
-    /// shared book cache here: the bind race happens just after an engine
-    /// write, and the cached snapshot can predate the order. The fallback has
+    /// One bounded engine read by sequence. The engine returns `null` when the
+    /// order is not resting or parked, so this never copies the whole book.
+    async fn stream_order_engine_order(&self, sequence: u64) -> Option<Order> {
+        let key = format!("orderbook_order:{sequence}");
+        let raw = self.read_text(&key).await.ok()?;
+        if raw.is_empty() || raw == "null" {
+            return None;
+        }
+        serde_json::from_str(&raw).ok()
+    }
+
+    /// Resolve a private-stream event from the engine when its ledger
+    /// bind/confirm is not visible. This uses the direct per-sequence engine
+    /// read rather than copying the whole book for one event. The fallback has
     /// no ledger client id, so `client_key = 0` tells the frame normalizer not
     /// to fabricate `"0"` as `clientOrderId`.
     async fn stream_order_book_fallback(
@@ -2600,19 +2676,15 @@ impl EngineBackend {
         sequence: u64,
         previous: Option<u64>,
     ) -> Option<StreamOrder> {
-        let ledger_backed = self.ledger.is_some() || self.perp.is_some() || self.delivery.is_some();
-        let (orders, stops) = if ledger_backed {
-            self.full_book_at(true, None).await.ok()?
-        } else {
-            self.full_book().await.ok()?
-        };
-        let find = |wanted: u64| {
-            orders
-                .iter()
-                .chain(stops.iter())
-                .find(|order| order.sequence == wanted)
-        };
-        let order = find(sequence).or_else(|| previous.and_then(find))?;
+        let order = match self.stream_order_engine_order(sequence).await {
+            Some(order) => Some(order),
+            None => match previous {
+                Some(previous) if previous != sequence => {
+                    self.stream_order_engine_order(previous).await
+                }
+                _ => None,
+            },
+        }?;
         let user = order.owner_id?;
         Some(StreamOrder {
             user,
@@ -2622,7 +2694,7 @@ impl EngineBackend {
             client_key: 0,
             intent_id: None,
             client_order_id: None,
-            engine_order: *order,
+            engine_order: order,
             price: order.price,
             volume: order.volume,
             filled_volume: Fixed::ZERO,
@@ -2829,41 +2901,12 @@ impl EngineBackend {
         }
     }
 
-    /// Return the shared full-book snapshot, refreshing it at most once per
-    /// TTL. The async lock coalesces concurrent callers behind one engine read.
-    async fn full_book(&self) -> Result<(Arc<Vec<Order>>, Arc<Vec<Order>>), ApiError> {
-        self.full_book_at(false, None).await
+    /// Best bid and ask from the engine's bounded top-of-book depth view.
+    async fn best_bid_ask(&self) -> Option<(Option<Fixed>, Option<Fixed>)> {
+        let depth: BookDepth = self.read_json("orderbook_depth:1").await.ok()?;
+        Some(depth_best_bid_ask(&depth))
     }
 
-    /// `version` is the engine event cursor the caller expects; when it differs
-    /// from the cached snapshot's cursor the book is re-read even within the
-    /// TTL so an out-of-process bind/cancel/amend cannot leak through.
-    async fn full_book_at(
-        &self,
-        fresh: bool,
-        version: Option<EventId>,
-    ) -> Result<(Arc<Vec<Order>>, Arc<Vec<Order>>), ApiError> {
-        let mut cache = self.full_book_cache.lock().await;
-        if let Some(snapshot) = cache.as_ref()
-            && !fresh
-            && snapshot.fetched_at.elapsed() < FULL_BOOK_CACHE_TTL
-            && version.is_none_or(|expected| snapshot.version == Some(expected))
-        {
-            return Ok((snapshot.orders.clone(), snapshot.stops.clone()));
-        }
-        let orders: Arc<Vec<Order>> = Arc::new(self.read_json("orderbook_orders").await?);
-        let stops: Arc<Vec<Order>> = Arc::new(self.read_json("orderbook_stops").await?);
-        *cache = Some(FullBookCache {
-            fetched_at: Instant::now(),
-            version,
-            orders: orders.clone(),
-            stops: stops.clone(),
-        });
-        Ok((orders, stops))
-    }
-
-    /// Build one bounded, newest-first page from the shared full-book cache.
-    /// Owner filtering happens in the BFF, never as an engine query.
     /// Complete newest-first owner order list across every engine page,
     /// including parked stops. The cursor walks `sequence < before`, so a
     /// caller can page through >200 open orders and cancel all of them without
@@ -3105,35 +3148,21 @@ impl EngineBackend {
             .parse()
             .map_err(|error| ApiError::decode(format!("orderbook_sequence: {error}")))?;
         let symbol: SymbolConfig = self.symbol_config_cached().await?;
-        let (orders, stops) = self.full_book().await?;
-        let mut bids_page: Vec<Order> = orders
-            .iter()
-            .copied()
-            .filter(|order| matches!(order.side, OrderSide::Buy))
-            .collect();
+        // Read only the bounded side/stop pages and count views the engine
+        // already exposes. The response is clipped to the same `limit` either
+        // way, so the old full-book copy was pure amplification.
+        let counts: OrderCounts = self.read_json("orderbook_counts").await?;
+        let (bids_key, asks_key, stops_key) = bounded_book_keys(limit);
+        let mut bids_page: Vec<Order> = self.read_json(&bids_key).await?;
         bids_page.sort_by(|a, b| b.price.cmp(&a.price).then(a.sequence.cmp(&b.sequence)));
         bids_page.truncate(limit);
-        let mut asks_page: Vec<Order> = orders
-            .iter()
-            .copied()
-            .filter(|order| matches!(order.side, OrderSide::Sell))
-            .collect();
+        let mut asks_page: Vec<Order> = self.read_json(&asks_key).await?;
         asks_page.sort_by(|a, b| a.price.cmp(&b.price).then(a.sequence.cmp(&b.sequence)));
         asks_page.truncate(limit);
-        let mut stops_page: Vec<Order> = stops.iter().copied().collect();
+        let stops_page: OrderPage = self.read_json(&stops_key).await?;
+        let mut stops_page = stops_page.orders;
         stops_page.sort_by_key(|a| std::cmp::Reverse(a.sequence));
         stops_page.truncate(limit);
-        let counts = OrderCounts {
-            bids: orders
-                .iter()
-                .filter(|order| matches!(order.side, OrderSide::Buy))
-                .count() as u64,
-            asks: orders
-                .iter()
-                .filter(|order| matches!(order.side, OrderSide::Sell))
-                .count() as u64,
-            stops: stops.len() as u64,
-        };
         let depth_state: BookDepth = self.read_json("orderbook_depth:200").await?;
 
         let mut all_orders = self.desk_orders(bids_page.as_slice(), &symbol);
@@ -6810,6 +6839,18 @@ impl EngineBackend {
     }
 }
 
+type GridListReads =
+    crate::poll::KeyedFlights<(String, u64), Arc<(matchengine_ledger::grid::GridListView, u64)>>;
+type GridOrderReads = crate::poll::KeyedFlights<(String, u64, u64), Arc<Vec<OrderView>>>;
+type GridFillReads = crate::poll::KeyedFlights<
+    (String, u64, u64),
+    Option<Vec<crate::history_projection::ProjectedFillRow>>,
+>;
+type GridTransferReads = crate::poll::KeyedFlights<
+    (String, u64, u64),
+    Arc<Vec<matchengine_ledger::grid::GridTransferRecord>>,
+>;
+
 /// The demo server's engine targets. Each target is one symbol on one engine
 /// cluster. Every instance serves every user: the process is stateless with
 /// respect to users, so Kubernetes can load-balance across identical replicas.
@@ -6840,6 +6881,15 @@ pub struct DemoApp {
     /// ledger sequence, effective phases and delivery/options status
     /// fingerprints.
     backends_cache: AsyncMutex<Option<CachedBackends>>,
+    /// PostgreSQL history projection read store (disabled without a URL).
+    history_projection: Arc<crate::history_projection::ProjectionHistoryStore>,
+    /// Coalesce the concurrent per-user ledger reads issued by the grid
+    /// detail refresh wave (detail/orders/fills/pnl/transfers). Entries are
+    /// in-flight only; a later refresh starts a fresh read.
+    grid_list_reads: GridListReads,
+    grid_order_reads: GridOrderReads,
+    grid_fill_reads: GridFillReads,
+    grid_transfer_reads: GridTransferReads,
 }
 
 /// Asset codes known to the spot wallet: every spot pair contributes both
@@ -6919,7 +6969,29 @@ impl DemoApp {
             latency,
             options_read_cache: std::sync::Mutex::new(Default::default()),
             backends_cache: AsyncMutex::new(None),
+            history_projection: crate::history_projection::ProjectionHistoryStore::disabled(),
+            grid_list_reads: crate::poll::new_keyed_flights(),
+            grid_order_reads: crate::poll::new_keyed_flights(),
+            grid_fill_reads: crate::poll::new_keyed_flights(),
+            grid_transfer_reads: crate::poll::new_keyed_flights(),
         }
+    }
+
+    /// Installs the PostgreSQL history projection store used by
+    /// `/api/v3/allOrders`, `/api/v3/myTrades`, `/fapi/v1/allOrders`,
+    /// `/fapi/v1/userTrades` and `/fapi/v1/income`.
+    pub fn with_history_projection(
+        mut self,
+        store: Arc<crate::history_projection::ProjectionHistoryStore>,
+    ) -> Self {
+        self.history_projection = store;
+        self
+    }
+
+    pub(crate) fn history_projection(
+        &self,
+    ) -> &Arc<crate::history_projection::ProjectionHistoryStore> {
+        &self.history_projection
     }
 
     /// Builds one backend per target, sharing one lazy options-ledger client
@@ -9156,6 +9228,24 @@ struct BookDepth {
     asks: Vec<DepthLevel>,
 }
 
+/// Extracts the engine's best bid/ask from its price-level-sorted depth view.
+fn depth_best_bid_ask(depth: &BookDepth) -> (Option<Fixed>, Option<Fixed>) {
+    (
+        depth.bids.first().map(|level| level.price),
+        depth.asks.first().map(|level| level.price),
+    )
+}
+
+/// Bounded engine read keys for one `/book` response. The full-book legacy
+/// keys (`orderbook_orders` / `orderbook_stops`) are deliberately absent.
+fn bounded_book_keys(limit: usize) -> (String, String, String) {
+    (
+        format!("orderbook_bids:{limit}"),
+        format!("orderbook_asks:{limit}"),
+        format!("orderbook_stops_page:{}:{limit}", u64::MAX),
+    )
+}
+
 /// A resting or parked order plus its demo-side freeze/settlement estimate.
 #[derive(Serialize, Clone)]
 pub struct DeskOrder {
@@ -9570,6 +9660,8 @@ mod tests {
             order_entry: None,
             ledger_shards: Vec::new(),
             perp_ledger_shards: Vec::new(),
+            projection_stream: None,
+            perp_projection_stream: None,
 
             market_hours: None,
         }
@@ -10848,5 +10940,118 @@ mod tests {
         tokio::time::sleep(SYMBOL_CONFIG_CACHE_TTL + Duration::from_millis(20)).await;
         assert!(backend.symbol_config().await.is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn history_projection_routes_derive_and_override_streams() {
+        let shard =
+            |addr: &str, stream: &str, from: u64, to: Option<u64>| crate::routing::ShardEndpoint {
+                addr: addr.to_string(),
+                projection_stream: stream.to_string(),
+                from_user: from,
+                to_user: to,
+            };
+        let routes = projection_streams(
+            &[
+                shard("quick-spot-ledger.match-q.svc:7100", "", 0, Some(1_000)),
+                shard("custom-host:7110", "custom-stream", 1_000, None),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(
+            routes,
+            vec![
+                (0, Some(1_000), "quick-spot-ledger".to_string()),
+                (1_000, None, "custom-stream".to_string()),
+            ]
+        );
+        assert_eq!(
+            projection_streams(&[], Some("http://quick-perp-ledger.match-q.svc:7200"), None),
+            vec![(0, None, "quick-perp-ledger".to_string())]
+        );
+        assert_eq!(
+            projection_streams(&[], Some("127.0.0.1:7000"), Some("local-spot")),
+            vec![(0, None, "local-spot".to_string())]
+        );
+        assert!(projection_streams(&[], None, None).is_empty());
+
+        let mut spec = target("spot", Product::Spot, 1, "127.0.0.1:1");
+        spec.ledger_target = Some(11);
+        spec.ledger_shards = vec![
+            shard("quick-spot-ledger.match-q.svc:7100", "", 0, Some(1_000)),
+            shard("quick-spot-ledger-1.match-q.svc:7110", "", 1_000, None),
+        ];
+        let backend = EngineBackend::new(spec);
+        assert_eq!(
+            backend.history_projection_stream(7),
+            Some("quick-spot-ledger")
+        );
+        assert_eq!(
+            backend.history_projection_stream(1_000),
+            Some("quick-spot-ledger-1")
+        );
+        assert_eq!(
+            backend.history_projection_stream(u64::MAX),
+            Some("quick-spot-ledger-1")
+        );
+        assert_eq!(backend.history_projection_filter(false), Some(11));
+        assert_eq!(backend.history_projection_filter(true), None);
+
+        let mut perp = target("perp", Product::Perpetual, 1, "127.0.0.1:1");
+        perp.perp_instrument = Some(3);
+        perp.perp_ledger_shards = vec![shard("quick-perp-ledger.match-q.svc:7200", "", 0, None)];
+        let backend = EngineBackend::new(perp);
+        assert_eq!(
+            backend.history_projection_stream(42),
+            Some("quick-perp-ledger")
+        );
+        assert_eq!(backend.history_projection_filter(true), Some(3));
+        assert_eq!(backend.history_projection_filter(false), None);
+    }
+
+    #[test]
+    fn depth_best_bid_ask_uses_only_the_first_level_of_each_side() {
+        let level = |price: i128| DepthLevel {
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(1),
+            orders: 1,
+        };
+        let depth = BookDepth {
+            bids: vec![level(100), level(99)],
+            asks: vec![level(101), level(102)],
+        };
+        assert_eq!(
+            depth_best_bid_ask(&depth),
+            (Some(Fixed::from_units(100)), Some(Fixed::from_units(101)))
+        );
+        let one_sided = BookDepth {
+            bids: Vec::new(),
+            asks: vec![level(105)],
+        };
+        assert_eq!(
+            depth_best_bid_ask(&one_sided),
+            (None, Some(Fixed::from_units(105)))
+        );
+        let empty = BookDepth {
+            bids: Vec::new(),
+            asks: Vec::new(),
+        };
+        assert_eq!(depth_best_bid_ask(&empty), (None, None));
+    }
+
+    #[test]
+    fn bounded_book_keys_request_side_and_stop_pages_not_the_full_book() {
+        let (bids, asks, stops) = bounded_book_keys(200);
+        assert_eq!(bids, "orderbook_bids:200");
+        assert_eq!(asks, "orderbook_asks:200");
+        assert_eq!(stops, format!("orderbook_stops_page:{}:200", u64::MAX));
+        for key in [&bids, &asks, &stops] {
+            assert_ne!(key, "orderbook_orders");
+            assert_ne!(key, "orderbook_stops");
+        }
+        let (bids, asks, stops) = bounded_book_keys(25);
+        assert!(bids.ends_with(":25"));
+        assert!(asks.ends_with(":25"));
+        assert!(stops.ends_with(":25"));
     }
 }

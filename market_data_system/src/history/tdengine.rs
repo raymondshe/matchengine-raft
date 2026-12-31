@@ -1027,13 +1027,48 @@ impl HistoryStore {
         from_us: u64,
         to_us: u64,
     ) -> io::Result<Vec<BarRow>> {
+        self.bars_bounded(interval_ms, symbol, from_us, to_us, None)
+            .await
+    }
+
+    /// Reads at most `limit` raw stored rows in `[from_us, to_us)`.
+    ///
+    /// Request handlers use this to push the response page size into SQL, so
+    /// a wide client range cannot make the server materialize every retained
+    /// row and then discard all but the page in memory. An empty range or a
+    /// zero limit returns no rows without issuing SQL.
+    pub async fn bars_limited(
+        &self,
+        interval_ms: u64,
+        symbol: &str,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> io::Result<Vec<BarRow>> {
+        if limit == 0 {
+            validate_range(from_us, to_us)?;
+            return Ok(Vec::new());
+        }
+        self.bars_bounded(interval_ms, symbol, from_us, to_us, Some(limit))
+            .await
+    }
+
+    async fn bars_bounded(
+        &self,
+        interval_ms: u64,
+        symbol: &str,
+        from_us: u64,
+        to_us: u64,
+        limit: Option<usize>,
+    ) -> io::Result<Vec<BarRow>> {
         validate_range(from_us, to_us)?;
         if from_us == to_us {
             return Ok(Vec::new());
         }
         let table = self.bar_table(interval_ms, symbol)?;
+        let limit = limit.map_or_else(String::new, |limit| format!(" LIMIT {limit}"));
         let statement = format!(
-            "SELECT {COLUMNS} FROM {table} WHERE ts >= {from_us} AND ts < {to_us} ORDER BY ts"
+            "SELECT {COLUMNS} FROM {table} WHERE ts >= {from_us} AND ts < {to_us} ORDER BY ts{limit}"
         );
         self.query_bars(&statement).await
     }
@@ -2401,6 +2436,24 @@ mod tests {
                 None => assert!(store.has_bars(FIVE_MIN_MS, "btc-usdt").await.is_err()),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn zero_limit_bar_page_returns_empty_and_validates_the_range() {
+        let store = HistoryStore::new(&HistoryConfig::default()).unwrap();
+        assert!(
+            store
+                .bars_limited(MIN_MS, "btc-usdt", 1_000, 2_000, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .bars_limited(MIN_MS, "btc-usdt", 2_000, 1_000, 0)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

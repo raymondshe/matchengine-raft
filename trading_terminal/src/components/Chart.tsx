@@ -2,10 +2,11 @@
 // market-data system's page embeds).
 //
 // Bars arrive pre-aggregated from the feed provider (tape first, server kline
-// frames layered on top), so this component only paints: create the chart once
-// and call `setData` with the whole series on every flush. `setData` instead of
-// `update` removes the out-of-order/`Cannot update oldest data` class of errors,
-// and switching symbol or interval simply yields a new array.
+// frames layered on top), and the store returns the same snapshot reference
+// while nothing changed, so idle 10 Hz flushes do no chart work. A changed tail
+// is painted with `update` for candles, volume and every enabled overlay;
+// symbol/interval/history replacements fall back to a full `setData`, which
+// avoids the out-of-order/`Cannot update oldest data` class of errors.
 //
 // Optional MA/EMA/BOLL/VWAP overlays are pure calculations over the same bars;
 // enabled overlays are remembered in localStorage. The mark/index lines stay
@@ -32,7 +33,14 @@ import {
 } from "lightweight-charts";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import { directionWord, moveTabFocus } from "../lib/a11y";
-import type { Bar } from "../lib/bars";
+import { barsEqual, type Bar } from "../lib/bars";
+import {
+  barChangeKind,
+  fullIndicatorState,
+  updateIndicatorState,
+  type BarChange,
+  type IndicatorState,
+} from "../lib/chartSeries";
 import { chartPriceFormat, type ChartPriceFormat } from "../lib/chartPrice";
 import { formatAmountCompact } from "../lib/format";
 import {
@@ -42,11 +50,7 @@ import {
   CHART_INDICATOR_META,
   EMA_PERIODS,
   MA_PERIODS,
-  bollinger,
-  emaPair,
-  movingAveragePair,
   toggleChartIndicator,
-  vwap,
   type ChartIndicatorKey,
   type IndicatorPoint,
 } from "../lib/indicators";
@@ -82,17 +86,6 @@ interface OverlaySeries {
 
 const DATA_ROWS = 50;
 const CHART_INTERVALS = ["1s", "1m", "5m", "15m", "30m", "1h", "4h", "1d"] as const;
-
-function sameBar(left: Bar, right: Bar): boolean {
-  return (
-    left.time === right.time &&
-    left.open === right.open &&
-    left.high === right.high &&
-    left.low === right.low &&
-    left.close === right.close &&
-    left.volume === right.volume
-  );
-}
 
 function formatLegendVolume(value: number): string {
   if (!Number.isFinite(value)) return "—";
@@ -180,7 +173,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
   const aliveRef = useRef(false);
   const barsNowRef = useRef<Bar[]>([]);
   const barsByChartTimeRef = useRef<Map<number, Bar>>(new Map());
-  const paintOverlaysRef = useRef<(bars: Bar[], shift: number) => void>(() => {});
+  const indicatorStateRef = useRef<IndicatorState>({});
   const {
     interval,
     subscribeBars,
@@ -201,6 +194,8 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
   const [lastBar, setLastBar] = useState<Bar | null>(null);
   const [hoverBar, setHoverBar] = useState<Bar | null>(null);
   const [dataBars, setDataBars] = useState<Bar[]>([]);
+  const indicatorsRef = useRef<ChartIndicatorKey[]>(indicators);
+  indicatorsRef.current = indicators;
   const feedSymbol = symbols.find((entry) => entry.symbol === symbol);
   const priceFormat = useMemo(
     () =>
@@ -257,55 +252,67 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
     return subscribeBars(interval, (bars) => setDataBars(bars.slice(-DATA_ROWS)));
   }, [dataOpen, interval, subscribeBars]);
 
-  const paintOverlays = useCallback(
-    (bars: Bar[], shift: number) => {
+  // Apply an indicator state transition to the line series. Tail/appended
+  // changes touch only the newest point; replacements and toggles use setData.
+  const applyIndicatorState = useCallback(
+    (
+      previous: IndicatorState,
+      next: IndicatorState,
+      change: BarChange,
+      shift: number,
+    ) => {
       const overlays = overlaysRef.current;
       if (!aliveRef.current || !overlays) return;
-      const line = (points: IndicatorPoint[]) =>
-        points.map((point) => ({
-          time: toChartTime(point.time, shift) as UTCTimestamp,
-          value: point.value,
-        }));
-      const active = new Set(indicators);
-      if (active.has("ma")) {
-        const pair = movingAveragePair(bars, MA_PERIODS);
-        overlays.maShort.setData(line(pair.short));
-        overlays.maLong.setData(line(pair.long));
-      } else {
-        overlays.maShort.setData([]);
-        overlays.maLong.setData([]);
-      }
-      if (active.has("ema")) {
-        const pair = emaPair(bars, EMA_PERIODS);
-        overlays.emaShort.setData(line(pair.short));
-        overlays.emaLong.setData(line(pair.long));
-      } else {
-        overlays.emaShort.setData([]);
-        overlays.emaLong.setData([]);
-      }
-      if (active.has("boll")) {
-        const bands = bollinger(bars, BOLL_PERIOD, BOLL_MULTIPLIER);
-        overlays.bollMiddle.setData(line(bands.middle));
-        overlays.bollUpper.setData(line(bands.upper));
-        overlays.bollLower.setData(line(bands.lower));
-      } else {
-        overlays.bollMiddle.setData([]);
-        overlays.bollUpper.setData([]);
-        overlays.bollLower.setData([]);
-      }
-      overlays.vwap.setData(active.has("vwap") ? line(vwap(bars)) : []);
+      const line = (point: IndicatorPoint) => ({
+        time: toChartTime(point.time, shift) as UTCTimestamp,
+        value: point.value,
+      });
+      const write = (
+        series: ISeriesApi<"Line">,
+        before: IndicatorPoint[] | undefined,
+        after: IndicatorPoint[] | undefined,
+      ) => {
+        const previousPoints = before ?? [];
+        const nextPoints = after ?? [];
+        if (nextPoints.length === 0) {
+          if (previousPoints.length > 0) series.setData([]);
+          return;
+        }
+        if (change === "tail" && nextPoints.length === previousPoints.length) {
+          const last = nextPoints[nextPoints.length - 1];
+          const old = previousPoints[previousPoints.length - 1];
+          if (!old || last.time !== old.time || last.value !== old.value) {
+            series.update(line(last));
+          }
+          return;
+        }
+        if (change === "append" && nextPoints.length === previousPoints.length + 1) {
+          series.update(line(nextPoints[nextPoints.length - 1]));
+          return;
+        }
+        series.setData(nextPoints.map(line));
+      };
+      write(overlays.maShort, previous.ma?.short, next.ma?.short);
+      write(overlays.maLong, previous.ma?.long, next.ma?.long);
+      write(overlays.emaShort, previous.ema?.short, next.ema?.short);
+      write(overlays.emaLong, previous.ema?.long, next.ema?.long);
+      write(overlays.bollMiddle, previous.boll?.middle, next.boll?.middle);
+      write(overlays.bollUpper, previous.boll?.upper, next.boll?.upper);
+      write(overlays.bollLower, previous.boll?.lower, next.boll?.lower);
+      write(overlays.vwap, previous.vwap, next.vwap);
     },
-    [indicators],
+    [],
   );
-  paintOverlaysRef.current = paintOverlays;
 
   // Repaint immediately when the trader toggles an overlay instead of waiting
-  // for the next 100 ms feed flush.
+  // for the next feed flush. Toggling is rare, so a full rebuild is fine.
   useEffect(() => {
-    if (aliveRef.current) {
-      paintOverlays(barsNowRef.current, localChartShiftSeconds());
-    }
-  }, [paintOverlays]);
+    if (!aliveRef.current) return;
+    const previous = indicatorStateRef.current;
+    const next = fullIndicatorState(barsNowRef.current, indicators);
+    applyIndicatorState(previous, next, "replace", localChartShiftSeconds());
+    indicatorStateRef.current = next;
+  }, [indicators, applyIndicatorState]);
 
   // ---- create the chart once ----
   useEffect(() => {
@@ -516,35 +523,71 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
 
     let lastWindow: number | null = null;
     let painted = false;
+    let first = true;
+    let previousBars: Bar[] = [];
+    let lastShift: number | null = null;
 
     const unsubscribe = subscribeBars(interval, (bars) => {
       if (!aliveRef.current || chartRef.current !== chart) return;
       const shift = localChartShiftSeconds();
-      candles.setData(
-        bars.map((bar) => ({
-          time: toChartTime(bar.time, shift) as UTCTimestamp,
-          open: bar.open,
-          high: bar.high,
-          low: bar.low,
-          close: bar.close,
-        })),
+      const change: BarChange =
+        first || shift !== lastShift ? "replace" : barChangeKind(previousBars, bars);
+      first = false;
+      if (change === "none") return;
+      lastShift = shift;
+
+      if (change === "replace") {
+        candles.setData(
+          bars.map((bar) => ({
+            time: toChartTime(bar.time, shift) as UTCTimestamp,
+            open: bar.open,
+            high: bar.high,
+            low: bar.low,
+            close: bar.close,
+          })),
+        );
+        volume.setData(
+          bars.map((bar) => ({
+            time: toChartTime(bar.time, shift) as UTCTimestamp,
+            value: bar.volume,
+            color: bar.close >= bar.open ? "rgba(46, 189, 133, 0.45)" : "rgba(246, 70, 93, 0.45)",
+          })),
+        );
+      } else {
+        const last = bars[bars.length - 1];
+        candles.update({
+          time: toChartTime(last.time, shift) as UTCTimestamp,
+          open: last.open,
+          high: last.high,
+          low: last.low,
+          close: last.close,
+        });
+        volume.update({
+          time: toChartTime(last.time, shift) as UTCTimestamp,
+          value: last.volume,
+          color: last.close >= last.open ? "rgba(46, 189, 133, 0.45)" : "rgba(246, 70, 93, 0.45)",
+        });
+      }
+
+      const previousState = indicatorStateRef.current;
+      const nextState = updateIndicatorState(
+        previousState,
+        bars,
+        change,
+        indicatorsRef.current,
       );
-      volume.setData(
-        bars.map((bar) => ({
-          time: toChartTime(bar.time, shift) as UTCTimestamp,
-          value: bar.volume,
-          color: bar.close >= bar.open ? "rgba(46, 189, 133, 0.45)" : "rgba(246, 70, 93, 0.45)",
-        })),
-      );
+      applyIndicatorState(previousState, nextState, change, shift);
+      indicatorStateRef.current = nextState;
+      previousBars = bars;
+
       barsNowRef.current = bars;
       const byTime = new Map<number, Bar>();
       for (const bar of bars) byTime.set(toChartTime(bar.time, shift), bar);
       barsByChartTimeRef.current = byTime;
-      paintOverlaysRef.current(bars, shift);
       const newest = bars[bars.length - 1] ?? null;
       if (newest) {
         setLastBar((current) =>
-          current && sameBar(current, newest) ? current : { ...newest },
+          current && barsEqual(current, newest) ? current : { ...newest },
         );
       } else {
         setLastBar(null);
@@ -574,7 +617,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
     });
 
     return unsubscribe;
-  }, [interval, subscribeBars]);
+  }, [interval, subscribeBars, applyIndicatorState]);
 
   const legendBar = hoverBar ?? lastBar;
   const legendTone = legendBar

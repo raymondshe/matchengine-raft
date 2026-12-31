@@ -30,8 +30,11 @@ pub(crate) struct StopIndex {
     buys: BTreeMap<Fixed, BTreeSet<u64>>,
     /// Sell stops: trigger -> parked sequences.
     sells: BTreeMap<Fixed, BTreeSet<u64>>,
-    /// Parked trailing stops by sequence, so a print does not walk fixed stops.
-    trailing: BTreeSet<u64>,
+    /// Trailing buy stops by current high/low-water reference. A print only
+    /// visits stops whose reference would actually improve.
+    trailing_buys: BTreeMap<Fixed, BTreeSet<u64>>,
+    /// Trailing sell stops by current high/low-water reference.
+    trailing_sells: BTreeMap<Fixed, BTreeSet<u64>>,
     /// Sequences whose trigger is crossed by the current last trade price.
     /// `first()` is the next stop to elect in admission (sequence) order.
     elected: BTreeSet<u64>,
@@ -42,7 +45,8 @@ impl StopIndex {
     pub(crate) fn clear(&mut self) {
         self.buys.clear();
         self.sells.clear();
-        self.trailing.clear();
+        self.trailing_buys.clear();
+        self.trailing_sells.clear();
         self.elected.clear();
     }
 
@@ -56,7 +60,7 @@ impl StopIndex {
                 .insert(stop.sequence);
         }
         if stop.is_trailing_stop() {
-            self.trailing.insert(stop.sequence);
+            self.index_trailing(stop);
         }
         self.set_membership(stop, last);
     }
@@ -66,7 +70,9 @@ impl StopIndex {
         if let Some(trigger) = indexed_trigger(stop) {
             self.remove_level(stop.side, trigger, stop.sequence);
         }
-        self.trailing.remove(&stop.sequence);
+        if stop.is_trailing_stop() {
+            self.unindex_trailing(stop, stop.trail_reference);
+        }
         self.elected.remove(&stop.sequence);
     }
 
@@ -81,6 +87,30 @@ impl StopIndex {
         old_trigger: Option<Fixed>,
         last: Option<Fixed>,
     ) {
+        let old_reference = stop.is_trailing_stop().then_some(stop.trail_reference);
+        self.retrigger_inner(stop, old_trigger, old_reference, last);
+    }
+
+    /// Moves a trailing stop after a print improved its high/low-water
+    /// reference. The old reference entry is removed before the new one is
+    /// inserted, so the reference index only ever holds the current value.
+    pub(crate) fn retrigger_trailing(
+        &mut self,
+        stop: &Order,
+        old_trigger: Option<Fixed>,
+        old_reference: Fixed,
+        last: Option<Fixed>,
+    ) {
+        self.retrigger_inner(stop, old_trigger, Some(old_reference), last);
+    }
+
+    fn retrigger_inner(
+        &mut self,
+        stop: &Order,
+        old_trigger: Option<Fixed>,
+        old_reference: Option<Fixed>,
+        last: Option<Fixed>,
+    ) {
         if let Some(trigger) = old_trigger {
             self.remove_level(stop.side, trigger, stop.sequence);
         }
@@ -91,9 +121,10 @@ impl StopIndex {
                 .insert(stop.sequence);
         }
         if stop.is_trailing_stop() {
-            self.trailing.insert(stop.sequence);
-        } else {
-            self.trailing.remove(&stop.sequence);
+            if let Some(old_reference) = old_reference {
+                self.unindex_trailing(stop, old_reference);
+            }
+            self.index_trailing(stop);
         }
         self.set_membership(stop, last);
     }
@@ -140,14 +171,58 @@ impl StopIndex {
         self.elected.first().copied()
     }
 
-    /// Parked trailing stop sequences, ascending.
-    pub(crate) fn trailing_sequences(&self) -> impl Iterator<Item = u64> + '_ {
-        self.trailing.iter().copied()
+    /// Appends the trailing stops whose high/low-water reference would improve
+    /// at `price`. Buys trail a low-water mark and sells a high-water mark; a
+    /// stop that has not been initialised (reference zero) is always included.
+    pub(crate) fn collect_trailing_updates(&self, price: Fixed, out: &mut Vec<u64>) {
+        for sequences in self
+            .trailing_buys
+            .range((Bound::Excluded(price), Bound::Unbounded))
+            .map(|(_, sequences)| sequences)
+        {
+            out.extend(sequences.iter().copied());
+        }
+        if price > Fixed::ZERO
+            && let Some(sequences) = self.trailing_buys.get(&Fixed::ZERO)
+        {
+            out.extend(sequences.iter().copied());
+        }
+        for sequences in self
+            .trailing_sells
+            .range(..price)
+            .map(|(_, sequences)| sequences)
+        {
+            out.extend(sequences.iter().copied());
+        }
     }
 
     /// Whether any trailing stop is parked.
     pub(crate) fn has_trailing(&self) -> bool {
-        !self.trailing.is_empty()
+        !self.trailing_buys.is_empty() || !self.trailing_sells.is_empty()
+    }
+
+    fn index_trailing(&mut self, stop: &Order) {
+        self.trailing_levels_mut(stop.side)
+            .entry(stop.trail_reference)
+            .or_default()
+            .insert(stop.sequence);
+    }
+
+    fn unindex_trailing(&mut self, stop: &Order, reference: Fixed) {
+        let levels = self.trailing_levels_mut(stop.side);
+        if let Some(sequences) = levels.get_mut(&reference) {
+            sequences.remove(&stop.sequence);
+            if sequences.is_empty() {
+                levels.remove(&reference);
+            }
+        }
+    }
+
+    fn trailing_levels_mut(&mut self, side: OrderSide) -> &mut BTreeMap<Fixed, BTreeSet<u64>> {
+        match side {
+            OrderSide::Buy => &mut self.trailing_buys,
+            OrderSide::Sell => &mut self.trailing_sells,
+        }
     }
 
     /// Recomputes membership for one stop against `last`.
@@ -184,7 +259,8 @@ impl StopIndex {
     pub(crate) fn assert_matches(&self, stops: &BTreeMap<u64, Order>, last: Option<Fixed>) {
         let mut buys: BTreeMap<Fixed, BTreeSet<u64>> = BTreeMap::new();
         let mut sells: BTreeMap<Fixed, BTreeSet<u64>> = BTreeMap::new();
-        let mut trailing = BTreeSet::new();
+        let mut trailing_buys: BTreeMap<Fixed, BTreeSet<u64>> = BTreeMap::new();
+        let mut trailing_sells: BTreeMap<Fixed, BTreeSet<u64>> = BTreeMap::new();
         let mut elected = BTreeSet::new();
         for stop in stops.values() {
             if let Some(trigger) = indexed_trigger(stop) {
@@ -198,12 +274,26 @@ impl StopIndex {
                 }
             }
             if stop.is_trailing_stop() {
-                trailing.insert(stop.sequence);
+                let levels = match stop.side {
+                    OrderSide::Buy => &mut trailing_buys,
+                    OrderSide::Sell => &mut trailing_sells,
+                };
+                levels
+                    .entry(stop.trail_reference)
+                    .or_default()
+                    .insert(stop.sequence);
             }
         }
         assert_eq!(self.buys, buys, "buy trigger index diverged");
         assert_eq!(self.sells, sells, "sell trigger index diverged");
-        assert_eq!(self.trailing, trailing, "trailing index diverged");
+        assert_eq!(
+            self.trailing_buys, trailing_buys,
+            "trailing buy reference index diverged"
+        );
+        assert_eq!(
+            self.trailing_sells, trailing_sells,
+            "trailing sell reference index diverged"
+        );
         assert_eq!(self.elected, elected, "elected set diverged");
     }
 }
@@ -385,5 +475,83 @@ impl ExpiryIndex {
         }
         assert_eq!(self.gtd, gtd, "GTD deadline index diverged");
         assert_eq!(self.day, day, "Day deadline index diverged");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trailing(side: OrderSide, sequence: u64, reference: Fixed, offset: Fixed) -> Order {
+        let mut order = Order::new(side, Fixed::ZERO, Fixed::from(1), sequence);
+        order.trail_offset = offset;
+        order.trail_reference = reference;
+        order.stop_price = order.trailing_trigger().unwrap_or(Fixed::ZERO);
+        order
+    }
+
+    /// Only trailing stops whose high/low-water reference improves (or that
+    /// are still uninitialised) are selected for a print.
+    #[test]
+    fn trailing_reference_index_selects_only_improving_stops() {
+        let mut index = StopIndex::default();
+        let buy_above = trailing(OrderSide::Buy, 1, Fixed::from(100), Fixed::from(2));
+        let buy_below = trailing(OrderSide::Buy, 2, Fixed::from(90), Fixed::from(2));
+        let buy_uninit = trailing(OrderSide::Buy, 3, Fixed::ZERO, Fixed::from(2));
+        let sell_below = trailing(OrderSide::Sell, 4, Fixed::from(100), Fixed::from(2));
+        let sell_above = trailing(OrderSide::Sell, 5, Fixed::from(110), Fixed::from(2));
+        let sell_uninit = trailing(OrderSide::Sell, 6, Fixed::ZERO, Fixed::from(2));
+        for stop in [
+            &buy_above,
+            &buy_below,
+            &buy_uninit,
+            &sell_below,
+            &sell_above,
+            &sell_uninit,
+        ] {
+            index.insert(stop, Some(Fixed::from(100)));
+        }
+
+        let mut at_95 = Vec::new();
+        index.collect_trailing_updates(Fixed::from(95), &mut at_95);
+        at_95.sort_unstable();
+        assert_eq!(vec![1, 3, 6], at_95);
+
+        let mut at_105 = Vec::new();
+        index.collect_trailing_updates(Fixed::from(105), &mut at_105);
+        at_105.sort_unstable();
+        assert_eq!(vec![3, 4, 6], at_105);
+    }
+
+    /// Retriggering a trailing stop moves both its trigger and its reference
+    /// index entry, and removing it clears both.
+    #[test]
+    fn trailing_reference_index_tracks_retrigger_and_remove() {
+        let mut index = StopIndex::default();
+        let original = trailing(OrderSide::Sell, 1, Fixed::from(100), Fixed::from(2));
+        index.insert(&original, Some(Fixed::from(100)));
+        let old_trigger = indexed_trigger(&original);
+
+        let mut updated = original;
+        updated.trail_reference = Fixed::from(105);
+        updated.stop_price = updated.trailing_trigger().unwrap();
+        index.retrigger_trailing(
+            &updated,
+            old_trigger,
+            original.trail_reference,
+            Some(Fixed::from(105)),
+        );
+        let mut out = Vec::new();
+        index.collect_trailing_updates(Fixed::from(110), &mut out);
+        assert!(
+            out.contains(&1),
+            "the raised sell reference must now improve at a 110 print"
+        );
+
+        index.remove(&updated);
+        assert!(!index.has_trailing());
+        let mut after_remove = Vec::new();
+        index.collect_trailing_updates(Fixed::from(110), &mut after_remove);
+        assert!(after_remove.is_empty());
     }
 }

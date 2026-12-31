@@ -7,6 +7,7 @@
 //! contract-family supervisor, the operator or a future operations plan — can
 //! create the same registration object.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use crate::discovery::RegistrationDoc;
 /// Group/version/resource of the registration CRD.
 pub const REGISTRATION_API_VERSION: &str = "matching.io/v1";
 pub const REGISTRATION_RESOURCE: &str = "marketdataregistrations";
+const REGISTRATION_PAGE_LIMIT: &str = "500";
 
 /// Polls the registration CRs until the service stops.
 pub(crate) async fn run(
@@ -109,46 +111,92 @@ async fn list_registrations(
         config.namespace,
         REGISTRATION_RESOURCE
     );
-    let mut request = client.get(url).query(&[("limit", "500")]);
-    if let Some(selector) = config
+    let selector = config
         .label_selector
         .as_deref()
         .map(str::trim)
         .filter(|selector| !selector.is_empty())
-    {
-        request = request.query(&[("labelSelector", selector)]);
-    }
+        .map(str::to_string);
     let token = tokio::fs::read_to_string(&config.token_file)
         .await
         .ok()
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty());
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
+    let mut docs = Vec::new();
+    let mut continue_token: Option<String> = None;
+    let mut seen_continue = HashSet::new();
+    loop {
+        let mut request = client
+            .get(&url)
+            .query(&[("limit", REGISTRATION_PAGE_LIMIT)]);
+        if let Some(selector) = selector.as_deref() {
+            request = request.query(&[("labelSelector", selector)]);
+        }
+        if let Some(token) = continue_token.as_deref() {
+            request = request.query(&[("continue", token)]);
+        }
+        if let Some(token) = token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|error| {
+            if continue_token.is_some() {
+                format!("continue registration list: {error}")
+            } else {
+                format!("list registration CRs: {error}")
+            }
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let detail = body.chars().take(256).collect::<String>();
+            return Err(format!("registration list returned {status}: {detail}"));
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("decode registration list: {error}"))?;
+        let page = parse_registration_page(&value)?;
+        docs.extend(page.docs);
+        let Some(next) = page.continue_token else {
+            break;
+        };
+        if !seen_continue.insert(next.clone()) {
+            return Err(format!(
+                "registration list pagination repeated continue token {next:?}"
+            ));
+        }
+        continue_token = Some(next);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("list registration CRs: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let detail = body.chars().take(256).collect::<String>();
-        return Err(format!("registration list returned {status}: {detail}"));
-    }
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("decode registration list: {error}"))?;
-    parse_registration_list(&value)
+    Ok(docs)
 }
 
-/// Parses a Kubernetes list response into registration documents.
+/// Parses one Kubernetes list response page into registration documents.
+///
+/// The complete registration set is assembled by the paginated lister, which
+/// follows `metadata.continue`; this helper intentionally ignores that token.
 pub fn parse_registration_list(value: &Value) -> Result<Vec<RegistrationDoc>, String> {
+    Ok(parse_registration_page(value)?.docs)
+}
+
+struct RegistrationPage {
+    docs: Vec<RegistrationDoc>,
+    continue_token: Option<String>,
+}
+
+fn parse_registration_page(value: &Value) -> Result<RegistrationPage, String> {
     let items = value
         .get("items")
         .and_then(Value::as_array)
         .ok_or("registration list has no items array")?;
+    let continue_token = match value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("continue"))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(token)) if token.is_empty() => None,
+        Some(Value::String(token)) => Some(token.clone()),
+        Some(_) => return Err("registration list metadata.continue is not a string".to_string()),
+    };
     let mut docs = Vec::with_capacity(items.len());
     for item in items {
         let name = item
@@ -162,7 +210,10 @@ pub fn parse_registration_list(value: &Value) -> Result<Vec<RegistrationDoc>, St
             .ok_or_else(|| format!("registration {name:?} has no spec"))?;
         docs.push(normalize_spec(spec, name)?);
     }
-    Ok(docs)
+    Ok(RegistrationPage {
+        docs,
+        continue_token,
+    })
 }
 
 /// `MarketDataRegistration` specs are deliberately ergonomic: a controller may
@@ -212,6 +263,32 @@ mod tests {
                 body.len()
             );
             let _ = socket.write_all(response.as_bytes()).await;
+        });
+        addr
+    }
+
+    async fn spawn_sequence_http(
+        responses: Vec<(&'static str, String)>,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
         });
         addr
     }
@@ -285,6 +362,8 @@ mod tests {
                 .contains("spec")
         );
         assert!(parse_registration_list(&json!({})).is_err());
+        let value = json!({ "items": [], "metadata": { "continue": 7 } });
+        assert!(parse_registration_list(&value).is_err());
     }
 
     #[tokio::test]
@@ -333,5 +412,141 @@ mod tests {
             .await
             .expect_err("missing CRD");
         assert!(error.contains("404"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn list_follows_continue_until_every_page_is_assembled() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_sequence_http(
+            vec![
+                (
+                    "200 OK",
+                    json!({
+                        "metadata": { "continue": "next-page" },
+                        "items": [item("cr-first")]
+                    })
+                    .to_string(),
+                ),
+                (
+                    "200 OK",
+                    json!({ "items": [item("cr-second")] }).to_string(),
+                ),
+            ],
+            seen.clone(),
+        )
+        .await;
+        let token = token_file("secret-token\n");
+        let config = K8sDiscoveryConfig {
+            api_url: format!("http://{addr}"),
+            namespace: "test".to_string(),
+            token_file: token.to_string_lossy().into_owned(),
+            ca_file: None,
+            poll_ms: 1_000,
+            label_selector: Some("matching.io/cell=match-eu-1".to_string()),
+        };
+        let docs = list_registrations(&reqwest::Client::new(), &config)
+            .await
+            .expect("paged list");
+        let ids: Vec<&str> = docs
+            .iter()
+            .map(|doc| doc.registration_id.as_str())
+            .collect();
+        assert_eq!(vec!["cr-first", "cr-second"], ids);
+        let requests = seen.lock().unwrap();
+        assert_eq!(2, requests.len());
+        for request in requests.iter() {
+            assert!(request.contains("limit=500"), "{request}");
+            assert!(request.contains("labelSelector="), "{request}");
+            assert!(
+                request
+                    .to_lowercase()
+                    .contains("authorization: bearer secret-token"),
+                "{request}"
+            );
+        }
+        assert!(!requests[0].contains("continue="), "{}", requests[0]);
+        assert!(
+            requests[1].contains("continue=next-page"),
+            "{}",
+            requests[1]
+        );
+        std::fs::remove_file(token).ok();
+    }
+
+    #[tokio::test]
+    async fn list_fails_without_returning_a_partial_set_when_a_page_fails() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_sequence_http(
+            vec![
+                (
+                    "200 OK",
+                    json!({
+                        "metadata": { "continue": "next-page" },
+                        "items": [item("cr-first")]
+                    })
+                    .to_string(),
+                ),
+                (
+                    "500 Internal Server Error",
+                    "{\"message\":\"boom\"}".to_string(),
+                ),
+            ],
+            seen.clone(),
+        )
+        .await;
+        let config = K8sDiscoveryConfig {
+            api_url: format!("http://{addr}"),
+            namespace: "test".to_string(),
+            token_file: "/nonexistent/token".to_string(),
+            ca_file: None,
+            poll_ms: 1_000,
+            label_selector: None,
+        };
+        let error = list_registrations(&reqwest::Client::new(), &config)
+            .await
+            .expect_err("failed continuation page");
+        assert!(error.contains("500"), "{error}");
+        assert!(error.contains("boom"), "{error}");
+        assert_eq!(2, seen.lock().unwrap().len());
+    }
+
+    #[tokio::test]
+    async fn list_rejects_a_continue_token_that_does_not_advance() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_sequence_http(
+            vec![
+                (
+                    "200 OK",
+                    json!({
+                        "metadata": { "continue": "same-page" },
+                        "items": [item("cr-first")]
+                    })
+                    .to_string(),
+                ),
+                (
+                    "200 OK",
+                    json!({
+                        "metadata": { "continue": "same-page" },
+                        "items": [item("cr-second")]
+                    })
+                    .to_string(),
+                ),
+            ],
+            seen.clone(),
+        )
+        .await;
+        let config = K8sDiscoveryConfig {
+            api_url: format!("http://{addr}"),
+            namespace: "test".to_string(),
+            token_file: "/nonexistent/token".to_string(),
+            ca_file: None,
+            poll_ms: 1_000,
+            label_selector: None,
+        };
+        let error = list_registrations(&reqwest::Client::new(), &config)
+            .await
+            .expect_err("repeated continue token");
+        assert!(error.contains("repeated continue token"), "{error}");
+        assert_eq!(2, seen.lock().unwrap().len());
     }
 }

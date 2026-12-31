@@ -101,6 +101,7 @@ BFF, market data, terminal and simulators), start with
 | `--max-inflight-write-orders N` | Per-node in-flight order-unit budget; each batch request costs its order count (default 8192, `0` disables the order bound) |
 | `--max-wal-append-bytes N` | Splits one apply batch into byte-bounded WAL writes (default 8 MiB, `0` disables) |
 | `--snapshot-interval-ms N` | Snapshot timer; `0` disables only the timer, not the log-count policy |
+| `--max-snapshot-bytes N` | Maximum encoded snapshot bytes, enforced by the builder, gRPC sender and receiver; use the same value on every voter (default 256 MiB) |
 | `--match-event-log FILE` | Node-local JSONL debugging sink, not replicated |
 | `--market-data-log FILE` | Deterministic market-data JSONL sink |
 | `--async-wal` | Async WAL: page-cache append with background fsync (overlaps replication via `broadcast_submitted_on_append`); requires `--features async-wal` and `RAFT_WAL_FSYNC_MS=0` |
@@ -112,6 +113,7 @@ Important environment variables:
 - `RAFT_CORE_WORKERS` — positive value runs OpenRaft on a dedicated `raft-worker` runtime
   (the quickstart shard template sets `raft.coreWorkers: 2` for tail latency).
 - `MATCHENGINE_READ_POLICY`, `MATCHENGINE_MAX_INFLIGHT_WRITES`, `MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS` — defaults for the flags above.
+- `MATCHENGINE_MAX_SNAPSHOT_BYTES` — default for `--max-snapshot-bytes` (256 MiB).
 - `MATCHENGINE_ASYNC_WAL` — enables the async WAL (`--async-wal`).
 - `MATCHENGINE_HTTP_WRITES=0` — refuses order mutations on JSON `/write` and `/write_batch`; the
   gRPC `MatchEngineApi.Write` remains the internal order-entry path. `ConfigureSymbol` stays
@@ -126,7 +128,8 @@ or Linux x86_64 to use the published binaries, or omit it for a native arm64 sou
 1. **Raft storage** ([`src/store/`](./src/store))
    - Segmented, checksummed WAL in `log/*.wal` with torn-tail recovery.
    - Vote and purge state in an atomically rewritten `log/state`.
-   - In-memory state machine made durable by atomic `snapshot/current.snap` files.
+   - In-memory state machine made durable by atomic `snapshot/current.snap` files; snapshot build,
+     gRPC send and install all enforce `--max-snapshot-bytes` on every voter.
 
 2. **Network layer** ([`src/network/`](./src/network))
    - gRPC Raft RPCs for append, vote, pre-vote, snapshot install and stream append.
@@ -139,6 +142,9 @@ or Linux x86_64 to use the published binaries, or omit it for a native arm64 sou
      iceberg, stop-market, stop-limit, trailing-stop and pegged orders, plus STP modes.
    - Deterministic `apply`; no wall clock in the matching path.
    - `OrderBook::execute_order` is the full lifecycle; `place_order` returns only fills.
+   - Incremental live-order sequence indexing keeps client-id submission cleanup bounded, and
+     trailing-stop/peg maintenance updates only affected references; `apply_path --submission`
+     gates allocation growth at 300k live idempotent orders.
 
 4. **Market-data egress** ([`src/market_data/`](./src/market_data))
    - `apply` hands match events and a depth journal to a bounded `try_send` tap.
@@ -151,6 +157,7 @@ or Linux x86_64 to use the published binaries, or omit it for a native arm64 sou
 cargo test --locked
 cargo test --features async-wal --test cluster async_wal --locked
 cargo test --features market-data-aeron,aeron-precompiled --lib market_data::aeron --locked
+cargo bench --bench apply_path -- --submission --check
 ```
 
 - [API reference](../docs/API.md)

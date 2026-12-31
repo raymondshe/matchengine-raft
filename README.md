@@ -19,7 +19,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Snapshot v11](https://img.shields.io/badge/snapshot-v11-blue.svg)](./docs)
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
-[![Spot ledger wire v9](https://img.shields.io/badge/spot%20ledger%20wire-v9-blue.svg)](./ledger/README.md)
+[![Spot ledger wire v10](https://img.shields.io/badge/spot%20ledger%20wire-v10-blue.svg)](./ledger/README.md)
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![Options wire/snapshot v3](https://img.shields.io/badge/options%20wire%2Fsnapshot-v3-blue.svg)](./options_ledger/README.md)
 [![Delivery wire/snapshot v1](https://img.shields.io/badge/delivery%20wire%2Fsnapshot-v1-blue.svg)](./delivery_ledger/README.md)
@@ -40,7 +40,8 @@ service, or virtual-currency trading solution**.
 > implementing a Grid trading service: product-ledger-native strategy sub-accounts, the pure
 > deterministic `grid-core` state machine, BFF `/api/v1/grids` routes and a Spot Grid terminal
 > workspace. The ledger/BFF/terminal MVP is live on existing spot targets (GBP/USD, SPYI/USD and XAU/USD);
-> fill-driven replenishment, the grid observer and private-stream grid frames are in progress.
+> fill-driven replenishment, replicated admission controls, the stateless grid observer and the
+> terminal parity workspace (#69g) are live, while dedicated private-stream grid frames (#69d) remain in progress.
 > See the [Grid trading functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md) and the
 > [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
 
@@ -108,9 +109,9 @@ container. The control plane, lifecycle and operations are declarative and cloud
 
 | | 🚚 **Delivery futures service** | 📈 **Options service** | ♾️ **Perpetual service** | 💱 **Spot service** | 🧮 **Grid trading service** *(design + implementation)* |
 |---|---|---|---|---|---|
-| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement | Spot grid strategies on existing spot targets (GBP/USD, SPYI/USD, XAU/USD): arithmetic price ladder, isolated strategy sub-account, TP/SL, live add/take funds. **Status: ledger/BFF/terminal MVP live; fill-driven replenishment, grid observer and private-stream frames in progress** |
-| **Ledger** | [`delivery_ledger/`](./delivery_ledger/README.md) — separate OpenRaft group, wire **v1**, snapshot **v1** (`MRDLVSNAP`) | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v9**, snapshot **v12** | [`grid-core/`](./grid-core/README.md) pure state machine + [`ledger/`](./ledger/README.md) strategy sub-accounts and grid commands (wire **v9**, snapshot **v12**) |
-| **Order path** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → inverse position | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → strategy sub-account + child intents in the spot ledger → dispatcher → engine (post-only ladder); fill hook pending |
+| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement | Spot grid strategies on existing spot targets (GBP/USD, SPYI/USD, XAU/USD): arithmetic price ladder, isolated strategy sub-account, TP/SL, live add/take funds. **Status: ledger/BFF/terminal MVP plus fill-driven replenishment, admission controls, grid observer and terminal parity live; dedicated private-stream frames in progress** |
+| **Ledger** | [`delivery_ledger/`](./delivery_ledger/README.md) — separate OpenRaft group, wire **v1**, snapshot **v1** (`MRDLVSNAP`) | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v10**, snapshot **v14** | [`grid-core/`](./grid-core/README.md) pure state machine + [`ledger/`](./ledger/README.md) strategy sub-accounts, fill-driven grid lifecycle and admission controls (wire **v10**, snapshot **v14**) |
+| **Order path** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → inverse position | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → strategy sub-account + child intents in the spot ledger → dispatcher → engine (post-only ladder); atomic fill settlement + replenishment + traffic-class dispatch |
 | **Risk model** | Isolated base-coin margin, no funding, mark-price liquidation/ADL, close-only cutoff, expiry window settlement and insurance/shortfall | Stress IM/MM, 5×/8× writer caps, close-only and forced liquidation | Isolated margin, leverage tiers, mark, funding, liquidation/ADL/insurance | Pre-trade holds, exact fee deduction, no position risk | Isolated strategy account, base/quote funding envelope, deterministic `required_reserve`/`takeable`, target tick/lot rules, replicated policy and kill switch |
 | **Highlights** | Current+next quarter with date-qualified selector, 30-minute index-average settlement, spot↔delivery base-coin bridge, worker supervisor, `DeliveryLedgerService` cell | Chain-first terminal, windowed 500-strike chain, daily expiry rotation, Compatible API | Mark-triggered TP/SL, multi-venue mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | Deterministic `grid-core`, `AccountOwner::Strategy` sub-accounts, `/api/v1/grids` routes, Spot Grid terminal (`?view=grid`), live GBP/USD + SPYI/USD + XAU/USD targets; see the [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
 | **Try it** | `./scripts/quickstart-orbstack.sh` → `/?view=delivery` | `./scripts/quickstart-orbstack.sh` | `./scripts/demo-perp-mvp.sh` | `./scripts/demo-local-mvp.sh --terminal` | `/?view=grid` on the OrbStack lab · `./scripts/demo-spot-grid.sh` |
@@ -494,7 +495,9 @@ routes and the Spot Grid terminal workspace (`?view=grid`) are live for existing
 (GBP/USD, SPYI/USD and XAU/USD): the terminal follows the standard spot-grid workflow with a live 5m chart and
 grid-level overlay, a numbered create ticket with indicative profit/order-size previews, and a
 filterable **My Grids** portfolio with lifecycle actions and live add/take funds. Fill-driven
-replenishment, the grid observer and private-stream grid frames remain in progress; see the
+replenishment, replicated admission controls, the stateless grid observer, interactive chart range
+handles, per-strategy orders/fills/PnL/transfers detail and shared bot widgets are implemented;
+dedicated private-stream grid frames remain in progress; see the
 [functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md),
 [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and
 [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
@@ -505,7 +508,7 @@ replenishment, the grid observer and private-stream grid frames remain in progre
   <a href="./docs/grid/grid-trading-architecture.html"><img src="./docs/grid/grid-trading-architecture.svg" alt="Grid trading service architecture: native grid API and terminal to stateless order-system BFF, three product-ledger cells owning strategy accounts or positions, grid state and outbox, existing dispatchers, engines and ingestors running atomic fill settlement through shared grid-core, grid-observer reading public market data and submitting evidence-bearing decisions, and the control plane extending existing product release trains" width="1000"></a>
 </p>
 
-<p align="center"><em>Product-ledger-native grid architecture (Option C): each product ledger owns strategy sub-accounts, grid state, child intents and the atomic fill hook through shared deterministic <code>grid-core</code>; existing dispatchers and ingestors remain the only engine path, <code>grid-observer</code> submits evidence-bearing decisions, and the control plane extends existing product release trains. Target design: the spot ledger/BFF/terminal MVP is live; perp/delivery adapters and <code>grid-observer</code> remain in progress. 🖼️ <a href="./docs/grid/grid-trading-architecture.html">Open the interactive diagram</a> · <a href="./docs/grid/GRID_TRADING_ARCHITECTURE.md">Architecture design</a>.</em></p>
+<p align="center"><em>Product-ledger-native grid architecture (Option C): each product ledger owns strategy sub-accounts, grid state, child intents and the atomic fill hook through shared deterministic <code>grid-core</code>; existing dispatchers and ingestors remain the only engine path, <code>grid-observer</code> submits evidence-bearing decisions, and the control plane extends existing product release trains. Target design: the spot ledger/BFF/terminal MVP, fill-driven replenishment, admission controls and stateless <code>grid-observer</code> are implemented; perp/delivery adapters remain in progress. 🖼️ <a href="./docs/grid/grid-trading-architecture.html">Open the interactive diagram</a> · <a href="./docs/grid/GRID_TRADING_ARCHITECTURE.md">Architecture design</a>.</em></p>
 
 ![Live OrbStack Spot Grid terminal with GBP/USD range chart, spot-grid create ticket and active grid portfolio](./docs/grid/trading-terminal-grid.png)
 
@@ -680,6 +683,11 @@ as soon as the reservation is durable; on the perp path it commits a `PlacePerpI
 reserved; on the delivery path it commits a `PlaceDeliveryIntent` with base-coin collateral
 reserved. The ledger APIs coalesce concurrent submits, encode pooled zero-copy `Bytes` envelopes
 with the same postcard wire versions, and the outbox dispatcher (replicated claim/lease) is the only engine writer.
+Committed spot order/fill and perp order/fill/transfer history can also be projected asynchronously
+to PostgreSQL by the spot `projector` and `perp-projector`. When `PROJECTION_DATABASE_URL` is set,
+the BFF serves `/api/v3/allOrders`, `/api/v3/myTrades`, `/fapi/v1/allOrders`, `/fapi/v1/userTrades`
+and `/fapi/v1/income` from keyset-paginated SQL history; otherwise those routes use the retained
+in-memory windows.
 
 <a name="quick-start"></a>
 ## 🚀 Quick start
@@ -712,8 +720,9 @@ BFF, market data and terminal, and the simulators keep the books moving.
   8080/8099/18081 by the ingress-nginx controller plus a managed Docker front door;
 - a live external perp mark (multi-venue: Bybit + Gate and others), delivery mark (spot index; live
   fetch failures stay unhealthy and never publish `mockIndex`), QQQ/USD index (Yahoo with a CNBC
-  fallback) and SPYI/USD mark (Yahoo, CNBC and Nasdaq; `spyiusd@markPrice@1s`), plus perp
-  funding/liquidation workers and per-cell delivery worker supervisors;
+  fallback), SPYI/USD mark (Yahoo, CNBC and Nasdaq; `spyiusd@markPrice@1s`) and XAU/USD mark
+  (api.gold-api.com with CNBC fallback; `xauusd@markPrice@1s`), plus perp funding/liquidation
+  workers and per-cell delivery worker supervisors;
 - a single-node TDengine history store so the terminal can load historical bars;
 - the manager and operator console, scoped to that namespace, with links to every embedded ledger
   Web UI.
@@ -844,6 +853,16 @@ WAL/durable p99 are still above their gates. The async spot/perp `place_bound_al
 not server-wait measurements. Release-mode book/engine re-pins on current HEAD are in the table
 below; older per-hop/durability/storage sections are historical.
 
+**Architecture hardening (2026-12-31).** The 20-finding performance/architecture review was addressed
+and rolled to the OrbStack lab as `0.5.0-perfarch1`: 18 findings are fixed, and
+the two remaining follow-ups are tracked in [`TODO.md`](./TODO.md) (persistent per-level grid index
+under #69e; off-apply projection payload capture under #38b). The pass adds chunked projection
+resync, copy-on-write ledger snapshots, incremental engine lookup/cleanup indexes, bounded BFF
+book/history reads with SQL keyset pagination, Lease-fenced operator reconciles with bounded probes,
+paginated discovery, and incremental terminal chart updates. It adds focused regression tests and
+does not publish a new end-to-end capacity claim; findings, evidence and the two follow-ups are in
+the [review report](./reports/performance-architecture-review-2026-12-31.md).
+
 **Small footprint.** The complete 12-process spot + perpetual Rust path—two engines, two ledgers,
 BFF, market-data service and workers—measured about **153 MiB RSS** in release with market data and
 no terminal (about **257 MiB** in the debug demo with both simulators trading). Busy matching and
@@ -959,7 +978,7 @@ bridge for engine/market-data `/metrics`. Installation, verification and the oth
 - [Options ledger acceptance](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) — 100k/1M-position scale, snapshot, read/apply, BFF cold-cache and worker-roll evidence.
 - [Options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — V1 component architecture, contract-family supervisor, separate ledger, pricing/risk and expiry settlement.
 - [Options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — condensed market/feature survey, design principles, reuse map and decisions O1–O12.
-- [Grid trading — design and implementation in progress](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP-first plan and current status (ledger/BFF/terminal MVP live; fill hook, observer, private-stream frames pending); see the [functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md), [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and [decision record](./docs/grid/GRID_TRADING_DECISIONS.md).
+- [Grid trading — design and implementation in progress](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP-first plan and current status (ledger/BFF/terminal MVP plus fill hook, admission controls, observer and terminal parity live; dedicated private-stream frames pending); see the [functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md), [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and [decision record](./docs/grid/GRID_TRADING_DECISIONS.md).
 
 **Shared platform**
 - [Engine README](./match_engine/README.md) — build/run, configuration and internals.
@@ -976,6 +995,7 @@ bridge for engine/market-data `/metrics`. Installation, verification and the oth
 - [Historical bars](./docs/HISTORICAL_BARS.md) — TDengine schema, exact-decimal contract, HA contract and measurements.
 - [Testing](./docs/TESTING.md) — cluster suite, replay matrix and failure tests.
 - [Performance](./docs/PERFORMANCE.md) — measured baselines, methodology and production tuning.
+- [Performance and architecture review (2026-12-31)](./reports/performance-architecture-review-2026-12-31.md) — findings, resolution status, residual follow-ups and OrbStack lab rollout.
 - [Placement benchmark](./docs/ORDER_SYSTEM_BENCH.md) — ledger-only order-entry throughput, fsync modes and execution latency.
 - [Queue-of-queues batching](./docs/QUEUE_OF_QUEUES.md) — submit coalescer and dispatcher/ingestor batching design.
 - [Market-data on Kubernetes](./docs/AERON_K8S_MESSAGE_BUS.md) — message bus, multicast constraints and scale-out profiles.

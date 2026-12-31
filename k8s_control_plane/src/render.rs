@@ -3044,6 +3044,9 @@ fn order_system_shard_value(shard: &crate::model::OrderSystemLedgerShard) -> Val
         "addr": shard.addr,
         "fromUser": shard.from_user,
     });
+    if !shard.projection_stream.trim().is_empty() {
+        entry["projectionStream"] = json!(shard.projection_stream.trim());
+    }
     if let Some(to) = shard.to_user {
         entry["toUser"] = json!(to);
     }
@@ -4156,6 +4159,20 @@ fn order_system_deployment(
                 "configMap": { "name": format!("{}-delivery-targets", ctx.system.name) },
             }));
         }
+    }
+    if !spec.projection_database_secret.trim().is_empty()
+        && let Some(env) =
+            deployment["spec"]["template"]["spec"]["containers"][0]["env"].as_array_mut()
+    {
+        env.push(json!({
+            "name": "PROJECTION_DATABASE_URL",
+            "valueFrom": {
+                "secretKeyRef": {
+                    "name": spec.projection_database_secret.trim(),
+                    "key": "url",
+                }
+            }
+        }));
     }
     // The HPA owns the replica count; only pin it when the system is paused.
     if spec.paused {
@@ -6198,6 +6215,11 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                     // Shared sharded router: consumes each engine stream once
                     // and posts to every perp shard.
                     "from": [{ "podSelector": { "matchLabels": { "matching.io/perp-role": "router" } } }],
+                    "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+                {
+                    // History projectors tail ProjectionFeed over the API port.
+                    "from": [{ "podSelector": { "matchLabels": { "matching.io/projector": "true" } } }],
                     "ports": [{ "port": api, "protocol": "TCP" }],
                 },
                 {
@@ -12943,6 +12965,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
@@ -13148,6 +13171,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
@@ -13250,6 +13274,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
@@ -13324,6 +13349,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
@@ -13401,6 +13427,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: "nats://nats.match-eu-1.svc.cluster.local:4222".to_string(),
                 options_listen_key_bucket: "orders-listenkeys".to_string(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
@@ -13720,6 +13747,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),

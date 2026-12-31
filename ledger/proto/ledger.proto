@@ -46,6 +46,14 @@ service LedgerApi {
   // versioned postcard `GridListView`. Additive; older servers return
   // Unimplemented.
   rpc ListGrids(GridsRequest) returns (GridsResponse);
+  // Paged observer candidates for one target, ordered by strategy id. Body is
+  // a versioned postcard `GridCandidatePage`. Additive; older servers return
+  // Unimplemented.
+  rpc GridDecisionCandidates(GridCandidatesRequest) returns (GridCandidatesResponse);
+  // Chronological parent/strategy transfer audit rows for one owned grid.
+  // Body is a versioned postcard `Vec<GridTransferRecord>`. Additive;
+  // older servers return Unimplemented.
+  rpc ListGridTransfers(GridTransfersRequest) returns (GridTransfersResponse);
   // Leader-only replicated claim for dispatcher replicas. The lease is stored
   // in the ledger state (snapshot v6).
   rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
@@ -53,6 +61,9 @@ service LedgerApi {
   // the caller is behind the bounded in-memory journal. Body is a versioned
   // postcard `ProjectionFeedPage`. Additive; older servers return Unimplemented.
   rpc ProjectionFeed(ProjectionFeedRequest) returns (ProjectionFeedResponse);
+  // One byte range of a postcard-encoded `ProjectionSnapshot`, plus
+  // next_offset. The sequence and offset make the resync resumable.
+  rpc ProjectionSnapshot(ProjectionSnapshotRequest) returns (ProjectionSnapshotResponse);
   // Bootstrap and membership administration. These are leader-routed and must
   // be reachable only from the operator/admin network.
   rpc Init(InitRequest) returns (AdminReply);
@@ -205,6 +216,37 @@ message GridsResponse {
   uint64 seq = 2;
 }
 
+message GridCandidatesRequest {
+  uint64 target = 1;
+  // Exclusive cursor: return strategies with id greater than this value.
+  uint64 after_strategy_id = 2;
+  // Maximum candidates; clamped to 1..=4096.
+  uint32 limit = 3;
+  // Optional read-your-writes barrier; 0 skips.
+  uint64 min_seq = 4;
+}
+
+message GridCandidatesResponse {
+  // Versioned postcard `GridCandidatePage`.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
+  uint64 seq = 2;
+}
+
+message GridTransfersRequest {
+  uint64 user = 1;
+  uint64 strategy_id = 2;
+  // Optional read-your-writes barrier; 0 skips.
+  uint64 min_seq = 3;
+}
+
+message GridTransfersResponse {
+  // Versioned postcard `Vec<GridTransferRecord>`.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
+  uint64 seq = 2;
+}
+
 message AwaitPendingRequest {
   // Dispatcher identity; a record leased by this worker is claimable again.
   uint64 worker = 1;
@@ -229,6 +271,20 @@ message ProjectionFeedRequest {
 
 message ProjectionFeedResponse {
   // Versioned postcard `ProjectionFeedPage`.
+  bytes payload = 1;
+}
+
+message ProjectionSnapshotRequest {
+  // Snapshot sequence returned by the first chunk; zero starts a new resync.
+  uint64 snapshot_seq = 1;
+  // Byte offset within that encoded snapshot.
+  uint64 offset = 2;
+  // Requested chunk size; the server clamps it to a safe wire budget.
+  uint32 max_bytes = 3;
+}
+
+message ProjectionSnapshotResponse {
+  // Versioned postcard `ProjectionSnapshotChunk`.
   bytes payload = 1;
 }
 

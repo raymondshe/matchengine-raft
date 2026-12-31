@@ -42,6 +42,7 @@ use tonic::Status;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
+use crate::network::MAX_SNAPSHOT_BYTES;
 use crate::network::grpc::HTTP2_CONNECTION_WINDOW;
 use crate::network::grpc::HTTP2_KEEPALIVE_INTERVAL;
 use crate::network::grpc::HTTP2_KEEPALIVE_TIMEOUT;
@@ -75,6 +76,8 @@ where
     metrics: Arc<TransportMetrics>,
     /// `Err` carries a configuration error; every RPC reports it as unreachable.
     channel: Result<Channel, String>,
+    /// Largest snapshot body this node will ship to a peer.
+    max_snapshot_bytes: usize,
     /// Debug-only synthetic network partition shared with the node's server.
     #[cfg(debug_assertions)]
     partition: Arc<PartitionControl>,
@@ -170,6 +173,18 @@ fn debug_snapshot_cancel_after_chunks(api_addr: &str) -> usize {
     chunks
 }
 
+/// Rejects a snapshot body larger than the configured transport bound before
+/// any chunk is sent.
+fn ensure_snapshot_fits(bytes: usize, max_snapshot_bytes: usize) -> Result<(), String> {
+    if bytes > max_snapshot_bytes {
+        Err(format!(
+            "snapshot of {bytes} bytes exceeds limit of {max_snapshot_bytes} bytes"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl<C> GrpcNetwork<C>
 where
     C: RaftTypeConfig<Node = BasicNode>,
@@ -181,6 +196,7 @@ where
             api_addr,
             GrpcChannelRole::Replication,
             TransportMetrics::shared(),
+            MAX_SNAPSHOT_BYTES,
             #[cfg(debug_assertions)]
             PartitionControl::new(),
         )
@@ -192,6 +208,7 @@ where
         api_addr: &str,
         role: GrpcChannelRole,
         metrics: Arc<TransportMetrics>,
+        max_snapshot_bytes: usize,
         #[cfg(debug_assertions)] partition: Arc<PartitionControl>,
     ) -> Self {
         let (raft_addr, channel) = match raft_addr_from_http(api_addr) {
@@ -209,6 +226,7 @@ where
             target,
             role,
             metrics,
+            max_snapshot_bytes,
             channel,
             #[cfg(debug_assertions)]
             partition,
@@ -441,6 +459,17 @@ where
             }
         };
         let snapshot_bytes = data.len();
+        if let Err(error) = ensure_snapshot_fits(snapshot_bytes, self.max_snapshot_bytes) {
+            tracing::error!(
+                snapshot_size = snapshot_bytes,
+                max_snapshot_bytes = self.max_snapshot_bytes,
+                "refusing to ship oversized snapshot"
+            );
+            metrics.record_snapshot_sent(started.elapsed(), snapshot_bytes, false);
+            return Err(StreamingError::Network(NetworkError::new(
+                &std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            )));
+        }
         let vote = encode(&vote).map_err(|e| StreamingError::Network(NetworkError::new(&e)))?;
         let meta = encode(&meta).map_err(|e| StreamingError::Network(NetworkError::new(&e)))?;
 
@@ -692,6 +721,7 @@ fn decrement_inflight(inflight: &AtomicUsize) {
 pub struct GrpcNetworkFactory {
     local_id: crate::MatchEngineNodeId,
     metrics: Arc<TransportMetrics>,
+    max_snapshot_bytes: usize,
     #[cfg(debug_assertions)]
     partition: Arc<PartitionControl>,
 }
@@ -702,6 +732,7 @@ impl GrpcNetworkFactory {
         Self {
             local_id,
             metrics: TransportMetrics::shared(),
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
             #[cfg(debug_assertions)]
             partition: PartitionControl::new(),
         }
@@ -715,6 +746,7 @@ impl GrpcNetworkFactory {
         Self {
             local_id,
             metrics,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
             #[cfg(debug_assertions)]
             partition: PartitionControl::new(),
         }
@@ -724,6 +756,12 @@ impl GrpcNetworkFactory {
     #[cfg(debug_assertions)]
     pub fn with_partition(mut self, partition: Arc<PartitionControl>) -> Self {
         self.partition = partition;
+        self
+    }
+
+    /// Sets the maximum snapshot body this factory's clients will ship.
+    pub fn with_max_snapshot_bytes(mut self, max_snapshot_bytes: usize) -> Self {
+        self.max_snapshot_bytes = max_snapshot_bytes;
         self
     }
 }
@@ -742,6 +780,7 @@ impl openraft::network::RaftNetworkFactory<crate::MatchEngineTypeConfig> for Grp
             &node.addr,
             GrpcChannelRole::Replication,
             self.metrics.clone(),
+            self.max_snapshot_bytes,
             #[cfg(debug_assertions)]
             self.partition.clone(),
         )
@@ -758,6 +797,7 @@ impl openraft::network::RaftNetworkFactory<crate::MatchEngineTypeConfig> for Grp
             &node.addr,
             GrpcChannelRole::Heartbeat,
             self.metrics.clone(),
+            self.max_snapshot_bytes,
             #[cfg(debug_assertions)]
             self.partition.clone(),
         )
@@ -774,6 +814,7 @@ impl openraft::network::RaftNetworkFactory<crate::MatchEngineTypeConfig> for Grp
             &node.addr,
             GrpcChannelRole::Snapshot,
             self.metrics.clone(),
+            self.max_snapshot_bytes,
             #[cfg(debug_assertions)]
             self.partition.clone(),
         )
@@ -801,6 +842,28 @@ mod tests {
         assert_eq!(
             GrpcChannelRole::Snapshot,
             factory.new_snapshot_client(2, &node).await.role
+        );
+    }
+
+    #[test]
+    fn snapshot_sender_rejects_bodies_over_the_configured_limit() {
+        assert!(ensure_snapshot_fits(4, 4).is_ok());
+        let error = ensure_snapshot_fits(5, 4).expect_err("oversized snapshot");
+        assert!(error.contains("5 bytes"));
+        assert!(error.contains("4 bytes"));
+    }
+
+    #[tokio::test]
+    async fn factory_snapshot_limit_is_configurable() {
+        let mut factory = GrpcNetworkFactory::new(1).with_max_snapshot_bytes(1_024);
+        let node = BasicNode::new("127.0.0.1:21001");
+        assert_eq!(1_024, factory.max_snapshot_bytes);
+        assert_eq!(
+            1_024,
+            factory
+                .new_snapshot_client(2, &node)
+                .await
+                .max_snapshot_bytes
         );
     }
 }

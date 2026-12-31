@@ -27,12 +27,22 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
 pub use crate::lifecycle::now_ms;
 
 const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const LEASE_API_PATH: &str = "/apis/coordination.k8s.io/v1/namespaces";
+/// Maximum simultaneous per-symbol Lease renewals. One slow API-server call
+/// must not delay every later symbol in the manager.
+const MAX_CONCURRENT_RENEWALS: usize = 128;
+
+type RenewalResult = (
+    String,
+    Arc<AtomicBool>,
+    Result<io::Result<bool>, tokio::time::error::Elapsed>,
+);
 
 /// Which service wording the Lease client uses in errors and log lines.
 ///
@@ -203,6 +213,7 @@ pub fn can_take_over(spec: &LeaseSpec, identity: &str, now_ms: u64) -> bool {
 }
 
 /// Minimal Kubernetes API client for one named Lease.
+#[derive(Clone)]
 pub struct LeaseClient {
     http: Client,
     resource_url: String,
@@ -541,20 +552,25 @@ impl LeaseManager {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        for (symbol, client, flag) in &clients {
-                            match client.acquire().await {
-                                Ok(true) => { flag.store(true, Ordering::Release); }
-                                Ok(false) => {
-                                    if flag.swap(false, Ordering::AcqRel) {
-                                        tracing::warn!(%symbol, "{}", profile.lost());
-                                    }
-                                }
-                                Err(error) => {
-                                    flag.store(false, Ordering::Release);
-                                    tracing::warn!(%symbol, %error, "{}", profile.renewal_failed());
-                                }
+                        let timeout = Duration::from_millis((renew_ms / 2).clamp(500, 2_000));
+                        let mut renewals: JoinSet<RenewalResult> = JoinSet::new();
+                        let snapshot: Vec<_> = clients
+                            .iter()
+                            .map(|(symbol, client, flag)| {
+                                (symbol.clone(), client.clone(), flag.clone())
+                            })
+                            .collect();
+                        for (symbol, client, flag) in snapshot {
+                            if renewals.len() >= MAX_CONCURRENT_RENEWALS {
+                                drain_renewals(&mut renewals, profile).await;
                             }
+                            renewals.spawn(async move {
+                                let outcome =
+                                    tokio::time::timeout(timeout, client.acquire()).await;
+                                (symbol, flag, outcome)
+                            });
                         }
+                        drain_renewals(&mut renewals, profile).await;
                     }
                     command = command_rx.recv() => {
                         match command {
@@ -649,6 +665,30 @@ impl LeaseManager {
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let _ = self.task.await;
+    }
+}
+
+async fn drain_renewals(renewals: &mut JoinSet<RenewalResult>, profile: LeaseProfile) {
+    while let Some(result) = renewals.join_next().await {
+        match result {
+            Ok((_symbol, flag, Ok(Ok(true)))) => flag.store(true, Ordering::Release),
+            Ok((symbol, flag, Ok(Ok(false)))) => {
+                if flag.swap(false, Ordering::AcqRel) {
+                    tracing::warn!(%symbol, "{}", profile.lost());
+                }
+            }
+            Ok((symbol, flag, Ok(Err(error)))) => {
+                flag.store(false, Ordering::Release);
+                tracing::warn!(%symbol, %error, "{}", profile.renewal_failed());
+            }
+            Ok((symbol, flag, Err(_))) => {
+                flag.store(false, Ordering::Release);
+                tracing::warn!(%symbol, "{} renew timed out", profile.renewal_failed());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "{} renewal task failed", profile.renewal_failed());
+            }
+        }
     }
 }
 
@@ -1138,5 +1178,51 @@ mod tests {
         stop_tx.send(true).unwrap();
         manager.shutdown().await;
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn renewal_join_set_applies_success_loss_and_timeout_flags() {
+        let success = Arc::new(AtomicBool::new(false));
+        let lost = Arc::new(AtomicBool::new(true));
+        let timed_out = Arc::new(AtomicBool::new(true));
+        let mut renewals = JoinSet::new();
+        let success_flag = success.clone();
+        renewals.spawn(async move {
+            (
+                "success".to_string(),
+                success_flag,
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    Ok::<bool, io::Error>(true)
+                })
+                .await,
+            )
+        });
+        let lost_flag = lost.clone();
+        renewals.spawn(async move {
+            (
+                "lost".to_string(),
+                lost_flag,
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    Ok::<bool, io::Error>(false)
+                })
+                .await,
+            )
+        });
+        let timeout_flag = timed_out.clone();
+        renewals.spawn(async move {
+            (
+                "timeout".to_string(),
+                timeout_flag,
+                tokio::time::timeout(Duration::from_millis(1), async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok::<bool, io::Error>(true)
+                })
+                .await,
+            )
+        });
+        drain_renewals(&mut renewals, LeaseProfile::Writer).await;
+        assert!(success.load(Ordering::Acquire));
+        assert!(!lost.load(Ordering::Acquire));
+        assert!(!timed_out.load(Ordering::Acquire));
     }
 }

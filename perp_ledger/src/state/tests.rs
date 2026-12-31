@@ -7655,3 +7655,115 @@ fn seen_fill_ring_keeps_only_the_newest_window() {
     }
     assert_eq!(loaded.seen_fill_order.len(), 3);
 }
+
+#[test]
+fn randomized_margin_fills_and_rejects_preserve_conservation_invariants() {
+    let mut state = PerpState::default();
+    assert!(
+        state
+            .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+            .is_ok()
+    );
+    for (index, user) in [7u64, 8u64].into_iter().enumerate() {
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: index as u128 + 1,
+                    user,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000_000),
+                })
+                .is_ok()
+        );
+    }
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut orders = Vec::new();
+    let mut next_order = 1_000u128;
+    let mut next_log = 1u64;
+
+    for step in 0..300 {
+        let choice = next() % 10;
+        if choice <= 4 {
+            let order_id = next_order;
+            next_order += 1;
+            let user = if next() % 2 == 0 { 7 } else { 8 };
+            let side = if next() % 2 == 0 {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let price = 80 + (next() % 5) * 10;
+            let volume = 1 + next() % 3;
+            let hold = price * volume / 10;
+            let response = state.apply(&place(
+                order_id, user, side, price, volume, 10, false, order_id, hold,
+            ));
+            if matches!(response.outcome, PerpOutcome::Intent { .. }) {
+                orders.push((order_id, user, side, price, volume));
+            }
+        } else if choice <= 8 {
+            let open: Vec<_> = orders
+                .iter()
+                .filter(|(order_id, ..)| {
+                    state.orders.get(order_id).is_some_and(|order| {
+                        !order.state.is_terminal() && order.open_volume() > Fixed::ZERO
+                    })
+                })
+                .copied()
+                .collect();
+            if !open.is_empty() {
+                let (order_id, _, _, price, _) = open[next() as usize % open.len()];
+                let remaining = (state.orders.get(&order_id).unwrap().open_volume().raw()
+                    / 1_000_000_000_000_000_000) as u64;
+                let volume = (1 + next() % remaining.max(1)) as i128;
+                let response = state.apply_fill_to_order(
+                    order_id,
+                    Fixed::from_units(price as i128),
+                    Fixed::from_units(volume),
+                    Fixed::ZERO,
+                    next_log,
+                );
+                assert!(
+                    response.is_ok(),
+                    "step {step} fill of open order {order_id} failed: {response:?}"
+                );
+                next_log += 1;
+            }
+        } else {
+            let open: Vec<_> = orders
+                .iter()
+                .filter(|(order_id, ..)| {
+                    state
+                        .orders
+                        .get(order_id)
+                        .is_some_and(|order| !order.state.is_terminal())
+                })
+                .map(|(order_id, ..)| *order_id)
+                .collect();
+            if !open.is_empty() {
+                let order_id = open[next() as usize % open.len()];
+                let response = state.apply(&PerpCommand::RejectPerpOrder { order_id });
+                assert!(response.is_ok(), "step {step} reject failed: {response:?}");
+            }
+        }
+        state.validate().unwrap_or_else(|error| {
+            panic!("step {step} broke a perp invariant: {error}");
+        });
+        if step % 25 == 0 {
+            let restored = PerpState::from_canonical(state.canonical());
+            assert_eq!(restored.state_hash(), state.state_hash());
+            restored.validate().unwrap();
+        }
+    }
+    assert!(!orders.is_empty());
+    let restored = PerpState::from_canonical(state.canonical());
+    assert_eq!(restored.state_hash(), state.state_hash());
+    restored.validate().unwrap();
+}

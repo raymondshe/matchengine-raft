@@ -9,7 +9,13 @@
 // transport is active.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BarStore, type Bar, type BarInterval } from "../lib/bars";
+import {
+  BarStore,
+  publishBars,
+  type Bar,
+  type BarInterval,
+  type BarSubscriber,
+} from "../lib/bars";
 import { DepthBook, isBookTickerFrame, mergeBbo, type Bbo, type BookView } from "../lib/book";
 import type { FeedStatus } from "../lib/feed";
 import { isTransientFeedError } from "../lib/feedErrors";
@@ -101,9 +107,7 @@ export function useOptionsMarket(
   const tradesRef = useRef<TapeEntry[]>([]);
   const tradeIds = useRef(new Set<number>());
   const barsRef = useRef(new BarStore());
-  const barHandlers = useRef(
-    new Set<{ interval: BarInterval; handler: (bars: Bar[]) => void }>(),
-  );
+  const barHandlers = useRef(new Set<BarSubscriber>());
   const noteRef = useRef(note);
   const restFailures = useRef(0);
   const restStale = useRef(false);
@@ -147,7 +151,7 @@ export function useOptionsMarket(
     (interval: BarInterval, handler: (bars: Bar[]) => void) => {
       const entry = { interval, handler };
       barHandlers.current.add(entry);
-      handler(barsRef.current.series(interval));
+      publishBars(barsRef.current, [entry]);
       return () => {
         barHandlers.current.delete(entry);
       };
@@ -172,9 +176,7 @@ export function useOptionsMarket(
     setStatus("off");
     setHistoryCount(0);
     setHistoryError(null);
-    for (const entry of barHandlers.current) {
-      entry.handler(barsRef.current.series(entry.interval));
-    }
+    publishBars(barsRef.current, barHandlers.current);
   }, []);
 
   // ---- pick a transport for this contract feed ----
@@ -222,9 +224,7 @@ export function useOptionsMarket(
       setBbo({ ...bboRef.current });
       setTrades([...tradesRef.current]);
       setNote(noteRef.current);
-      for (const entry of barHandlers.current) {
-        entry.handler(barsRef.current.series(entry.interval));
-      }
+      publishBars(barsRef.current, barHandlers.current);
     };
 
     const ensureFlushTimer = () => {
@@ -522,9 +522,7 @@ export function useOptionsMarket(
         const count = Math.max(seconds.length, minutes.length);
         setHistoryCount(count);
         setHistoryError(null);
-        for (const entry of barHandlers.current) {
-          entry.handler(barsRef.current.series(entry.interval));
-        }
+        publishBars(barsRef.current, barHandlers.current);
       } catch (error) {
         if (!cancelled) {
           const message = error instanceof Error ? error.message : String(error);

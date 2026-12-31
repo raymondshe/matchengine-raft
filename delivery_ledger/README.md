@@ -6,6 +6,9 @@ and options:
 
 - **Wire v1 / snapshot v1** (`MRDLVSNAP`, `WIRE_VERSION = 1`, `SNAPSHOT_VERSION = 1`), codec
   `delivery-ledger`.
+- **Copy-on-write snapshots:** capture takes an `Arc` reference under the apply lock, while
+  canonical encoding and disk I/O run off-lock. An apply that overlaps the in-flight encode pays
+  the copy-on-write expansion for the state it touches.
 - **No funding.** Collateral, fees, margin, PnL, insurance and settlement are in the contract base
   coin; engine order fee rates are forced to zero and the ledger computes base-coin fees from the
   replicated contract spec.

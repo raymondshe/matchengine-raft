@@ -2445,6 +2445,12 @@ disruption resilience (with PDB `maxUnavailable: 1`). If peak request/socket loa
 enough that CPU stops tracking concurrency, add an optional custom-metrics Prometheus adapter
 (in-flight requests or RPS) rather than replacing CPU by default.
 
+`OrderSystem.spec.projectionDatabaseSecret` names an optional Secret in the system namespace
+whose `url` key is rendered as `PROJECTION_DATABASE_URL` on the order-system pods, enabling the
+PostgreSQL-backed history endpoints without putting credentials in the target ConfigMap. An
+optional `projectionStream` on each `OrderSystem` ledger shard overrides the stream name derived
+from the ledger Service hostname.
+
 Order-system lifecycle is stateless: `POST /api/v1/order-systems/{name}/pause` scales the
 Deployment to zero and drops the HPA; `POST .../start` clears `spec.paused`, restores the configured
 replica floor and lets the HPA resume. Both are reflected in `OrderSystem.status` (a paused system

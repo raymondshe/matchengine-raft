@@ -693,7 +693,8 @@ each shard with the same deterministic renderer as the manager, and reconciles t
 
 - **Lease election** — `coordination.k8s.io/v1` Lease, default
   `match-control/match-engine-operator`; renews every 5s with a 15s duration. A non-holder waits
-  and only reconciles after acquiring the Lease.
+  and only reconciles after acquiring the Lease. Ownership is a write fence: losing the Lease
+  cancels the in-flight reconcile, and every mutation checks the fence before applying.
 - **Apply** — server-side apply of the desired ConfigMap, Services, PodDisruptionBudget,
   NetworkPolicy and StatefulSet, with field manager `match-engine-operator`. A `LedgerService`
   renders its voter StatefulSet, API/Raft/status Services, a pinned `<name>-console` status
@@ -708,6 +709,9 @@ each shard with the same deterministic renderer as the manager, and reconciles t
   `<shard>-leader` Service selects it and exposes both the HTTP API and the gRPC listener
   (`httpPort + 1000`) used by the ledger ingestor and dispatcher. If there is no leader, the label
   is removed.
+- **Observation** — catalog-wide pod probes share one HTTP client and run with a concurrency cap
+  of 32 and a 10 s total budget; probes still outstanding at the deadline fall back to the
+  unready/Pending shape until the next reconcile instead of delaying unrelated workloads.
 - **Status and routes** — probes each pod's `/health`, then writes `SymbolShard`,
   `SymbolDeployment`, `TradingSymbol` and `SymbolRoute` status through the `/status` subresource:
   phase, readiness, leader pod/address, applied index/lag, conditions and

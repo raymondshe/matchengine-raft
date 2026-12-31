@@ -61,6 +61,8 @@ pub struct RaftGrpcService {
     snapshot_staging_dir: PathBuf,
     transport: Arc<TransportMetrics>,
     latency: Option<Arc<LatencyMetrics>>,
+    /// Largest snapshot body this node accepts from a peer.
+    max_snapshot_bytes: usize,
     /// Debug-only synthetic network partition shared with the client factory.
     #[cfg(debug_assertions)]
     partition: Arc<PartitionControl>,
@@ -77,6 +79,7 @@ impl RaftGrpcService {
             snapshot_staging_dir: snapshot_staging_dir.into(),
             transport,
             latency: None,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
             #[cfg(debug_assertions)]
             partition: PartitionControl::new(),
         }
@@ -85,6 +88,12 @@ impl RaftGrpcService {
     /// Attaches per-hop latency histograms to the Raft transport server.
     pub fn with_latency(mut self, latency: Arc<LatencyMetrics>) -> Self {
         self.latency = Some(latency);
+        self
+    }
+
+    /// Sets the maximum snapshot body accepted from a peer.
+    pub fn with_max_snapshot_bytes(mut self, max_snapshot_bytes: usize) -> Self {
+        self.max_snapshot_bytes = max_snapshot_bytes;
         self
     }
 
@@ -106,13 +115,17 @@ impl RaftGrpcService {
 }
 
 /// Checks the next received snapshot size against the transport cap.
-fn next_snapshot_len(received: u64, chunk_len: usize) -> Result<u64, Status> {
+fn next_snapshot_len(
+    received: u64,
+    chunk_len: usize,
+    max_snapshot_bytes: usize,
+) -> Result<u64, Status> {
     let next = received
         .checked_add(chunk_len as u64)
         .ok_or_else(|| Status::resource_exhausted("snapshot size overflow"))?;
-    if next > MAX_SNAPSHOT_BYTES as u64 {
+    if next > max_snapshot_bytes as u64 {
         return Err(Status::resource_exhausted(format!(
-            "snapshot exceeds {MAX_SNAPSHOT_BYTES} bytes"
+            "snapshot exceeds {max_snapshot_bytes} bytes"
         )));
     }
     Ok(next)
@@ -267,8 +280,8 @@ impl SnapshotStaging {
         })
     }
 
-    async fn push(&mut self, chunk: &[u8]) -> Result<(), Status> {
-        let next = next_snapshot_len(self.len, chunk.len())?;
+    async fn push(&mut self, chunk: &[u8], max_snapshot_bytes: usize) -> Result<(), Status> {
+        let next = next_snapshot_len(self.len, chunk.len(), max_snapshot_bytes)?;
         let file = self
             .file
             .as_mut()
@@ -452,8 +465,15 @@ impl RaftService for RaftGrpcService {
                 )));
             }
 
-            if !chunk.data.is_empty() {
-                staging.push(&chunk.data).await?;
+            if !chunk.data.is_empty()
+                && let Err(status) = staging.push(&chunk.data, self.max_snapshot_bytes).await
+            {
+                self.transport.record_snapshot_received(
+                    started.elapsed(),
+                    usize::try_from(staging.len).unwrap_or(usize::MAX),
+                    false,
+                );
+                return Err(status);
             }
 
             #[cfg(debug_assertions)]
@@ -607,13 +627,15 @@ mod tests {
 
     #[test]
     fn snapshot_size_is_capped_before_writing() {
-        assert_eq!(4, next_snapshot_len(0, 4).unwrap());
+        assert_eq!(4, next_snapshot_len(0, 4, MAX_SNAPSHOT_BYTES).unwrap());
         assert_eq!(
             MAX_SNAPSHOT_BYTES as u64,
-            next_snapshot_len(MAX_SNAPSHOT_BYTES as u64 - 1, 1).unwrap()
+            next_snapshot_len(MAX_SNAPSHOT_BYTES as u64 - 1, 1, MAX_SNAPSHOT_BYTES).unwrap()
         );
-        assert!(next_snapshot_len(MAX_SNAPSHOT_BYTES as u64, 1).is_err());
-        assert!(next_snapshot_len(u64::MAX, 1).is_err());
+        assert!(next_snapshot_len(MAX_SNAPSHOT_BYTES as u64, 1, MAX_SNAPSHOT_BYTES).is_err());
+        assert!(next_snapshot_len(u64::MAX, 1, MAX_SNAPSHOT_BYTES).is_err());
+        assert_eq!(4, next_snapshot_len(0, 4, 4).unwrap());
+        assert!(next_snapshot_len(4, 1, 4).is_err());
     }
 
     #[tokio::test]
@@ -625,8 +647,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut staging = SnapshotStaging::create(&dir).await.unwrap();
-        staging.push(b"hello ").await.unwrap();
-        staging.push(b"world").await.unwrap();
+        staging.push(b"hello ", MAX_SNAPSHOT_BYTES).await.unwrap();
+        staging.push(b"world", MAX_SNAPSHOT_BYTES).await.unwrap();
         let staged = staging.finish().await.unwrap();
 
         assert_eq!(11, staged.len());
@@ -653,7 +675,7 @@ mod tests {
 
         let path = {
             let mut staging = SnapshotStaging::create(&dir).await.unwrap();
-            staging.push(b"partial").await.unwrap();
+            staging.push(b"partial", MAX_SNAPSHOT_BYTES).await.unwrap();
             let path = staging.path.clone();
             drop(staging);
             path

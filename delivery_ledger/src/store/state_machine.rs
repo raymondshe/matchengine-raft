@@ -64,7 +64,8 @@ pub struct StoredSnapshot {
 }
 
 struct Inner {
-    state: DeliveryState,
+    /// Shared with snapshot capture; the next apply does the copy-on-write.
+    state: Arc<DeliveryState>,
     last_applied_log: Option<LogIdOf<DeliveryTypeConfig>>,
     last_membership: StoredMembershipOf<DeliveryTypeConfig>,
     current_snapshot: Option<StoredSnapshot>,
@@ -117,7 +118,7 @@ impl DeliveryStateMachine {
         Ok(Self {
             dir,
             inner: Arc::new(Mutex::new(Inner {
-                state,
+                state: Arc::new(state),
                 last_applied_log,
                 last_membership,
                 current_snapshot,
@@ -127,7 +128,7 @@ impl DeliveryStateMachine {
     }
 
     pub async fn state(&self) -> DeliveryState {
-        self.inner.lock().await.state.clone()
+        self.inner.lock().await.state.as_ref().clone()
     }
 
     pub async fn seq(&self) -> u64 {
@@ -612,7 +613,7 @@ impl RaftStateMachine<DeliveryTypeConfig> for DeliveryStateMachine {
                 inner.last_applied_log = Some(entry.log_id);
                 let response = match &entry.payload {
                     EntryPayload::Blank => DeliveryResponse::none(),
-                    EntryPayload::Normal(command) => inner.state.apply(command),
+                    EntryPayload::Normal(command) => Arc::make_mut(&mut inner.state).apply(command),
                     EntryPayload::Membership(membership) => {
                         inner.last_membership =
                             StoredMembership::new(Some(entry.log_id), membership.clone());
@@ -657,7 +658,7 @@ impl RaftStateMachine<DeliveryTypeConfig> for DeliveryStateMachine {
         .map_err(|error| io::Error::other(format!("snapshot task failed: {error}")))??;
 
         let mut inner = self.inner.lock().await;
-        inner.state = state;
+        inner.state = Arc::new(state);
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         inner.current_snapshot = Some(StoredSnapshot {

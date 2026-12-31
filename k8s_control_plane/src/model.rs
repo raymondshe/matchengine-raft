@@ -1637,6 +1637,10 @@ pub struct OrderSystemSpec {
     /// JetStream KV bucket for options listen keys.
     #[serde(default)]
     pub options_listen_key_bucket: String,
+    /// Optional Kubernetes Secret containing the PostgreSQL projection URL
+    /// under key `url` (rendered as `PROJECTION_DATABASE_URL`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub projection_database_secret: String,
     pub image: String,
     /// Replica baseline per user shard. HPA defaults to this as its maximum and
     /// always enforces a minimum of one.
@@ -2719,6 +2723,10 @@ pub struct SpotLedgerRoute {
 #[serde(rename_all = "camelCase")]
 pub struct OrderSystemLedgerShard {
     pub addr: String,
+    /// Optional projector stream override; empty derives from the service
+    /// hostname in the BFF.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub projection_stream: String,
     #[serde(
         serialize_with = "serialize_u64_string",
         deserialize_with = "deserialize_u64_flexible"

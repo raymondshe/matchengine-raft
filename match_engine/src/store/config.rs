@@ -19,6 +19,7 @@ use std::time::Duration;
 use crate::DEFAULT_SNAPSHOT_INTERVAL;
 use crate::MatchEngineNodeId;
 use crate::market_data::MarketDataConfig;
+use crate::network::MAX_SNAPSHOT_BYTES;
 use crate::network::admission::DEFAULT_MAX_INFLIGHT_EVENT_WAITS;
 use crate::network::admission::DEFAULT_MAX_INFLIGHT_WRITE_ORDERS;
 use crate::network::admission::DEFAULT_MAX_INFLIGHT_WRITES;
@@ -46,6 +47,8 @@ pub const WAL_FSYNC_MS_ENV: &str = "RAFT_WAL_FSYNC_MS";
 pub const MAX_WAL_APPEND_BYTES_ENV: &str = "MATCHENGINE_MAX_WAL_APPEND_BYTES";
 /// Environment variable overriding the concurrent write-order admission budget.
 pub const MAX_INFLIGHT_WRITE_ORDERS_ENV: &str = "MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS";
+/// Environment variable overriding the maximum encoded snapshot size in bytes.
+pub const MAX_SNAPSHOT_BYTES_ENV: &str = "MATCHENGINE_MAX_SNAPSHOT_BYTES";
 
 /// Default root directory for node data.
 pub const DEFAULT_DATA_DIR: &str = "/tmp/matchengine-raft";
@@ -136,6 +139,13 @@ pub struct StorageConfig {
     ///
     /// `0` disables rejection while still collecting in-flight counters.
     pub max_inflight_event_waits: usize,
+
+    /// Maximum encoded bytes in one snapshot body.
+    ///
+    /// Enforced by the snapshot builder, the gRPC sender and the gRPC receiver.
+    /// A builder refuses to install or retain a snapshot larger than this, so
+    /// the leader cannot purge logs covered by a snapshot its peers reject.
+    pub max_snapshot_bytes: usize,
 
     /// Prototype asynchronous WAL append. Only effective with the `async-wal`
     /// Cargo feature and `RAFT_WAL_FSYNC_MS=0`; off by default.
@@ -232,6 +242,10 @@ impl Default for StorageConfig {
             max_inflight_writes: DEFAULT_MAX_INFLIGHT_WRITES,
             max_inflight_write_orders: max_inflight_write_orders_from_env(),
             max_inflight_event_waits: DEFAULT_MAX_INFLIGHT_EVENT_WAITS,
+            max_snapshot_bytes: std::env::var(MAX_SNAPSHOT_BYTES_ENV)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(MAX_SNAPSHOT_BYTES),
             async_wal: false,
         }
     }
@@ -254,6 +268,7 @@ impl StorageConfig {
             max_inflight_writes: DEFAULT_MAX_INFLIGHT_WRITES,
             max_inflight_write_orders: DEFAULT_MAX_INFLIGHT_WRITE_ORDERS,
             max_inflight_event_waits: DEFAULT_MAX_INFLIGHT_EVENT_WAITS,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
             async_wal: false,
         }
     }
@@ -340,6 +355,15 @@ impl StorageConfig {
     /// `0` disables rejection while still collecting in-flight counters.
     pub fn with_max_inflight_event_waits(mut self, max_inflight_event_waits: usize) -> Self {
         self.max_inflight_event_waits = max_inflight_event_waits;
+        self
+    }
+
+    /// Sets the maximum encoded bytes in one snapshot body.
+    ///
+    /// The builder, sender and receiver all enforce this bound. Use the same
+    /// value on every voter; the default is [`MAX_SNAPSHOT_BYTES`].
+    pub fn with_max_snapshot_bytes(mut self, max_snapshot_bytes: usize) -> Self {
+        self.max_snapshot_bytes = max_snapshot_bytes;
         self
     }
 
@@ -458,6 +482,20 @@ mod tests {
             StorageConfig::new("/data")
                 .with_max_wal_append_bytes(0)
                 .max_wal_append_bytes
+        );
+    }
+
+    #[test]
+    fn snapshot_size_cap_defaults_to_transport_limit_and_is_configurable() {
+        assert_eq!(
+            MAX_SNAPSHOT_BYTES,
+            StorageConfig::new("/data").max_snapshot_bytes
+        );
+        assert_eq!(
+            4_096,
+            StorageConfig::new("/data")
+                .with_max_snapshot_bytes(4_096)
+                .max_snapshot_bytes
         );
     }
 

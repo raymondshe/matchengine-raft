@@ -24,6 +24,11 @@ use rustc_hash::FxHashSet;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::projection::ProjectedFill as HistoryFill;
+use crate::projection::ProjectedOrder as HistoryOrder;
+use crate::projection::ProjectionDelta;
+use crate::projection::ProjectionEntry;
+use crate::projection::ProjectionSnapshot;
 use crate::types::AccountView;
 use crate::types::AssetId;
 use crate::types::BRIDGE_REF_NAMESPACE;
@@ -648,6 +653,35 @@ pub struct PerpState {
     mark_epoch: u64,
     outbox_seq: u64,
     seq: u64,
+    /// Whether apply captures per-command history projection deltas.
+    projection_enabled: bool,
+    /// History keys touched by the current command.
+    projection_touched: Option<ProjectionTouched>,
+    /// Entries produced by the latest apply call(s), drained by the state
+    /// machine's projection journal.
+    pending_projection: Vec<ProjectionEntry>,
+}
+
+/// History keys captured by one perp-ledger command.
+#[derive(Debug, Clone, Default)]
+struct ProjectionTouched {
+    orders: FxHashSet<OrderId>,
+    removed_orders: FxHashMap<OrderId, HistoryOrder>,
+    fills: Vec<HistoryFill>,
+    transfers: FxHashSet<TransferId>,
+    removed_transfers: FxHashMap<TransferId, BridgeTransfer>,
+}
+
+impl ProjectionTouched {
+    fn from_delta(delta: &ProjectionDelta) -> Self {
+        Self {
+            orders: delta.orders.iter().map(|(id, _)| *id).collect(),
+            removed_orders: FxHashMap::default(),
+            fills: Vec::new(),
+            transfers: delta.transfers.iter().map(|(id, _)| *id).collect(),
+            removed_transfers: FxHashMap::default(),
+        }
+    }
 }
 
 /// The subset of an order an in-page `ApplyPerpEvents` validation pass needs
@@ -994,6 +1028,168 @@ struct PlacementUndo {
 }
 
 impl PerpState {
+    /// Enables history projection delta capture for subsequent `apply` calls.
+    pub fn enable_projection_journal(&mut self) {
+        self.projection_enabled = true;
+    }
+
+    /// Drains projection entries produced since the last drain.
+    pub fn take_projection_entries(&mut self) -> Vec<ProjectionEntry> {
+        std::mem::take(&mut self.pending_projection)
+    }
+
+    fn projected_order(&self, intent: &OrderIntent) -> HistoryOrder {
+        let target = self
+            .instruments
+            .get(&intent.instrument)
+            .map_or(intent.instrument as TargetId, |spec| spec.target);
+        HistoryOrder {
+            intent: *intent,
+            client_order_id: self.client_order_ids.get(&intent.id).cloned(),
+            target,
+        }
+    }
+
+    /// Complete retained history rows at the current sequence.
+    pub fn projection_snapshot(&self) -> ProjectionSnapshot {
+        let mut snapshot = self.projection_snapshot_unsorted();
+        snapshot.sort();
+        snapshot
+    }
+
+    pub fn projection_snapshot_unsorted(&self) -> ProjectionSnapshot {
+        let orders: Vec<_> = self
+            .orders
+            .values()
+            .map(|intent| (intent.id, self.projected_order(intent)))
+            .collect();
+        let transfers: Vec<_> = self
+            .bridge_transfers
+            .iter()
+            .map(|(id, transfer)| (*id, transfer.clone()))
+            .collect();
+        ProjectionSnapshot {
+            seq: self.seq,
+            orders,
+            transfers,
+        }
+    }
+
+    fn touch_order(&mut self, order_id: OrderId) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.orders.insert(order_id);
+        }
+    }
+
+    fn touch_transfer(&mut self, transfer_id: TransferId) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.transfers.insert(transfer_id);
+        }
+    }
+
+    fn record_projected_fill(&mut self, fill: HistoryFill) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.fills.push(fill);
+        }
+    }
+
+    fn projection_delta(&self, touched: ProjectionTouched) -> ProjectionDelta {
+        let mut orders = Vec::with_capacity(touched.orders.len());
+        for order_id in &touched.orders {
+            if let Some(intent) = self.orders.get(order_id) {
+                orders.push((*order_id, self.projected_order(intent)));
+            } else if let Some(previous) = touched.removed_orders.get(order_id) {
+                orders.push((*order_id, previous.clone()));
+            }
+        }
+        let mut transfers = Vec::with_capacity(touched.transfers.len());
+        for transfer_id in &touched.transfers {
+            if let Some(transfer) = self.bridge_transfers.get(transfer_id) {
+                transfers.push((*transfer_id, transfer.clone()));
+            } else if let Some(previous) = touched.removed_transfers.get(transfer_id) {
+                transfers.push((*transfer_id, previous.clone()));
+            }
+        }
+        let mut delta = ProjectionDelta {
+            orders,
+            fills: touched.fills,
+            transfers,
+        };
+        delta.sort();
+        delta
+    }
+
+    fn record_projection_entry(
+        &mut self,
+        command: &PerpCommand,
+        response: &PerpResponse,
+        touched: ProjectionTouched,
+    ) {
+        let delta = self.projection_delta(touched);
+        let mut command_payload = Vec::new();
+        let _ = crate::wire::encode_command(command, &mut command_payload);
+        let mut response_payload = Vec::new();
+        let _ = crate::wire::encode_response(response, &mut response_payload);
+        self.pending_projection.push(ProjectionEntry {
+            seq: response.seq,
+            entry_no: 0,
+            ok: !matches!(response.outcome, PerpOutcome::Rejected { .. }),
+            command_payload,
+            response_payload,
+            delta,
+        });
+    }
+
+    /// Rewrites projection entries emitted before a placement-batch rollback:
+    /// restored/removed orders no longer produce history rows.
+    fn reconcile_rolled_back_projection(&mut self, start: usize) {
+        let mut entries = std::mem::take(&mut self.pending_projection);
+        let rolled_back: Vec<ProjectionEntry> = entries.drain(start..).collect();
+        for mut entry in rolled_back {
+            entry.delta = self.projection_delta(ProjectionTouched::from_delta(&entry.delta));
+            entries.push(entry);
+        }
+        self.pending_projection = entries;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn projected_fill_from_order(
+        &self,
+        target: TargetId,
+        engine_id: u64,
+        event_id: EventId,
+        order: &OrderIntent,
+        order_sequence: u64,
+        is_maker: bool,
+        price: Fixed,
+        volume: Fixed,
+        notional: Fixed,
+        fee: Fixed,
+        fee_asset: AssetId,
+        realized_pnl: Fixed,
+        time_ms: u64,
+    ) -> HistoryFill {
+        HistoryFill {
+            target,
+            engine_id,
+            log_index: event_id.log_index,
+            ordinal: event_id.ordinal,
+            order_id: order.id,
+            order_sequence,
+            user: order.user,
+            instrument: order.instrument,
+            client_order_id: self.client_order_ids.get(&order.id).cloned(),
+            side: order.side,
+            is_maker,
+            price,
+            volume,
+            notional,
+            fee,
+            fee_asset,
+            realized_pnl,
+            time_ms,
+        }
+    }
     fn is_placement_command(command: &PerpCommand) -> bool {
         matches!(
             command,
@@ -2028,6 +2224,7 @@ impl PerpState {
     pub fn apply(&mut self, command: &PerpCommand) -> PerpResponse {
         if let PerpCommand::Batch { commands } = command {
             if !commands.is_empty() && commands.iter().all(Self::is_placement_command) {
+                let projection_start = self.pending_projection.len();
                 let mut undos = Vec::with_capacity(commands.len());
                 let mut batch = Vec::with_capacity(commands.len());
                 let mut rejected = false;
@@ -2045,6 +2242,9 @@ impl PerpState {
                 if rejected {
                     for undo in undos.into_iter().rev() {
                         self.rollback_placement(undo);
+                    }
+                    if self.projection_enabled {
+                        self.reconcile_rolled_back_projection(projection_start);
                     }
                 }
                 return PerpResponse {
@@ -2070,8 +2270,12 @@ impl PerpState {
 
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        let capture = self.projection_enabled;
+        if capture {
+            self.projection_touched = Some(ProjectionTouched::default());
+        }
 
-        if let PerpCommand::ClaimOutbox {
+        let response = if let PerpCommand::ClaimOutbox {
             worker,
             now_ms,
             lease_ms,
@@ -2080,28 +2284,36 @@ impl PerpState {
         } = command
         {
             let records = self.claim_outbox(*worker, *now_ms, *lease_ms, *limit as usize, targets);
-            return PerpResponse {
+            PerpResponse {
                 seq,
                 outcome: PerpOutcome::OutboxClaimed,
                 records,
                 batch: Vec::new(),
-            };
+            }
+        } else {
+            match self.apply_inner(command, seq) {
+                Ok(outcome) => PerpResponse {
+                    seq,
+                    outcome,
+                    records: Vec::new(),
+                    batch: Vec::new(),
+                },
+                Err(code) => PerpResponse {
+                    seq,
+                    outcome: PerpOutcome::Rejected { code },
+                    records: Vec::new(),
+                    batch: Vec::new(),
+                },
+            }
+        };
+        if capture {
+            let mut touched = self.projection_touched.take().unwrap_or_default();
+            if matches!(response.outcome, PerpOutcome::Rejected { .. }) {
+                touched.fills.clear();
+            }
+            self.record_projection_entry(command, &response, touched);
         }
-
-        match self.apply_inner(command, seq) {
-            Ok(outcome) => PerpResponse {
-                seq,
-                outcome,
-                records: Vec::new(),
-                batch: Vec::new(),
-            },
-            Err(code) => PerpResponse {
-                seq,
-                outcome: PerpOutcome::Rejected { code },
-                records: Vec::new(),
-                batch: Vec::new(),
-            },
-        }
+        response
     }
 
     fn apply_inner(
@@ -2519,6 +2731,7 @@ impl PerpState {
             .or_default()
             .insert((now_ms, transfer_id));
         self.bridge_transfers.insert(transfer_id, transfer);
+        self.touch_transfer(transfer_id);
         Ok(PerpOutcome::BridgeTransfer {
             transfer_id,
             direction,
@@ -2557,6 +2770,7 @@ impl PerpState {
             transfer.updated_seq = seq;
             (transfer.created_ms, transfer.direction, to.is_terminal())
         };
+        self.touch_transfer(transfer_id);
         if terminal {
             self.bridge_pending.remove(&(created_ms, transfer_id));
             self.record_terminal_bridge_transfer(transfer_id);
@@ -2598,6 +2812,7 @@ impl PerpState {
             transfer.state = BridgeState::Failed;
             (transfer.created_ms, transfer.direction)
         };
+        self.touch_transfer(transfer_id);
         self.bridge_pending.remove(&(created_ms, transfer_id));
         self.record_terminal_bridge_transfer(transfer_id);
         Ok(PerpOutcome::BridgeTransfer {
@@ -2688,6 +2903,7 @@ impl PerpState {
                 return Err(PerpErrorCode::DuplicateClientKey);
             }
             if let Some(raw) = client_order_id.filter(|raw| !raw.is_empty()) {
+                self.touch_order(existing_id);
                 match self.client_order_ids.get(&existing_id) {
                     Some(stored) if stored != raw => {
                         return Err(PerpErrorCode::DuplicateClientKey);
@@ -3370,22 +3586,50 @@ impl PerpState {
             match posting.kind {
                 PerpEventKind::Fill => {
                     let order_id = resolved.ok_or(PerpErrorCode::UnknownSequence)?;
-                    self.apply_fill_to_order(
+                    let order = self
+                        .orders
+                        .get(&order_id)
+                        .copied()
+                        .ok_or(PerpErrorCode::UnknownOrder)?;
+                    let realized = self.apply_fill_to_order(
                         order_id,
                         posting.price,
                         posting.volume,
                         posting.fee,
                         seq,
                     )?;
+                    let quote_asset = self
+                        .instruments
+                        .get(&order.instrument)
+                        .map_or(order.hold_asset, |spec| spec.quote_asset);
+                    let fill = self.projected_fill_from_order(
+                        target,
+                        engine_id,
+                        posting.event_id,
+                        &order,
+                        posting.order_sequence,
+                        matches!(posting.role, crate::types::PostingRole::Maker),
+                        posting.price,
+                        posting.volume,
+                        posting.notional,
+                        posting.fee,
+                        quote_asset,
+                        realized,
+                        order.engine_order.timestamp,
+                    );
+                    self.record_projected_fill(fill);
                 }
                 PerpEventKind::Rested => {
                     if let Some(order_id) = resolved
-                        && let Some(order) = self.orders.get_mut(&order_id)
-                        && !order.state.is_terminal()
-                        && order.filled_volume == Fixed::ZERO
+                        && self.orders.get(&order_id).is_some_and(|order| {
+                            !order.state.is_terminal() && order.filled_volume == Fixed::ZERO
+                        })
                     {
-                        order.state = OrderState::Open;
-                        order.updated_seq = seq;
+                        self.touch_order(order_id);
+                        if let Some(order) = self.orders.get_mut(&order_id) {
+                            order.state = OrderState::Open;
+                            order.updated_seq = seq;
+                        }
                     }
                 }
                 PerpEventKind::Cancelled | PerpEventKind::Expired => {
@@ -3417,6 +3661,7 @@ impl PerpState {
                         // no postings, but it must retire a pending cancel so
                         // the outbox record cannot spin forever.
                         if order.cancel_pending {
+                            self.touch_order(order_id);
                             if let Some(current) = self.orders.get_mut(&order_id) {
                                 current.cancel_pending = false;
                                 current.updated_seq = seq;
@@ -3427,6 +3672,7 @@ impl PerpState {
                     {
                         self.terminate_order(order_id, OrderState::Rejected, seq)?;
                     } else if order.cancel_pending {
+                        self.touch_order(order_id);
                         if let Some(current) = self.orders.get_mut(&order_id) {
                             current.cancel_pending = false;
                             current.updated_seq = seq;
@@ -3507,6 +3753,7 @@ impl PerpState {
             .orders
             .get(&order_id)
             .ok_or(PerpErrorCode::UnknownOrder)?;
+        self.touch_order(order_id);
         let (user, hold_asset) = (order.user, order.hold_asset);
         if order.state.is_terminal() {
             // Cancelling an already-terminal order is idempotent. Retire a
@@ -3571,6 +3818,7 @@ impl PerpState {
             .orders
             .get(&order_id)
             .ok_or(PerpErrorCode::UnknownOrder)?;
+        self.touch_order(order_id);
         if order.state.is_terminal()
             || matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
             || order.engine_sequence.is_none()
@@ -3705,6 +3953,7 @@ impl PerpState {
             .orders
             .get(&order_id)
             .ok_or(PerpErrorCode::UnknownOrder)?;
+        self.touch_order(order_id);
         let old_open = order.open_volume();
         let update_reservation = order.reduce_only && !order.state.is_terminal();
         let instrument = order.instrument;
@@ -3774,6 +4023,7 @@ impl PerpState {
         let Some(order) = self.orders.get(&order_id).copied() else {
             return Ok(());
         };
+        self.touch_order(order_id);
         if let Some(pending) = order.pending_amend {
             if pending.delta_hold > Fixed::ZERO {
                 let remaining = self
@@ -3797,6 +4047,7 @@ impl PerpState {
             .orders
             .get(&order_id)
             .ok_or(PerpErrorCode::UnknownOrder)?;
+        self.touch_order(order_id);
         let Some(pending) = order.pending_amend else {
             self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
             let view = self.account_view(order.user, order.hold_asset);
@@ -3838,6 +4089,7 @@ impl PerpState {
         cell: u32,
         seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
+        self.touch_order(order_id);
         let instrument = self
             .orders
             .get(&order_id)
@@ -3943,6 +4195,7 @@ impl PerpState {
             .get(&order_id)
             .copied()
             .ok_or(PerpErrorCode::UnknownOrder)?;
+        self.touch_order(order_id);
         if order.state.is_terminal() {
             return Err(PerpErrorCode::InvalidOrder);
         }
@@ -4012,6 +4265,7 @@ impl PerpState {
         price: Fixed,
         open_volume: Fixed,
     ) -> Result<(), PerpErrorCode> {
+        self.touch_order(order_id);
         let (filled_raw, pending_hold) = {
             let order = self
                 .orders
@@ -4092,29 +4346,79 @@ impl PerpState {
                     let maker = self
                         .resolve_sequence(target, maker_sequence)
                         .ok_or(PerpErrorCode::UnknownSequence)?;
-                    self.apply_fill_to_order(
+                    let taker_order = self
+                        .orders
+                        .get(&taker)
+                        .copied()
+                        .ok_or(PerpErrorCode::UnknownOrder)?;
+                    let maker_order = self
+                        .orders
+                        .get(&maker)
+                        .copied()
+                        .ok_or(PerpErrorCode::UnknownOrder)?;
+                    let taker_realized = self.apply_fill_to_order(
                         taker,
                         event.price,
                         event.volume,
                         event.taker_fee,
                         seq,
                     )?;
-                    self.apply_fill_to_order(
+                    let maker_realized = self.apply_fill_to_order(
                         maker,
                         event.price,
                         event.volume,
                         event.maker_fee,
                         seq,
                     )?;
+                    let quote_asset = self
+                        .instruments
+                        .get(&taker_order.instrument)
+                        .map_or(taker_order.hold_asset, |spec| spec.quote_asset);
+                    let time_ms = taker_order.engine_order.timestamp;
+                    let taker_fill = self.projected_fill_from_order(
+                        target,
+                        _engine_id,
+                        event.event_id,
+                        &taker_order,
+                        event.order_sequence,
+                        false,
+                        event.price,
+                        event.volume,
+                        event.notional,
+                        event.taker_fee,
+                        quote_asset,
+                        taker_realized,
+                        time_ms,
+                    );
+                    let maker_fill = self.projected_fill_from_order(
+                        target,
+                        _engine_id,
+                        event.event_id,
+                        &maker_order,
+                        maker_sequence,
+                        true,
+                        event.price,
+                        event.volume,
+                        event.notional,
+                        event.maker_fee,
+                        quote_asset,
+                        maker_realized,
+                        time_ms,
+                    );
+                    self.record_projected_fill(taker_fill);
+                    self.record_projected_fill(maker_fill);
                 }
                 PerpEventKind::Rested => {
                     if let Some(order_id) = self.resolve_sequence(target, event.order_sequence)
-                        && let Some(order) = self.orders.get_mut(&order_id)
-                        && !order.state.is_terminal()
-                        && order.filled_volume == Fixed::ZERO
+                        && self.orders.get(&order_id).is_some_and(|order| {
+                            !order.state.is_terminal() && order.filled_volume == Fixed::ZERO
+                        })
                     {
-                        order.state = OrderState::Open;
-                        order.updated_seq = seq;
+                        self.touch_order(order_id);
+                        if let Some(order) = self.orders.get_mut(&order_id) {
+                            order.state = OrderState::Open;
+                            order.updated_seq = seq;
+                        }
                     }
                 }
                 PerpEventKind::Cancelled | PerpEventKind::Expired => {
@@ -4151,6 +4455,7 @@ impl PerpState {
                         // already settled has no postings, but it must retire
                         // a pending cancel so the outbox record cannot spin.
                         if order.cancel_pending {
+                            self.touch_order(order_id);
                             if let Some(current) = self.orders.get_mut(&order_id) {
                                 current.cancel_pending = false;
                                 current.updated_seq = seq;
@@ -4165,6 +4470,7 @@ impl PerpState {
                         // belongs to a refused cancel; the resting order stays
                         // open and the cancel outbox record is retired.
                         if order.cancel_pending {
+                            self.touch_order(order_id);
                             if let Some(current) = self.orders.get_mut(&order_id) {
                                 current.cancel_pending = false;
                                 current.updated_seq = seq;
@@ -4261,7 +4567,7 @@ impl PerpState {
         volume: Fixed,
         fee: Fixed,
         seq: u64,
-    ) -> Result<(), PerpErrorCode> {
+    ) -> Result<Fixed, PerpErrorCode> {
         // Validate the reduce-only position guard before touching the order:
         // a rejected fill must not consume filled volume, change the order
         // state, or decrement the reservation index.
@@ -4284,6 +4590,7 @@ impl PerpState {
         if snapshot.filled_volume + volume > snapshot.volume {
             return Err(PerpErrorCode::InvalidOrder);
         }
+        self.touch_order(order_id);
         let was_terminal = snapshot.state.is_terminal();
         let previous_state = snapshot.state;
         if was_terminal {
@@ -4574,7 +4881,7 @@ impl PerpState {
             .copied()
             .unwrap_or_else(|| Position::empty(user, instrument));
         self.refresh_adl_position(instrument, user, old, new_position);
-        Ok(())
+        Ok(realized)
     }
 
     /// Updates the per-instrument liquidation ladder only when the key
@@ -6571,6 +6878,9 @@ impl PerpState {
             mark_epoch: state.mark_epoch,
             outbox_seq: state.outbox_seq,
             seq: state.seq,
+            projection_enabled: false,
+            projection_touched: None,
+            pending_projection: Vec::new(),
         };
         // A v6 snapshot has no watermark and may retain every terminal record;
         // cap it before building the runtime indexes.
@@ -6630,13 +6940,22 @@ impl PerpState {
 
     fn insert_order(&mut self, order: OrderIntent) {
         self.order_created.insert((order.created_seq, order.id));
-        self.orders.insert(order.id, order);
+        let order_id = order.id;
+        self.orders.insert(order_id, order);
+        self.touch_order(order_id);
     }
 
     fn remove_order(&mut self, order_id: OrderId) {
         let Some(order) = self.orders.get(&order_id).copied() else {
             return;
         };
+        if self.projection_touched.is_some() {
+            let projected = self.projected_order(&order);
+            if let Some(touched) = self.projection_touched.as_mut() {
+                touched.orders.insert(order_id);
+                touched.removed_orders.insert(order_id, projected);
+            }
+        }
         self.order_created.remove(&(order.created_seq, order_id));
         for kind in [OutboxKind::Submit, OutboxKind::Cancel, OutboxKind::Amend] {
             if let Some(record) = self.outbox.remove(&(order_id, kind)) {
@@ -6762,9 +7081,16 @@ impl PerpState {
     }
 
     fn remove_bridge_transfer(&mut self, transfer_id: TransferId) {
-        let Some(transfer) = self.bridge_transfers.remove(&transfer_id) else {
+        let Some(transfer) = self.bridge_transfers.get(&transfer_id).cloned() else {
             return;
         };
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.transfers.insert(transfer_id);
+            touched
+                .removed_transfers
+                .insert(transfer_id, transfer.clone());
+        }
+        self.bridge_transfers.remove(&transfer_id);
         self.bridge_pending
             .remove(&(transfer.created_ms, transfer_id));
         self.bridge_complete

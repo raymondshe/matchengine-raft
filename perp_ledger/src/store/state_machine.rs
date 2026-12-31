@@ -1,5 +1,6 @@
 //! Raft state machine backed by the perp ledger's persistent snapshot.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::io::Read;
@@ -27,6 +28,9 @@ use tokio::sync::Mutex;
 use tokio::sync::watch;
 
 use crate::PerpTypeConfig;
+use crate::projection::ProjectionEntry;
+use crate::projection::ProjectionFeedPage;
+use crate::projection::ProjectionSnapshotChunk;
 use crate::state::CanonicalState;
 use crate::state::CanonicalStateV6;
 use crate::state::CanonicalStateV8;
@@ -66,6 +70,80 @@ const SNAPSHOT_VERSION_V7: u32 = 7;
 const SNAPSHOT_VERSION_V6: u32 = 6;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
+/// Bounded in-memory journal of committed projection entries. Entries older
+/// than the floor are no longer available; a lagging projector receives a
+/// full snapshot instead.
+const PROJECTION_JOURNAL_MAX_ENTRIES: usize = 4096;
+const PROJECTION_JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Soft response budget for one `ProjectionFeed` entry page. The perp gRPC
+/// limit is 64 MiB; one oversized entry is still returned alone.
+const PROJECTION_PAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PROJECTION_SNAPSHOT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+struct ProjectionJournal {
+    floor_seq: u64,
+    entries: VecDeque<ProjectionEntry>,
+    bytes: usize,
+}
+
+impl ProjectionJournal {
+    fn new(seq: u64) -> Self {
+        Self {
+            floor_seq: seq,
+            entries: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn reset(&mut self, seq: u64) {
+        self.floor_seq = seq;
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn entry_size(entry: &ProjectionEntry) -> usize {
+        entry.command_payload.len()
+            + entry.response_payload.len()
+            + entry.delta.orders.len() * 1024
+            + entry.delta.fills.len() * 512
+            + entry.delta.transfers.len() * 384
+            + 128
+    }
+
+    fn push(&mut self, entry: ProjectionEntry) {
+        self.bytes = self.bytes.saturating_add(Self::entry_size(&entry));
+        self.entries.push_back(entry);
+        while self.entries.len() > 1
+            && (self.entries.len() > PROJECTION_JOURNAL_MAX_ENTRIES
+                || self.bytes > PROJECTION_JOURNAL_MAX_BYTES)
+        {
+            if let Some(dropped) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(Self::entry_size(&dropped));
+                self.floor_seq = self.floor_seq.max(dropped.seq);
+            }
+        }
+    }
+
+    fn after(&self, after_seq: u64, limit: usize, max_bytes: usize) -> Vec<ProjectionEntry> {
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.seq > after_seq)
+            .take(limit)
+        {
+            let size = Self::entry_size(entry);
+            if !page.is_empty() && bytes.saturating_add(size) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            page.push(entry.clone());
+        }
+        page
+    }
+}
+
 #[derive(Debug)]
 pub struct StoredSnapshot {
     pub meta: SnapshotMetaOf<PerpTypeConfig>,
@@ -73,10 +151,18 @@ pub struct StoredSnapshot {
 }
 
 struct Inner {
-    state: PerpState,
+    /// Shared with snapshot capture; the next apply does the copy-on-write.
+    state: Arc<PerpState>,
     last_applied_log: Option<LogIdOf<PerpTypeConfig>>,
     last_membership: StoredMembershipOf<PerpTypeConfig>,
     current_snapshot: Option<StoredSnapshot>,
+    projection_journal: ProjectionJournal,
+    projection_snapshot_cache: Option<ProjectionSnapshotCache>,
+}
+
+struct ProjectionSnapshotCache {
+    seq: u64,
+    bytes: Arc<[u8]>,
 }
 
 /// Replicated perp ledger state machine. Cloning shares the same state and is
@@ -134,23 +220,27 @@ impl PerpStateMachine {
         state
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut state = state;
+        state.enable_projection_journal();
         let seq = state.seq();
         let (state_watch, _) = watch::channel(seq);
 
         Ok(Self {
             dir,
             inner: Arc::new(Mutex::new(Inner {
-                state,
+                state: Arc::new(state),
                 last_applied_log,
                 last_membership,
                 current_snapshot,
+                projection_journal: ProjectionJournal::new(seq),
+                projection_snapshot_cache: None,
             })),
             state_watch,
         })
     }
 
     pub async fn state(&self) -> PerpState {
-        self.inner.lock().await.state.clone()
+        self.inner.lock().await.state.as_ref().clone()
     }
 
     pub async fn seq(&self) -> u64 {
@@ -159,6 +249,95 @@ impl PerpStateMachine {
 
     pub fn subscribe_state(&self) -> watch::Receiver<u64> {
         self.state_watch.subscribe()
+    }
+
+    /// Returns committed projection entries after `after_seq`, or a full
+    /// snapshot when the caller is outside the bounded journal window.
+    pub async fn projection_feed(&self, after_seq: u64, limit: usize) -> ProjectionFeedPage {
+        let inner = self.inner.lock().await;
+        let head_seq = inner.state.seq();
+        let floor_seq = inner.projection_journal.floor_seq;
+        if after_seq > head_seq || after_seq < floor_seq {
+            return ProjectionFeedPage {
+                after_seq,
+                head_seq,
+                floor_seq,
+                entries: Vec::new(),
+                snapshot: Some(inner.state.projection_snapshot()),
+            };
+        }
+        let entries = inner.projection_journal.after(
+            after_seq,
+            limit.clamp(1, 4096),
+            PROJECTION_PAGE_MAX_BYTES,
+        );
+        ProjectionFeedPage {
+            after_seq,
+            head_seq,
+            floor_seq,
+            entries,
+            snapshot: None,
+        }
+    }
+
+    /// Entries-only variant used by the gRPC path; when the caller is outside
+    /// the journal it returns an empty page with `needs_snapshot() == true`.
+    pub async fn projection_feed_tail(&self, after_seq: u64, limit: usize) -> ProjectionFeedPage {
+        let inner = self.inner.lock().await;
+        let head_seq = inner.state.seq();
+        let floor_seq = inner.projection_journal.floor_seq;
+        let entries = if after_seq > head_seq || after_seq < floor_seq {
+            Vec::new()
+        } else {
+            inner.projection_journal.after(
+                after_seq,
+                limit.clamp(1, 4096),
+                PROJECTION_PAGE_MAX_BYTES,
+            )
+        };
+        ProjectionFeedPage {
+            after_seq,
+            head_seq,
+            floor_seq,
+            entries,
+            snapshot: None,
+        }
+    }
+
+    pub async fn projection_snapshot_chunk(
+        &self,
+        snapshot_seq: u64,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<ProjectionSnapshotChunk, String> {
+        let max_bytes = max_bytes.clamp(1, PROJECTION_SNAPSHOT_CHUNK_BYTES);
+        let inner = self.inner.lock().await;
+        let floor_seq = inner.projection_journal.floor_seq;
+        if let Some(cache) = inner.projection_snapshot_cache.as_ref()
+            && cache.seq >= floor_seq
+            && snapshot_seq != 0
+            && cache.seq == snapshot_seq
+            && offset < cache.bytes.len() as u64
+        {
+            return projection_chunk(cache.seq, &cache.bytes, offset, max_bytes);
+        }
+        let state = Arc::clone(&inner.state);
+        drop(inner);
+        let (seq, bytes) = tokio::task::spawn_blocking(move || {
+            let snapshot = state.projection_snapshot();
+            let seq = snapshot.seq;
+            postcard::to_allocvec(&snapshot)
+                .map(|bytes| (seq, Arc::<[u8]>::from(bytes)))
+                .map_err(|error| format!("encode perp projection snapshot: {error}"))
+        })
+        .await
+        .map_err(|error| format!("perp projection snapshot task: {error}"))??;
+        let mut inner = self.inner.lock().await;
+        inner.projection_snapshot_cache = Some(ProjectionSnapshotCache {
+            seq,
+            bytes: Arc::clone(&bytes),
+        });
+        projection_chunk(seq, &bytes, 0, max_bytes)
     }
 
     /// Canonical logical state digest for backup/restore drills.
@@ -621,7 +800,14 @@ impl RaftStateMachine<PerpTypeConfig> for PerpStateMachine {
                 inner.last_applied_log = Some(entry.log_id);
                 let response = match &entry.payload {
                     EntryPayload::Blank => PerpResponse::none(),
-                    EntryPayload::Normal(command) => inner.state.apply(command),
+                    EntryPayload::Normal(command) => {
+                        let state = Arc::make_mut(&mut inner.state);
+                        let response = state.apply(command);
+                        for projected in state.take_projection_entries() {
+                            inner.projection_journal.push(projected);
+                        }
+                        response
+                    }
                     EntryPayload::Membership(membership) => {
                         inner.last_membership =
                             StoredMembership::new(Some(entry.log_id), membership.clone());
@@ -655,18 +841,19 @@ impl RaftStateMachine<PerpTypeConfig> for PerpStateMachine {
         let write_meta = meta.clone();
         let bytes = snapshot.to_vec();
         let (state, data) = tokio::task::spawn_blocking(move || {
-            let state = decode_snapshot::<PerpTypeConfig>(&bytes)?;
+            let mut state = decode_snapshot::<PerpTypeConfig>(&bytes)?;
             state
                 .validate()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             write_snapshot(&dir, &bytes)?;
+            state.enable_projection_journal();
             Ok::<_, io::Error>((state, Arc::<[u8]>::from(bytes)))
         })
         .await
         .map_err(|error| io::Error::other(format!("snapshot task failed: {error}")))??;
 
         let mut inner = self.inner.lock().await;
-        inner.state = state;
+        inner.state = Arc::new(state);
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         inner.current_snapshot = Some(StoredSnapshot {
@@ -674,6 +861,8 @@ impl RaftStateMachine<PerpTypeConfig> for PerpStateMachine {
             data,
         });
         let seq = inner.state.seq();
+        inner.projection_journal.reset(seq);
+        inner.projection_snapshot_cache = None;
         drop(inner);
         self.state_watch.send_if_modified(|current| {
             let changed = seq > *current;
@@ -723,6 +912,29 @@ fn decode_snapshot<C: RaftTypeConfig>(bytes: &[u8]) -> io::Result<PerpState> {
     Ok(PerpState::from_canonical(CanonicalState::from(
         payload.state,
     )))
+}
+
+fn projection_chunk(
+    seq: u64,
+    bytes: &[u8],
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ProjectionSnapshotChunk, String> {
+    let total = bytes.len() as u64;
+    if offset >= total {
+        return Err(format!(
+            "perp projection snapshot offset {offset} is past the {total} byte image"
+        ));
+    }
+    let start = offset as usize;
+    let end = start.saturating_add(max_bytes).min(bytes.len());
+    Ok(ProjectionSnapshotChunk {
+        seq,
+        offset,
+        next_offset: (end < bytes.len()).then_some(end as u64),
+        total_len: total,
+        data: bytes[start..end].to_vec(),
+    })
 }
 
 fn write_snapshot(dir: &Path, body: &[u8]) -> io::Result<()> {
@@ -1327,5 +1539,141 @@ mod tests {
         assert_eq!(loaded.available(7, 2), state.available(7, 2));
         assert_eq!(loaded.canonical().terminal_watermark, 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test]
+    async fn projection_feed_tails_entries_and_resyncs_from_a_snapshot() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-perp-projection-feed-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut machine = PerpStateMachine::open(&dir).unwrap();
+        {
+            let mut inner = machine.inner.lock().await;
+            let state = Arc::make_mut(&mut inner.state);
+            assert!(state.apply(&PerpCommand::Noop).is_ok());
+            for entry in state.take_projection_entries() {
+                inner.projection_journal.push(entry);
+            }
+        }
+        let page = machine.projection_feed(0, 10).await;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].seq, 1);
+        assert!(page.entries[0].delta.is_empty());
+        assert_eq!(page.head_seq, 1);
+        assert_eq!(page.floor_seq, 0);
+        assert!(machine.projection_feed(1, 10).await.is_up_to_date());
+
+        let ahead = machine.projection_feed(2, 10).await;
+        assert_eq!(ahead.snapshot.as_ref().unwrap().seq, 1);
+        assert_eq!(ahead.entries.len(), 0);
+
+        let _ = machine.build_snapshot().await.unwrap();
+        let reopened = PerpStateMachine::open(&dir).unwrap();
+        let resync = reopened.projection_feed(0, 10).await;
+        assert!(resync.entries.is_empty());
+        assert_eq!(resync.snapshot.as_ref().unwrap().seq, 1);
+        assert!(reopened.projection_feed(1, 10).await.is_up_to_date());
+        {
+            let mut inner = reopened.inner.lock().await;
+            let state = Arc::make_mut(&mut inner.state);
+            assert!(state.apply(&PerpCommand::Noop).is_ok());
+            for entry in state.take_projection_entries() {
+                inner.projection_journal.push(entry);
+            }
+        }
+        let tail = reopened.projection_feed(1, 10).await;
+        assert_eq!(tail.entries.len(), 1);
+        assert_eq!(tail.entries[0].seq, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn projection_resync_reassembles_chunked_snapshot() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-perp-projection-chunks-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut machine = PerpStateMachine::open(&dir).unwrap();
+        {
+            let mut inner = machine.inner.lock().await;
+            let state = Arc::make_mut(&mut inner.state);
+            assert!(state.apply(&PerpCommand::Noop).is_ok());
+            for entry in state.take_projection_entries() {
+                inner.projection_journal.push(entry);
+            }
+        }
+        let _ = machine.build_snapshot().await.unwrap();
+        let reopened = PerpStateMachine::open(&dir).unwrap();
+        assert!(reopened.projection_feed_tail(0, 10).await.needs_snapshot());
+        let mut seq = 0;
+        let mut offset = 0;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = reopened
+                .projection_snapshot_chunk(seq, offset, 4)
+                .await
+                .unwrap();
+            if seq == 0 || offset != chunk.offset {
+                seq = chunk.seq;
+                bytes.clear();
+            }
+            bytes.extend_from_slice(&chunk.data);
+            match chunk.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let snapshot: crate::projection::ProjectionSnapshot = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(snapshot.seq, 1);
+        let restarted = reopened
+            .projection_snapshot_chunk(seq, u64::MAX, 4)
+            .await
+            .unwrap();
+        assert_eq!(restarted.offset, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn projection_feed_journal_bounds_and_pages() {
+        let mut journal = ProjectionJournal::new(0);
+        for seq in 1..=3u64 {
+            journal.push(ProjectionEntry {
+                seq,
+                entry_no: 0,
+                ok: true,
+                command_payload: vec![seq as u8; 64],
+                response_payload: Vec::new(),
+                delta: crate::projection::ProjectionDelta::default(),
+            });
+        }
+        let single = ProjectionJournal::entry_size(&journal.entries[0]);
+        assert_eq!(
+            journal
+                .after(0, 10, single * 2)
+                .iter()
+                .map(|entry| entry.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            journal
+                .after(0, 10, 1)
+                .iter()
+                .map(|entry| entry.seq)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        journal.reset(50);
+        assert_eq!(journal.floor_seq, 50);
+        assert!(journal.entries.is_empty());
+        assert_eq!(journal.bytes, 0);
     }
 }

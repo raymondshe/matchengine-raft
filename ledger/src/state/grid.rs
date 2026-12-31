@@ -12,8 +12,16 @@ use matchengine_grid_core::types as core_types;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide as EngineOrderSide;
+use std::collections::HashMap;
+use std::ops::Bound;
 
+use super::add_fixed;
+use super::neg;
+use super::sub_fixed;
+use crate::grid::GridDecisionCandidate;
 use crate::grid::GridParams;
+use crate::grid::GridPendingAction;
+use crate::grid::GridPolicy;
 use crate::grid::GridRisk;
 use crate::grid::GridStrategyRecord;
 use crate::grid::GridTransferRecord;
@@ -22,17 +30,28 @@ use crate::grid::OBS_RANGE_EXIT;
 use crate::grid::OBS_START_TRIGGER;
 use crate::grid::OBS_STOP_LOSS;
 use crate::grid::OBS_TAKE_PROFIT;
+use crate::grid::PENDING_CHILD_MISSING;
+use crate::grid::PENDING_CLOSE;
+use crate::grid::PENDING_REPLENISHMENT;
 use crate::grid::STATUS_ACTIVE;
 use crate::grid::STATUS_ARMED;
+use crate::grid::STATUS_COMPLETED;
+use crate::grid::STATUS_PAUSED;
+use crate::grid::STATUS_STOPPED;
+use crate::grid::STATUS_STOPPING;
 use crate::grid::TRAFFIC_GRID_LADDER;
 use crate::grid::TRAFFIC_RISK;
 use crate::grid::TRANSFER_ADD;
 use crate::grid::TRANSFER_TAKE;
+use crate::grid::config_fingerprint;
 use crate::grid::core_params;
 use crate::grid::core_product;
 use crate::grid::core_rules;
+use crate::grid::decode_grid_order_id;
 use crate::grid::fence_from;
 use crate::grid::fx;
+use crate::grid::grid_hold_id;
+use crate::grid::grid_order_id;
 use crate::grid::order_side;
 use crate::grid::raw;
 use crate::grid::reason_code;
@@ -41,6 +60,7 @@ use crate::grid::status_code;
 use crate::grid::status_from;
 use crate::types::AssetId;
 use crate::types::ClientKey;
+use crate::types::FillKey;
 use crate::types::HoldId;
 use crate::types::LedgerErrorCode;
 use crate::types::LedgerOutcome;
@@ -60,18 +80,44 @@ use super::Bucket;
 use super::Hold;
 use super::LedgerState;
 
-/// High namespace bit for deterministic grid child order ids.
-const GRID_ORDER_NAMESPACE: u128 = 1u128 << 120;
-const GRID_HOLD_NAMESPACE: u128 = 1u128 << 119;
 /// Bounded audit log of strategy transfers.
 const MAX_GRID_TRANSFERS: usize = 10_000;
+/// Bounded terminal-grid metadata retained per parent user. Grids with
+/// residual strategy balances are kept so funds cannot become inaccessible.
+const MAX_TERMINAL_GRIDS_PER_USER: usize = 256;
 
-fn grid_order_id(strategy_id: u64, level: u32, slice: u32) -> OrderId {
-    GRID_ORDER_NAMESPACE | ((strategy_id as u128) << 80) | ((level as u128) << 40) | (slice as u128)
+struct ReplenishmentFailure {
+    level: u32,
+    side: u8,
+    qty: i128,
+    price: i128,
 }
 
-fn grid_hold_id(strategy_id: u64, level: u32, slice: u32) -> HoldId {
-    grid_order_id(strategy_id, level, slice) ^ GRID_HOLD_NAMESPACE
+/// Stable pending-action side encoding: `1 = buy`, `0 = sell`.
+fn pending_side_code(side: OrderSide) -> u8 {
+    match side {
+        OrderSide::Buy => 1,
+        OrderSide::Sell => 0,
+    }
+}
+
+/// The replenished child is on the opposite side of the filled order.
+fn replenished_side_code(filled: OrderSide) -> u8 {
+    match filled {
+        OrderSide::Buy => 0,
+        OrderSide::Sell => 1,
+    }
+}
+
+impl ReplenishmentFailure {
+    fn from_order(order: &OrderIntent, level: u32, qty: i128, price: i128) -> Self {
+        Self {
+            level,
+            side: replenished_side_code(order.side),
+            qty,
+            price,
+        }
+    }
 }
 
 fn transfer_hash(strategy_id: u64, client_transfer_id: &str) -> u64 {
@@ -80,6 +126,42 @@ fn transfer_hash(strategy_id: u64, client_transfer_id: &str) -> u64 {
     hasher.update(client_transfer_id.as_bytes());
     let bytes = hasher.finalize();
     u64::from_le_bytes(bytes.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+fn floor_to_step(value: Fixed, step: Fixed) -> Fixed {
+    if value <= Fixed::ZERO || step.raw() <= 0 {
+        return Fixed::ZERO;
+    }
+    Fixed::from_raw((value.raw() / step.raw()) * step.raw())
+}
+
+fn is_live_grid_status(code: u8) -> bool {
+    matches!(
+        code,
+        STATUS_ARMED | STATUS_ACTIVE | STATUS_PAUSED | STATUS_STOPPING
+    )
+}
+
+fn is_halt_reason(code: u8) -> bool {
+    code == reason_code(core_types::StopReason::RiskReplenishBlocked)
+        || code == reason_code(core_types::StopReason::OrderLimitBacklog)
+        || code == reason_code(core_types::StopReason::ChildMissing)
+        || code == reason_code(core_types::StopReason::MarketHours)
+}
+
+fn grid_price_bucket(price: i128, tick: i128, bucket_ticks: u32) -> i128 {
+    let width = tick.saturating_mul(i128::from(bucket_ticks.max(1)));
+    if width <= 0 {
+        0
+    } else {
+        price.div_euclid(width)
+    }
+}
+
+fn grid_trigger_bucket(record: &GridStrategyRecord, bucket_ticks: u32) -> Option<i128> {
+    record
+        .trigger
+        .map(|trigger| grid_price_bucket(trigger.price, record.params.price_tick, bucket_ticks))
 }
 
 fn core_error(error: core_types::GridError) -> LedgerErrorCode {
@@ -184,18 +266,49 @@ impl LedgerState {
         let mut levels = Vec::new();
         if let Some(reference) = record.reference {
             let prices = core::levels::build_levels(&params, &rules).map_err(core_error)?;
-            for price in prices {
+            // Build the per-level child counts with one pass over the order
+            // map. The previous implementation scanned every order once per
+            // level, making a fill O(levels * retained_orders).
+            let working_by_level = self.grid_level_working_child_counts(record.strategy_id);
+            for (index, price) in prices.into_iter().enumerate() {
                 let side = core::levels::initial_side(price, fx(reference))
                     .ok_or(LedgerErrorCode::GridInvalid)?;
+                let dormant = record.dormant_levels.contains(&(index as u32));
+                let working_children = if dormant {
+                    0
+                } else {
+                    working_by_level.get(&(index as u32)).copied().unwrap_or(0)
+                };
                 levels.push(core_types::Level {
                     price,
                     side,
-                    state: core_types::LevelState::Working,
+                    state: if dormant {
+                        core_types::LevelState::Dormant
+                    } else {
+                        core_types::LevelState::Working
+                    },
                     filled_qty: CoreFixed::ZERO,
-                    working_children: 0,
+                    working_children,
                 });
             }
         }
+        let pending_actions = record
+            .pending_action
+            .map(|action| {
+                vec![core_types::PendingAction {
+                    key: action.key,
+                    kind: match action.kind {
+                        PENDING_CHILD_MISSING => core_types::PendingKind::ChildMissing,
+                        PENDING_CLOSE => core_types::PendingKind::Close,
+                        1 => core_types::PendingKind::Activation,
+                        _ => core_types::PendingKind::Replenishment,
+                    },
+                    reason: reason_from(action.reason)
+                        .unwrap_or(core_types::StopReason::RiskReplenishBlocked),
+                    revision: action.revision,
+                }]
+            })
+            .unwrap_or_default();
         Ok(core_types::GridState {
             strategy_id: core_types::StrategyId(record.strategy_id),
             semantics_version: record.semantics_version,
@@ -206,15 +319,59 @@ impl LedgerState {
             stop_reason: record.stop_reason.and_then(reason_from),
             revision: record.revision,
             levels,
-            filled_qty: CoreFixed::ZERO,
-            cancelled_qty: CoreFixed::ZERO,
+            filled_qty: fx(record.filled_qty),
+            cancelled_qty: fx(record.cancelled_qty),
             last_fill_seq: record.last_fill_seq,
             seen_fills: Vec::new(),
-            pending_actions: Vec::new(),
+            pending_actions,
             decision_watermark: record.decision_watermark,
             next_slice: record.next_slice,
             reference: record.reference.map(fx),
         })
+    }
+
+    fn grid_level_working_child_counts(&self, strategy_id: u64) -> HashMap<u32, u32> {
+        let mut counts = HashMap::new();
+        for (id, order) in &self.orders {
+            if order.state.is_terminal()
+                || self.strategy_holds.get(&order.hold_id) != Some(&strategy_id)
+            {
+                continue;
+            }
+            if let Some((_, level, _)) = decode_grid_order_id(*id) {
+                *counts.entry(level).or_insert(0u32) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Whether an order belongs to a grid strategy child.
+    pub(crate) fn is_grid_child(&self, order: &OrderIntent) -> bool {
+        self.strategy_holds.contains_key(&order.hold_id)
+    }
+
+    pub(crate) fn grid_strategy_for_order(&self, order: &OrderIntent) -> Option<u64> {
+        self.strategy_holds.get(&order.hold_id).copied()
+    }
+
+    fn grid_working_children_for_user(&self, user: UserId) -> u32 {
+        self.grid_by_user
+            .get(&user)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| self.grid_strategies.get(id))
+                    .map(|record| record.working_children)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    fn grid_working_children_for_target(&self, target: TargetId) -> u32 {
+        self.grid_strategies
+            .values()
+            .filter(|record| record.target == target)
+            .map(|record| record.working_children)
+            .sum()
     }
 
     /// Read-only projection of one user's grids plus the replicated policy.
@@ -265,6 +422,12 @@ impl LedgerState {
                 last_fill_seq: record.last_fill_seq,
                 working_children: record.working_children,
                 next_slice: record.next_slice,
+                filled_qty: record.filled_qty,
+                cancelled_qty: record.cancelled_qty,
+                dormant_levels: record.dormant_levels.clone(),
+                pending_action: record.pending_action,
+                last_decision_id: record.last_decision_id,
+                config_fingerprint: record.config_fingerprint,
                 created_ts_ms: record.created_ts_ms,
                 updated_seq: record.updated_seq,
                 terminal_seq: record.terminal_seq,
@@ -275,6 +438,87 @@ impl LedgerState {
             policy: self.grid_policy.clone(),
             grids,
         }
+    }
+
+    /// Chronological parent↔strategy transfer audit rows for one owned grid.
+    pub(crate) fn grid_transfers_for(
+        &self,
+        user: UserId,
+        strategy_id: u64,
+    ) -> Vec<crate::grid::GridTransferRecord> {
+        let mut rows: Vec<_> = self
+            .grid_transfers
+            .iter()
+            .filter(|row| row.owner_user_id == user && row.strategy_id == strategy_id)
+            .copied()
+            .collect();
+        rows.sort_unstable_by_key(|row| (row.seq, row.client_transfer_id_hash));
+        rows
+    }
+
+    /// Drops the oldest empty terminal grids beyond the per-user audit cap.
+    /// A grid with live children, a pending action, or any residual strategy
+    /// balance is retained until it is drained and its funds returned.
+    fn prune_terminal_grids_for_user(&mut self, user: UserId) {
+        self.prune_terminal_grids_for_user_to(user, MAX_TERMINAL_GRIDS_PER_USER);
+    }
+
+    fn prune_terminal_grids_for_user_to(&mut self, user: UserId, limit: usize) {
+        let Some(ids) = self.grid_by_user.get(&user).cloned() else {
+            return;
+        };
+        let mut terminal: Vec<(u64, u64)> = ids
+            .iter()
+            .filter_map(|strategy_id| {
+                let record = self.grid_strategies.get(strategy_id)?;
+                let status = status_from(record.status)?;
+                if !status.is_terminal() || record.pending_action.is_some() {
+                    return None;
+                }
+                if record.working_children > 0 {
+                    return None;
+                }
+                Some((
+                    record.terminal_seq.unwrap_or(record.updated_seq),
+                    record.strategy_id,
+                ))
+            })
+            .collect();
+        if terminal.len() <= limit {
+            return;
+        }
+        terminal.sort_unstable();
+        let remove = terminal.len() - limit;
+        for (_, strategy_id) in terminal.into_iter().take(remove) {
+            let Some(record) = self.grid_strategies.get(&strategy_id).cloned() else {
+                continue;
+            };
+            if self.grid_has_residual_funds(&record) {
+                continue;
+            }
+            self.grid_strategies.remove(&strategy_id);
+            self.grid_symbol_ids.remove(&strategy_id);
+            self.grid_by_client.retain(|_, id| *id != strategy_id);
+            if let Some(ids) = self.grid_by_user.get_mut(&user) {
+                ids.retain(|id| *id != strategy_id);
+            }
+        }
+    }
+
+    fn grid_has_residual_funds(&self, record: &GridStrategyRecord) -> bool {
+        let mut assets = vec![
+            record.params.base_asset,
+            record.params.quote_asset,
+            record.params.margin_asset,
+        ];
+        assets.sort_unstable();
+        assets.dedup();
+        assets.iter().any(|asset| {
+            [Bucket::Available, Bucket::Held].into_iter().any(|bucket| {
+                self.strategy_balance(record.owner_user_id, record.strategy_id, *asset, bucket)
+                    != Fixed::ZERO
+            })
+        })
     }
 
     fn grid_strategy_snapshot(&self, record: &GridStrategyRecord) -> core_types::StrategySnapshot {
@@ -312,34 +556,56 @@ impl LedgerState {
     }
 
     /// Applies `grid-core` transfer effects as atomic parent↔strategy postings.
+    /// Validates the aggregate per asset before moving anything so a failure
+    /// cannot leave the parent/strategy half-transferred.
     fn apply_grid_transfers(
         &mut self,
         effects: &[core_types::Effect],
         user: UserId,
         strategy_id: u64,
     ) -> Result<(), LedgerErrorCode> {
+        let mut from_owner: Vec<(AssetId, Fixed)> = Vec::new();
+        let mut to_owner: Vec<(AssetId, Fixed)> = Vec::new();
         for effect in effects {
             match effect {
                 core_types::Effect::TransferFromOwner { asset, amount, .. } => {
                     let asset: AssetId = asset.0 as u32;
                     let amount = Fixed::from_raw(raw(*amount));
-                    if self.available(user, asset) < amount {
-                        return Err(LedgerErrorCode::InsufficientFunds);
+                    if let Some(existing) = from_owner.iter_mut().find(|(a, _)| *a == asset) {
+                        existing.1 = add_fixed(existing.1, amount)?;
+                    } else {
+                        from_owner.push((asset, amount));
                     }
-                    self.post(AccountOwner::User(user), asset, Bucket::Available, -amount)?;
-                    self.post_strategy(user, strategy_id, asset, Bucket::Available, amount)?;
                 }
                 core_types::Effect::TransferToOwner { asset, amount, .. } => {
                     let asset: AssetId = asset.0 as u32;
                     let amount = Fixed::from_raw(raw(*amount));
-                    if self.strategy_available(user, strategy_id, asset) < amount {
-                        return Err(LedgerErrorCode::InsufficientFunds);
+                    if let Some(existing) = to_owner.iter_mut().find(|(a, _)| *a == asset) {
+                        existing.1 = add_fixed(existing.1, amount)?;
+                    } else {
+                        to_owner.push((asset, amount));
                     }
-                    self.post_strategy(user, strategy_id, asset, Bucket::Available, -amount)?;
-                    self.post(AccountOwner::User(user), asset, Bucket::Available, amount)?;
                 }
                 _ => {}
             }
+        }
+        for (asset, amount) in &from_owner {
+            if self.available(user, *asset) < *amount {
+                return Err(LedgerErrorCode::InsufficientFunds);
+            }
+        }
+        for (asset, amount) in &to_owner {
+            if self.strategy_available(user, strategy_id, *asset) < *amount {
+                return Err(LedgerErrorCode::InsufficientFunds);
+            }
+        }
+        for (asset, amount) in from_owner {
+            self.post(AccountOwner::User(user), asset, Bucket::Available, -amount)?;
+            self.post_strategy(user, strategy_id, asset, Bucket::Available, amount)?;
+        }
+        for (asset, amount) in to_owner {
+            self.post_strategy(user, strategy_id, asset, Bucket::Available, -amount)?;
+            self.post(AccountOwner::User(user), asset, Bucket::Available, amount)?;
         }
         Ok(())
     }
@@ -355,13 +621,34 @@ impl LedgerState {
         qty: CoreFixed,
         price: CoreFixed,
         seq: u64,
-    ) -> Result<(), LedgerErrorCode> {
+    ) -> Result<bool, LedgerErrorCode> {
+        if !self.grid_policy.entries_enabled {
+            return Err(LedgerErrorCode::GridDisabled);
+        }
+        if status_from(record.status).is_none_or(|status| status.is_fenced()) {
+            return Err(LedgerErrorCode::GridState);
+        }
+        if record.dormant_levels.contains(&level) {
+            return Err(LedgerErrorCode::GridState);
+        }
         let user = record.owner_user_id;
         let strategy_id = record.strategy_id;
         let order_id = grid_order_id(strategy_id, level, slice);
         let hold_id = grid_hold_id(strategy_id, level, slice);
         if self.orders.contains_key(&order_id) || self.holds.contains_key(&hold_id) {
-            return Ok(()); // deterministic idempotency
+            return Ok(false); // deterministic idempotency
+        }
+        if record.working_children >= self.grid_policy.max_children_per_grid {
+            return Err(LedgerErrorCode::GridLimit);
+        }
+        if self.grid_working_children_for_user(user) >= self.grid_policy.max_grid_children_per_user
+        {
+            return Err(LedgerErrorCode::GridLimit);
+        }
+        if self.grid_working_children_for_target(record.target)
+            >= self.grid_policy.max_grid_children_per_symbol
+        {
+            return Err(LedgerErrorCode::GridCrowding);
         }
         let side = order_side(side);
         let price = Fixed::from_raw(raw(price));
@@ -399,6 +686,7 @@ impl LedgerState {
                 order_id: Some(order_id),
             },
         );
+        self.journal_strategy_hold(hold_id);
         self.strategy_holds.insert(hold_id, strategy_id);
         let engine_side = match side {
             OrderSide::Buy => EngineOrderSide::Buy,
@@ -437,6 +725,7 @@ impl LedgerState {
         };
         self.journal_order(order_id);
         self.orders.insert(order_id, intent);
+        self.journal_client_order((user, record.target, order_id as ClientKey));
         self.client_orders
             .insert((user, record.target, order_id as ClientKey), order_id);
         let outbox_key = (order_id, OutboxKind::Submit);
@@ -453,15 +742,108 @@ impl LedgerState {
         );
         self.outbox_traffic_class
             .insert(outbox_key, TRAFFIC_GRID_LADDER);
-        Ok(())
+        Ok(true)
+    }
+
+    /// Pre-validates all child effects for a grid so activation/resume either
+    /// creates every child or none.
+    fn preflight_grid_children(
+        &self,
+        effects: &[core_types::Effect],
+        record: &GridStrategyRecord,
+    ) -> Result<u32, LedgerErrorCode> {
+        let mut requested = 0u32;
+        let mut holds: Vec<(AssetId, Fixed)> = Vec::new();
+        let mut incoming: Vec<(AssetId, Fixed)> = Vec::new();
+        for effect in effects {
+            if let core_types::Effect::TransferFromOwner { asset, amount, .. } = effect {
+                let asset: AssetId = asset.0 as u32;
+                let amount = Fixed::from_raw(raw(*amount));
+                if let Some(existing) = incoming.iter_mut().find(|(a, _)| *a == asset) {
+                    existing.1 = add_fixed(existing.1, amount)?;
+                } else {
+                    incoming.push((asset, amount));
+                }
+                continue;
+            }
+            let core_types::Effect::OpenChild {
+                level,
+                side,
+                qty,
+                price,
+                ..
+            } = effect
+            else {
+                continue;
+            };
+            if record.dormant_levels.contains(level) {
+                continue;
+            }
+            requested = requested.saturating_add(1);
+            let side = order_side(*side);
+            let price = Fixed::from_raw(raw(*price));
+            let volume = Fixed::from_raw(raw(*qty));
+            let asset = match side {
+                OrderSide::Buy => record.params.quote_asset,
+                OrderSide::Sell => record.params.base_asset,
+            };
+            let amount = match side {
+                OrderSide::Buy => {
+                    Fixed::notional(price, volume).ok_or(LedgerErrorCode::InvalidAmount)?
+                }
+                OrderSide::Sell => volume,
+            };
+            if let Some(existing) = holds.iter_mut().find(|(a, _)| *a == asset) {
+                existing.1 = add_fixed(existing.1, amount)?;
+            } else {
+                holds.push((asset, amount));
+            }
+        }
+        for (asset, amount) in &incoming {
+            if self.available(record.owner_user_id, *asset) < *amount {
+                return Err(LedgerErrorCode::InsufficientFunds);
+            }
+        }
+        if requested == 0 {
+            return Ok(0);
+        }
+        if !self.grid_policy.entries_enabled {
+            return Err(LedgerErrorCode::GridDisabled);
+        }
+        if record.working_children + requested > self.grid_policy.max_children_per_grid {
+            return Err(LedgerErrorCode::GridLimit);
+        }
+        if self.grid_working_children_for_user(record.owner_user_id) + requested
+            > self.grid_policy.max_grid_children_per_user
+        {
+            return Err(LedgerErrorCode::GridLimit);
+        }
+        if self.grid_working_children_for_target(record.target) + requested
+            > self.grid_policy.max_grid_children_per_symbol
+        {
+            return Err(LedgerErrorCode::GridCrowding);
+        }
+        for (asset, required) in holds {
+            let available =
+                self.strategy_available(record.owner_user_id, record.strategy_id, asset)
+                    + incoming
+                        .iter()
+                        .find(|(a, _)| *a == asset)
+                        .map_or(Fixed::ZERO, |(_, amount)| *amount);
+            if available < required {
+                return Err(LedgerErrorCode::InsufficientFunds);
+            }
+        }
+        Ok(requested)
     }
 
     fn place_grid_children(
         &mut self,
         effects: &[core_types::Effect],
-        record: &GridStrategyRecord,
+        record: &mut GridStrategyRecord,
         seq: u64,
     ) -> Result<u32, LedgerErrorCode> {
+        self.preflight_grid_children(effects, record)?;
         let mut created = 0;
         for effect in effects {
             if let core_types::Effect::OpenChild {
@@ -472,16 +854,14 @@ impl LedgerState {
                 ..
             } = effect
             {
-                self.place_strategy_child(
-                    record,
-                    *level,
-                    record.next_slice,
-                    *side,
-                    *qty,
-                    *price,
-                    seq,
-                )?;
-                created += 1;
+                if record.dormant_levels.contains(level) {
+                    continue;
+                }
+                let slice = record.next_slice;
+                if self.place_strategy_child(record, *level, slice, *side, *qty, *price, seq)? {
+                    record.next_slice = record.next_slice.saturating_add(1);
+                    created += 1;
+                }
             }
         }
         Ok(created)
@@ -492,6 +872,7 @@ impl LedgerState {
         effects: &[core_types::Effect],
         record: &mut GridStrategyRecord,
         seq: u64,
+        fence_hint: Option<u8>,
     ) {
         for effect in effects {
             match effect {
@@ -501,22 +882,60 @@ impl LedgerState {
                     revision,
                 } => {
                     record.status = status_code(*status);
-                    record.stop_reason = Some(reason_code(*reason));
+                    let reason_code = reason_code(*reason);
+                    record.stop_reason = Some(reason_code);
+                    if is_halt_reason(reason_code) {
+                        record.halt_reason = Some(reason_code);
+                    } else if !status.is_terminal() && *status != core_types::GridStatus::Paused {
+                        record.halt_reason = None;
+                    }
                     record.revision = *revision;
                     record.updated_seq = seq;
+                    if status.is_fenced() && !status.is_terminal() {
+                        record.fence_target = fence_hint.unwrap_or(record.fence_target);
+                    } else if *status == core_types::GridStatus::Active
+                        || *status == core_types::GridStatus::Paused
+                        || status.is_terminal()
+                    {
+                        record.fence_target = crate::grid::FENCE_NONE;
+                    }
                     if status.is_terminal() {
                         record.terminal_seq = Some(seq);
                     }
                 }
+                core_types::Effect::RecordPending { action } => {
+                    if record.pending_action.is_none() {
+                        let reason_code = reason_code(action.reason);
+                        record.pending_action = Some(GridPendingAction {
+                            key: action.key,
+                            kind: match action.kind {
+                                core_types::PendingKind::ChildMissing => PENDING_CHILD_MISSING,
+                                core_types::PendingKind::Close => PENDING_CLOSE,
+                                core_types::PendingKind::Activation => 1,
+                                core_types::PendingKind::Replenishment => PENDING_REPLENISHMENT,
+                            },
+                            reason: reason_code,
+                            revision: action.revision,
+                            level: None,
+                            side: None,
+                            qty: 0,
+                            price: 0,
+                            fill_seq: 0,
+                        });
+                        if is_halt_reason(reason_code) {
+                            record.halt_reason = Some(reason_code);
+                        }
+                    }
+                }
                 core_types::Effect::CancelChildren { revision } => {
                     record.revision = *revision;
-                    record.fence_target = crate::grid::FENCE_PAUSE;
                     let children: Vec<OrderId> = self
                         .orders
                         .iter()
                         .filter(|(_, order)| {
-                            self.strategy_holds.get(&order.hold_id) == Some(&record.strategy_id)
-                                && !order.state.is_terminal()
+                            !order.state.is_terminal()
+                                && self.strategy_holds.get(&order.hold_id)
+                                    == Some(&record.strategy_id)
                         })
                         .map(|(id, _)| *id)
                         .collect();
@@ -525,33 +944,599 @@ impl LedgerState {
                             .outbox
                             .get(&(order_id, OutboxKind::Cancel))
                             .is_some_and(|record| record.state == OutboxState::Pending);
-                        if !already_pending {
-                            self.journal_order(order_id);
-                            if let Some(order) = self.orders.get_mut(&order_id) {
-                                order.cancel_pending = true;
-                            }
-                            let key = (order_id, OutboxKind::Cancel);
-                            self.journal_outbox(key);
-                            self.outbox.insert(
-                                key,
-                                OutboxRecord {
-                                    order_id,
-                                    kind: OutboxKind::Cancel,
-                                    state: OutboxState::Pending,
-                                    attempts: 0,
-                                    seq,
-                                },
-                            );
-                            self.outbox_traffic_class.insert(key, TRAFFIC_RISK);
+                        if already_pending {
+                            continue;
                         }
+                        self.journal_order(order_id);
+                        if let Some(order) = self.orders.get_mut(&order_id) {
+                            order.cancel_pending = true;
+                        }
+                        let key = (order_id, OutboxKind::Cancel);
+                        self.journal_outbox(key);
+                        self.outbox.insert(
+                            key,
+                            OutboxRecord {
+                                order_id,
+                                kind: OutboxKind::Cancel,
+                                state: OutboxState::Pending,
+                                attempts: 0,
+                                seq,
+                            },
+                        );
+                        self.outbox_traffic_class.insert(key, TRAFFIC_RISK);
                     }
                 }
-                core_types::Effect::ScheduleClose { .. } => {
+                core_types::Effect::ScheduleClose { key } => {
                     record.fence_target = crate::grid::FENCE_CLOSE;
+                    if record.pending_action.is_none() {
+                        record.pending_action = Some(GridPendingAction {
+                            key: key.0,
+                            kind: PENDING_CLOSE,
+                            reason: record
+                                .stop_reason
+                                .unwrap_or(reason_code(core_types::StopReason::UserClose)),
+                            revision: record.revision,
+                            level: None,
+                            side: None,
+                            qty: 0,
+                            price: 0,
+                            fill_seq: 0,
+                        });
+                    }
                 }
                 _ => {}
             }
         }
+    }
+
+    /// Sets a durable replenishment failure and fences the grid. The fill has
+    /// already settled in the same apply entry; this records why no child was
+    /// created and cancels remaining children instead of silently dropping it.
+    fn fence_grid_after_replenishment_failure(
+        &mut self,
+        record: &mut GridStrategyRecord,
+        pending: ReplenishmentFailure,
+        reason: core_types::StopReason,
+        seq: u64,
+    ) {
+        let reason_code_value = reason_code(reason);
+        let pending_revision = record.revision;
+        let action_key = core::keys::pending_key(
+            core_types::StrategyId(record.strategy_id),
+            pending_revision,
+            core_types::PendingKind::Replenishment,
+        );
+        self.journal_grid_strategy(record.strategy_id);
+        if let Ok(state) = self.grid_core_state(record)
+            && let Ok(effects) = core_machine::fence(&state, core_types::FenceTarget::Pause, reason)
+        {
+            self.apply_grid_status_effects(&effects, record, seq, Some(crate::grid::FENCE_PAUSE));
+        }
+        record.halt_reason = Some(reason_code_value);
+        record.pending_action = Some(GridPendingAction {
+            key: action_key,
+            kind: PENDING_REPLENISHMENT,
+            reason: reason_code_value,
+            revision: pending_revision,
+            level: Some(pending.level),
+            side: Some(pending.side),
+            qty: pending.qty,
+            price: pending.price,
+            fill_seq: record.last_fill_seq,
+        });
+        record.updated_seq = seq;
+    }
+
+    /// Updates working-child counts and drains a stopping fence once every
+    /// child is terminal. Also marks post-only rejects dormant and fences on
+    /// an externally missing/cancelled child.
+    pub(crate) fn grid_note_child_terminal(
+        &mut self,
+        order: &OrderIntent,
+        previous_state: OrderState,
+        terminal_state: OrderState,
+        seq: u64,
+    ) {
+        let Some(strategy_id) = self.grid_strategy_for_order(order) else {
+            return;
+        };
+        self.prune_terminal_grids_for_user(order.user);
+        let Some(mut record) = self.grid_strategies.get(&strategy_id).cloned() else {
+            return;
+        };
+        let level = decode_grid_order_id(order.id).map(|(_, level, _)| level);
+        let was_fenced = status_from(record.status).is_some_and(|status| status.is_fenced());
+        let externally_missing =
+            matches!(terminal_state, OrderState::Cancelled | OrderState::Expired)
+                && !order.cancel_pending
+                && !was_fenced
+                && record.status == STATUS_ACTIVE;
+        self.journal_grid_strategy(strategy_id);
+        record.working_children = record.working_children.saturating_sub(1);
+        record.updated_seq = seq;
+        if matches!(
+            terminal_state,
+            OrderState::Cancelled | OrderState::Expired | OrderState::Rejected
+        ) && let Ok(unfilled) = sub_fixed(order.volume, order.filled_volume)
+            && let Ok(cancelled) = add_fixed(Fixed::from_raw(record.cancelled_qty), unfilled)
+        {
+            record.cancelled_qty = cancelled.raw();
+        }
+        if terminal_state == OrderState::Rejected
+            && matches!(
+                previous_state,
+                OrderState::PendingSubmit | OrderState::Unknown
+            )
+        {
+            if let Some(level) = level
+                && !record.dormant_levels.contains(&level)
+            {
+                record.dormant_levels.push(level);
+                record.dormant_levels.sort_unstable();
+            }
+        } else if externally_missing {
+            let reason = core_types::StopReason::ChildMissing;
+            let reason_code_value = reason_code(reason);
+            let pending_revision = record.revision;
+            let key = core::keys::pending_key(
+                core_types::StrategyId(strategy_id),
+                pending_revision,
+                core_types::PendingKind::ChildMissing,
+            );
+            let side = pending_side_code(order.side);
+            if let Ok(state) = self.grid_core_state(&record) {
+                let child_key = core_types::ChildKey(order.id as u64);
+                if let Ok(effects) = core_machine::on_external_child_missing(&state, child_key) {
+                    self.apply_grid_status_effects(
+                        &effects,
+                        &mut record,
+                        seq,
+                        Some(crate::grid::FENCE_PAUSE),
+                    );
+                }
+            }
+            record.halt_reason = Some(reason_code_value);
+            record.pending_action = Some(GridPendingAction {
+                key,
+                kind: PENDING_CHILD_MISSING,
+                reason: reason_code_value,
+                revision: pending_revision,
+                level,
+                side: Some(side),
+                qty: order.volume.raw(),
+                price: order.price.raw(),
+                fill_seq: record.last_fill_seq,
+            });
+        }
+        self.maybe_complete_grid_drain(&mut record, seq);
+        self.grid_strategies.insert(strategy_id, record);
+    }
+
+    fn maybe_complete_grid_drain(&mut self, record: &mut GridStrategyRecord, seq: u64) {
+        if record.status != STATUS_STOPPING {
+            return;
+        }
+        if record.working_children > 0 {
+            return;
+        }
+        match record.fence_target {
+            crate::grid::FENCE_PAUSE => {
+                record.status = STATUS_PAUSED;
+                record.fence_target = crate::grid::FENCE_NONE;
+                record.updated_seq = seq;
+            }
+            crate::grid::FENCE_STOP => {
+                record.status = STATUS_STOPPED;
+                record.fence_target = crate::grid::FENCE_NONE;
+                record.terminal_seq = Some(seq);
+                record.updated_seq = seq;
+            }
+            crate::grid::FENCE_CLOSE => {
+                let base = record.params.base_asset;
+                let remaining =
+                    self.strategy_available(record.owner_user_id, record.strategy_id, base)
+                        + self.strategy_balance(
+                            record.owner_user_id,
+                            record.strategy_id,
+                            base,
+                            Bucket::Held,
+                        );
+                if remaining <= Fixed::ZERO {
+                    record.status = STATUS_COMPLETED;
+                    record.fence_target = crate::grid::FENCE_NONE;
+                    record.terminal_seq = Some(seq);
+                    record.updated_seq = seq;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Called before claiming outbox rows: drops never-dispatched submits that
+    /// a fence has made obsolete so the dispatcher cannot resurrect them.
+    pub(crate) fn retire_fenced_grid_submits(&mut self) {
+        let seq = self.seq;
+        let candidates: Vec<OrderId> = self
+            .orders
+            .iter()
+            .filter(|(_, order)| {
+                if order.state.is_terminal() {
+                    return false;
+                }
+                let Some(strategy_id) = self.grid_strategy_for_order(order) else {
+                    return false;
+                };
+                let Some(record) = self.grid_strategies.get(&strategy_id) else {
+                    return false;
+                };
+                let fenced = status_from(record.status).is_some_and(|status| status.is_fenced());
+                let submit = self.outbox.get(&(order.id, OutboxKind::Submit));
+                fenced
+                    && order.engine_sequence.is_none()
+                    && submit.is_some_and(|record| {
+                        record.state == OutboxState::Pending && record.attempts == 0
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for order_id in candidates {
+            let _ = self.finish_order(order_id, OrderState::Cancelled, seq);
+        }
+    }
+
+    /// Atomic fill hook for a strategy child. Accounting/fill settlement has
+    /// already committed; this updates grid inventory and, unless fenced,
+    /// creates at most one opposite child at the adjacent level.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn grid_apply_child_fill(
+        &mut self,
+        order: &OrderIntent,
+        volume: Fixed,
+        fee: Fixed,
+        fee_asset: AssetId,
+        event: FillKey,
+        seq: u64,
+    ) {
+        let Some(strategy_id) = self.grid_strategy_for_order(order) else {
+            return;
+        };
+        self.prune_terminal_grids_for_user(order.user);
+        let Some(level) = decode_grid_order_id(order.id).map(|(_, level, _)| level) else {
+            return;
+        };
+        let Some(mut record) = self.grid_strategies.get(&strategy_id).cloned() else {
+            return;
+        };
+        let Some(core_side) = (match order.side {
+            OrderSide::Buy => Some(core_types::Side::Buy),
+            OrderSide::Sell => Some(core_types::Side::Sell),
+        }) else {
+            return;
+        };
+        self.journal_grid_strategy(strategy_id);
+        let base_fee = if fee_asset == order.base_asset {
+            fee
+        } else {
+            Fixed::ZERO
+        };
+        let filled_delta = match order.side {
+            OrderSide::Buy => sub_fixed(volume, base_fee).unwrap_or(volume),
+            OrderSide::Sell => add_fixed(volume, base_fee).unwrap_or(volume),
+        };
+        let signed_delta = match order.side {
+            OrderSide::Buy => filled_delta,
+            OrderSide::Sell => neg(filled_delta),
+        };
+        let state = match self.grid_core_state(&record) {
+            Ok(state) => state,
+            Err(_) => {
+                if let Ok(next) = add_fixed(Fixed::from_raw(record.filled_qty), signed_delta) {
+                    record.filled_qty = next.raw();
+                }
+                self.fence_grid_after_replenishment_failure(
+                    &mut record,
+                    ReplenishmentFailure::from_order(order, level, volume.raw(), order.price.raw()),
+                    core_types::StopReason::RiskReplenishBlocked,
+                    seq,
+                );
+                self.grid_strategies.insert(strategy_id, record);
+                return;
+            }
+        };
+        let fill_seq = record.last_fill_seq.saturating_add(1);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"grid-fill-v1");
+        hasher.update(&order.id.to_le_bytes());
+        hasher.update(&event.0.to_le_bytes());
+        hasher.update(&event.1.to_le_bytes());
+        hasher.update(&event.2.to_le_bytes());
+        hasher.update(&event.3.to_le_bytes());
+        let key_bytes = hasher.finalize();
+        let fill_key = core_types::FillKey(u64::from_le_bytes(
+            key_bytes.as_bytes()[..8].try_into().expect("8 bytes"),
+        ));
+        let fill = core_types::GridFill {
+            key: fill_key,
+            seq: fill_seq,
+            level,
+            side: core_side,
+            qty: fx(volume.raw()),
+        };
+        let rules = core_rules(&record.params);
+        let effects = match core_machine::on_fill(&state, fill, &rules) {
+            Ok(effects) => effects,
+            Err(_) => {
+                if let Ok(next) = add_fixed(Fixed::from_raw(record.filled_qty), signed_delta) {
+                    record.filled_qty = next.raw();
+                }
+                record.last_fill_seq = fill_seq;
+                self.fence_grid_after_replenishment_failure(
+                    &mut record,
+                    ReplenishmentFailure::from_order(order, level, volume.raw(), order.price.raw()),
+                    core_types::StopReason::RiskReplenishBlocked,
+                    seq,
+                );
+                self.grid_strategies.insert(strategy_id, record);
+                return;
+            }
+        };
+        if let Ok(next) = add_fixed(Fixed::from_raw(record.filled_qty), signed_delta) {
+            record.filled_qty = next.raw();
+        }
+        record.last_fill_seq = fill_seq;
+        let mut open_child = None;
+        let mut core_pending = None;
+        for effect in &effects {
+            match effect {
+                core_types::Effect::OpenChild {
+                    level,
+                    side,
+                    qty,
+                    price,
+                    ..
+                } => open_child = Some((*level, *side, *qty, *price)),
+                core_types::Effect::RecordPending { action } => core_pending = Some(action.clone()),
+                _ => {}
+            }
+        }
+        if let Some(action) = core_pending {
+            self.journal_grid_strategy(strategy_id);
+            if record.pending_action.is_none() {
+                record.pending_action = Some(GridPendingAction {
+                    key: action.key,
+                    kind: PENDING_REPLENISHMENT,
+                    reason: reason_code(action.reason),
+                    revision: action.revision,
+                    level: Some(level),
+                    side: Some(replenished_side_code(order.side)),
+                    qty: volume.raw(),
+                    price: order.price.raw(),
+                    fill_seq,
+                });
+            }
+            self.apply_grid_status_effects(
+                &effects,
+                &mut record,
+                seq,
+                Some(crate::grid::FENCE_PAUSE),
+            );
+            record.halt_reason = Some(reason_code(action.reason));
+            self.grid_strategies.insert(strategy_id, record);
+            return;
+        }
+        if let Some((target_level, child_side, effect_qty, target_price)) = open_child {
+            let mut child_qty = effect_qty;
+            if order.side == OrderSide::Buy && child_side == core_types::Side::Sell {
+                child_qty = fx(sub_fixed(volume, base_fee).unwrap_or(volume).raw());
+            }
+            let step = Fixed::from_raw(record.params.qty_step);
+            let rounded = floor_to_step(Fixed::from_raw(raw(child_qty)), step);
+            let min_qty = Fixed::from_raw(record.params.min_qty);
+            if rounded < min_qty || rounded <= Fixed::ZERO {
+                self.fence_grid_after_replenishment_failure(
+                    &mut record,
+                    ReplenishmentFailure::from_order(
+                        order,
+                        target_level,
+                        rounded.raw(),
+                        raw(target_price),
+                    ),
+                    core_types::StopReason::RiskReplenishBlocked,
+                    seq,
+                );
+                self.grid_strategies.insert(strategy_id, record);
+                return;
+            }
+            if record.dormant_levels.contains(&target_level) {
+                self.fence_grid_after_replenishment_failure(
+                    &mut record,
+                    ReplenishmentFailure::from_order(
+                        order,
+                        target_level,
+                        rounded.raw(),
+                        raw(target_price),
+                    ),
+                    core_types::StopReason::RiskReplenishBlocked,
+                    seq,
+                );
+                self.grid_strategies.insert(strategy_id, record);
+                return;
+            }
+            let slice = record.next_slice;
+            match self.place_strategy_child(
+                &record,
+                target_level,
+                slice,
+                child_side,
+                fx(rounded.raw()),
+                target_price,
+                seq,
+            ) {
+                Ok(true) => {
+                    record.next_slice = record.next_slice.saturating_add(1);
+                    record.working_children = record.working_children.saturating_add(1);
+                    record.updated_seq = seq;
+                }
+                Ok(false) => {
+                    record.updated_seq = seq;
+                }
+                Err(code) => {
+                    let reason = match code {
+                        LedgerErrorCode::GridLimit | LedgerErrorCode::GridCrowding => {
+                            core_types::StopReason::OrderLimitBacklog
+                        }
+                        _ => core_types::StopReason::RiskReplenishBlocked,
+                    };
+                    self.fence_grid_after_replenishment_failure(
+                        &mut record,
+                        ReplenishmentFailure::from_order(
+                            order,
+                            target_level,
+                            rounded.raw(),
+                            raw(target_price),
+                        ),
+                        reason,
+                        seq,
+                    );
+                }
+            }
+        }
+        self.grid_strategies.insert(strategy_id, record);
+    }
+
+    /// Paged observer candidate query for one target, ordered by strategy id.
+    pub(crate) fn grid_candidates_page(
+        &self,
+        target: TargetId,
+        after_strategy_id: u64,
+        limit: usize,
+    ) -> crate::grid::GridCandidatePage {
+        let limit = limit.clamp(1, 4096);
+        // `grid_strategies` is ordered by strategy id, so paging is a range
+        // scan that stops as soon as this page is full. The previous version
+        // cloned and sorted every strategy in the cell on every page.
+        let mut rows = Vec::with_capacity(limit);
+        for record in self
+            .grid_strategies
+            .range((Bound::Excluded(after_strategy_id), Bound::Unbounded))
+            .map(|(_, record)| record)
+            .filter(|record| {
+                record.target == target
+                    && matches!(record.status, STATUS_ARMED | STATUS_ACTIVE | STATUS_PAUSED)
+            })
+        {
+            rows.push(GridDecisionCandidate {
+                strategy_id: record.strategy_id,
+                owner_user_id: record.owner_user_id,
+                target: record.target,
+                symbol_id: self
+                    .grid_symbol_ids
+                    .get(&record.strategy_id)
+                    .copied()
+                    .unwrap_or(1),
+                status: record.status,
+                revision: record.revision,
+                params: record.params.clone(),
+                risk: record.risk,
+                trigger: record.trigger,
+                reference: record.reference,
+                decision_watermark: record.decision_watermark,
+                last_decision_id: record.last_decision_id,
+                pending_action: record.pending_action,
+            });
+            if rows.len() == limit {
+                break;
+            }
+        }
+        let next = rows.last().map(|row| row.strategy_id);
+        crate::grid::GridCandidatePage {
+            policy: self.grid_policy.clone(),
+            candidates: rows,
+            next_after_strategy_id: next,
+        }
+    }
+
+    fn grid_check_create_admission(
+        &self,
+        user: UserId,
+        target: TargetId,
+        params: &GridParams,
+        risk: &GridRisk,
+        trigger: Option<GridTrigger>,
+    ) -> Result<(), LedgerErrorCode> {
+        let fingerprint = config_fingerprint(params, risk);
+        let bucket_ticks = self.grid_policy.price_bucket_ticks;
+        let live = self
+            .grid_strategies
+            .values()
+            .filter(|record| is_live_grid_status(record.status))
+            .collect::<Vec<_>>();
+        let user_live = live
+            .iter()
+            .filter(|record| record.owner_user_id == user)
+            .count() as u32;
+        if user_live >= self.grid_policy.max_grids_per_user
+            || live.len() as u32 >= self.grid_policy.max_active_grids
+        {
+            return Err(LedgerErrorCode::GridLimit);
+        }
+        let symbol_live = live
+            .iter()
+            .filter(|record| record.target == target)
+            .collect::<Vec<_>>();
+        if symbol_live.len() as u32 >= self.grid_policy.max_grids_per_symbol {
+            return Err(LedgerErrorCode::GridLimit);
+        }
+        if symbol_live
+            .iter()
+            .filter(|record| record.config_fingerprint == fingerprint)
+            .count() as u32
+            >= self.grid_policy.max_same_fingerprint
+        {
+            return Err(LedgerErrorCode::GridCrowding);
+        }
+        if let Some(trigger) = trigger {
+            let bucket = grid_price_bucket(trigger.price, params.price_tick, bucket_ticks);
+            if symbol_live
+                .iter()
+                .filter(|record| grid_trigger_bucket(record, bucket_ticks) == Some(bucket))
+                .count() as u32
+                >= self.grid_policy.max_trigger_bucket
+            {
+                return Err(LedgerErrorCode::GridCrowding);
+            }
+        }
+        if let Some(price) = risk.take_profit {
+            let bucket = grid_price_bucket(price, params.price_tick, bucket_ticks);
+            let count = symbol_live
+                .iter()
+                .filter(|record| {
+                    record.risk.take_profit.is_some_and(|existing| {
+                        grid_price_bucket(existing, record.params.price_tick, bucket_ticks)
+                            == bucket
+                    })
+                })
+                .count() as u32;
+            if count >= self.grid_policy.max_tp_sl_bucket {
+                return Err(LedgerErrorCode::GridCrowding);
+            }
+        }
+        if let Some(price) = risk.stop_loss {
+            let bucket = grid_price_bucket(price, params.price_tick, bucket_ticks);
+            let count = symbol_live
+                .iter()
+                .filter(|record| {
+                    record.risk.stop_loss.is_some_and(|existing| {
+                        grid_price_bucket(existing, record.params.price_tick, bucket_ticks)
+                            == bucket
+                    })
+                })
+                .count() as u32;
+            if count >= self.grid_policy.max_tp_sl_bucket {
+                return Err(LedgerErrorCode::GridCrowding);
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -571,6 +1556,9 @@ impl LedgerState {
         if !self.grid_policy.enabled {
             return Err(LedgerErrorCode::GridDisabled);
         }
+        if !self.grid_policy.entries_enabled {
+            return Err(LedgerErrorCode::GridDisabled);
+        }
         if !matches!(
             core_product(params.product),
             Some(core_types::Product::Spot | core_types::Product::ForEx)
@@ -588,24 +1576,24 @@ impl LedgerState {
                 revision,
             });
         }
-        let user_grids = self
-            .grid_by_user
-            .get(&user)
-            .map_or(0, |ids| ids.len() as u32);
-        if user_grids >= self.grid_policy.max_grids_per_user
-            || self.grid_strategies.len() as u32 >= self.grid_policy.max_active_grids
-        {
-            return Err(LedgerErrorCode::GridLimit);
-        }
+        self.prune_terminal_grids_for_user(user);
+        self.grid_check_create_admission(user, target, params, risk, trigger)?;
         if self.target_closed(target) {
             return Err(LedgerErrorCode::TargetClosed);
         }
         let core = core_params(params, risk, reference_price.map(|p| p.raw()), trigger)
             .ok_or(LedgerErrorCode::GridInvalid)?;
         core::levels::validate_params(&core, &core_rules(params)).map_err(core_error)?;
+        if reference_price.is_none() && trigger.is_none() {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
+        if reference_price.is_some() && trigger.is_some() {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
 
         let strategy_id = self.next_strategy_id.max(1);
-        self.next_strategy_id = self.next_strategy_id.saturating_add(1);
+        self.next_strategy_id = strategy_id.saturating_add(1);
+        let fingerprint = config_fingerprint(params, risk);
 
         let mut record = GridStrategyRecord {
             strategy_id,
@@ -629,9 +1617,14 @@ impl LedgerState {
             created_ts_ms,
             updated_seq: seq,
             terminal_seq: None,
+            filled_qty: params.initial_position,
+            cancelled_qty: 0,
+            dormant_levels: Vec::new(),
+            pending_action: None,
+            last_decision_id: None,
+            config_fingerprint: fingerprint,
         };
 
-        self.grid_symbol_ids.insert(strategy_id, symbol_id);
         if let Some(reference) = reference_price {
             let plan = core_machine::plan(&core_types::PlanInput {
                 strategy_id: core_types::StrategyId(strategy_id),
@@ -645,16 +1638,16 @@ impl LedgerState {
                 },
             })
             .map_err(core_error)?;
+            self.preflight_grid_children(&plan.effects, &record)?;
             self.apply_grid_transfers(&plan.effects, user, strategy_id)?;
-            let created = self.place_grid_children(&plan.effects, &record, seq)?;
-            if created > self.grid_policy.max_children_per_grid {
-                return Err(LedgerErrorCode::GridLimit);
-            }
+            let created = self.place_grid_children(&plan.effects, &mut record, seq)?;
             record.working_children = created;
+            record.filled_qty = plan.state.filled_qty.raw();
             record.status = STATUS_ACTIVE;
             record.stop_reason = Some(reason_code(core_types::StopReason::Triggered));
         }
 
+        self.grid_symbol_ids.insert(strategy_id, symbol_id);
         self.grid_strategies.insert(strategy_id, record);
         self.grid_by_client
             .insert(client_strategy_id.to_string(), strategy_id);
@@ -691,12 +1684,18 @@ impl LedgerState {
         seq: u64,
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
         let mut record = self.owned_grid(user, strategy_id)?;
+        self.prune_terminal_grids_for_user(user);
         let state = self.grid_core_state(&record)?;
         let target = fence_from(fence_target).ok_or(LedgerErrorCode::GridInvalid)?;
         let reason = reason_from(reason).ok_or(LedgerErrorCode::GridInvalid)?;
         let effects = core_machine::fence(&state, target, reason).map_err(core_error)?;
-        self.apply_grid_status_effects(&effects, &mut record, seq);
-        self.grid_strategies.insert(strategy_id, record.clone());
+        if !effects.is_empty() {
+            self.journal_grid_strategy(strategy_id);
+            let hint = (target != core_types::FenceTarget::None).then_some(fence_target);
+            self.apply_grid_status_effects(&effects, &mut record, seq, hint);
+            self.maybe_complete_grid_drain(&mut record, seq);
+            self.grid_strategies.insert(strategy_id, record.clone());
+        }
         Ok(LedgerOutcome::Grid {
             strategy_id,
             revision: record.revision,
@@ -713,10 +1712,15 @@ impl LedgerState {
         let mut record = self.owned_grid(user, strategy_id)?;
         let state = self.grid_core_state(&record)?;
         let effects = core_machine::resume(&state).map_err(core_error)?;
-        self.apply_grid_status_effects(&effects, &mut record, seq);
-        let created = self.place_grid_children(&effects, &record, seq)?;
+        self.preflight_grid_children(&effects, &record)?;
+        self.journal_grid_strategy(strategy_id);
+        self.apply_grid_status_effects(&effects, &mut record, seq, None);
+        let created = self.place_grid_children(&effects, &mut record, seq)?;
         record.working_children = created;
         record.fence_target = crate::grid::FENCE_NONE;
+        record.halt_reason = None;
+        record.pending_action = None;
+        record.updated_seq = seq;
         self.grid_strategies.insert(strategy_id, record.clone());
         Ok(LedgerOutcome::Grid {
             strategy_id,
@@ -737,7 +1741,56 @@ impl LedgerState {
         source: u8,
         seq: u64,
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        self.apply_grid_observation_with_evidence(
+            user,
+            strategy_id,
+            decision_id,
+            epoch,
+            revision,
+            kind,
+            price,
+            source,
+            None,
+            seq,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_grid_observation_with_evidence(
+        &mut self,
+        user: UserId,
+        strategy_id: u64,
+        decision_id: u64,
+        epoch: u64,
+        revision: u64,
+        kind: u8,
+        price: Fixed,
+        source: u8,
+        evidence: Option<&str>,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if !self.grid_policy.enabled {
+            return Err(LedgerErrorCode::GridDisabled);
+        }
+        if let Some(evidence) = evidence
+            && (evidence.is_empty() || evidence.len() > 256)
+        {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
         let mut record = self.owned_grid(user, strategy_id)?;
+        if record.last_decision_id == Some(decision_id) {
+            return Ok(LedgerOutcome::Grid {
+                strategy_id,
+                revision: record.revision,
+            });
+        }
+        self.prune_terminal_grids_for_user(user);
+        if epoch <= record.decision_watermark {
+            return Err(LedgerErrorCode::GridState);
+        }
+        if revision != record.revision {
+            return Err(LedgerErrorCode::GridState);
+        }
         let state = self.grid_core_state(&record)?;
         let kind = match kind {
             OBS_START_TRIGGER => core_types::ObservationKind::StartTrigger,
@@ -751,6 +1804,16 @@ impl LedgerState {
             1 => core_types::ObservationSource::Mark,
             _ => return Err(LedgerErrorCode::GridInvalid),
         };
+        let spot_product = matches!(
+            core_product(record.params.product),
+            Some(core_types::Product::Spot | core_types::Product::ForEx)
+        );
+        if spot_product != (observation_source == core_types::ObservationSource::LastTrade) {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
+        if kind == core_types::ObservationKind::StartTrigger && !self.grid_policy.entries_enabled {
+            return Err(LedgerErrorCode::GridDisabled);
+        }
         let decision = core_types::ObservationDecision {
             decision_id: core_types::DecisionId(decision_id),
             epoch,
@@ -759,17 +1822,143 @@ impl LedgerState {
             price: fx(price.raw()),
             source: observation_source,
         };
-        let effects = core_machine::on_observation(&state, decision, &core_rules(&record.params))
-            .map_err(core_error)?;
+        let effects_result =
+            core_machine::on_observation(&state, decision, &core_rules(&record.params));
+        let effects = match effects_result {
+            Ok(effects) => effects,
+            Err(error)
+                if kind == core_types::ObservationKind::StartTrigger
+                    && matches!(
+                        error,
+                        core_types::GridError::ReferenceOnLevel
+                            | core_types::GridError::InvalidReference
+                            | core_types::GridError::InvalidParams
+                            | core_types::GridError::Overflow
+                    ) =>
+            {
+                self.journal_grid_strategy(strategy_id);
+                let reason = core_types::StopReason::ReferenceOutOfRange;
+                record.status = crate::grid::STATUS_FAILED;
+                record.stop_reason = Some(reason_code(reason));
+                record.halt_reason = Some(reason_code(reason));
+                record.revision = record.revision.saturating_add(1);
+                record.reference = Some(price.raw());
+                record.trigger = None;
+                record.decision_watermark = epoch;
+                record.last_decision_id = Some(decision_id);
+                record.updated_seq = seq;
+                record.terminal_seq = Some(seq);
+                record.pending_action = Some(GridPendingAction {
+                    key: core::keys::pending_key(
+                        core_types::StrategyId(strategy_id),
+                        record.revision,
+                        core_types::PendingKind::Activation,
+                    ),
+                    kind: 1,
+                    reason: reason_code(reason),
+                    revision: record.revision,
+                    level: None,
+                    side: None,
+                    qty: 0,
+                    price: price.raw(),
+                    fill_seq: record.last_fill_seq,
+                });
+                let revision = record.revision;
+                self.grid_strategies.insert(strategy_id, record);
+                return Ok(LedgerOutcome::Grid {
+                    strategy_id,
+                    revision,
+                });
+            }
+            Err(error) => return Err(core_error(error)),
+        };
+        self.journal_grid_strategy(strategy_id);
         if kind == core_types::ObservationKind::StartTrigger {
+            if let Err(code) = self.preflight_grid_children(&effects, &record) {
+                let reason = match code {
+                    LedgerErrorCode::InsufficientFunds => core_types::StopReason::InsufficientFunds,
+                    LedgerErrorCode::GridLimit | LedgerErrorCode::GridCrowding => {
+                        core_types::StopReason::OrderLimitBacklog
+                    }
+                    _ => core_types::StopReason::RiskReplenishBlocked,
+                };
+                record.status = crate::grid::STATUS_FAILED;
+                record.stop_reason = Some(reason_code(reason));
+                record.halt_reason = Some(reason_code(reason));
+                record.revision = record.revision.saturating_add(1);
+                record.reference = Some(price.raw());
+                record.trigger = None;
+                record.decision_watermark = epoch;
+                record.last_decision_id = Some(decision_id);
+                record.updated_seq = seq;
+                record.terminal_seq = Some(seq);
+                record.pending_action = Some(GridPendingAction {
+                    key: core::keys::pending_key(
+                        core_types::StrategyId(strategy_id),
+                        record.revision,
+                        core_types::PendingKind::Activation,
+                    ),
+                    kind: 1,
+                    reason: reason_code(reason),
+                    revision: record.revision,
+                    level: None,
+                    side: None,
+                    qty: 0,
+                    price: price.raw(),
+                    fill_seq: record.last_fill_seq,
+                });
+                let revision = record.revision;
+                self.grid_strategies.insert(strategy_id, record);
+                return Ok(LedgerOutcome::Grid {
+                    strategy_id,
+                    revision,
+                });
+            }
+            let sell_levels = effects
+                .iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        core_types::Effect::OpenChild {
+                            side: core_types::Side::Sell,
+                            ..
+                        }
+                    )
+                })
+                .count() as i128;
+            let initial_inventory = if spot_product {
+                let qty = Fixed::from_raw(record.params.quantity_per_grid);
+                let count = Fixed::from_units(sell_levels.max(0));
+                qty.checked_mul(count).unwrap_or(Fixed::ZERO)
+            } else {
+                Fixed::ZERO
+            };
             record.reference = Some(price.raw());
             record.trigger = None;
-            record.decision_watermark = epoch;
+            record.filled_qty = add_fixed(
+                Fixed::from_raw(record.params.initial_position),
+                initial_inventory,
+            )
+            .map_or(record.filled_qty, |value| value.raw());
             self.apply_grid_transfers(&effects, record.owner_user_id, strategy_id)?;
-            let created = self.place_grid_children(&effects, &record, seq)?;
+            let created = self.place_grid_children(&effects, &mut record, seq)?;
             record.working_children = created;
         }
-        self.apply_grid_status_effects(&effects, &mut record, seq);
+        let fence_hint = match kind {
+            core_types::ObservationKind::TakeProfit | core_types::ObservationKind::StopLoss => {
+                Some(crate::grid::FENCE_CLOSE)
+            }
+            core_types::ObservationKind::RangeExit => Some(match record.risk.range_action {
+                Some(1) => crate::grid::FENCE_CLOSE,
+                _ => crate::grid::FENCE_PAUSE,
+            }),
+            core_types::ObservationKind::StartTrigger => None,
+        };
+        self.apply_grid_status_effects(&effects, &mut record, seq, fence_hint);
+        record.decision_watermark = epoch;
+        record.last_decision_id = Some(decision_id);
+        record.updated_seq = seq;
+        self.maybe_complete_grid_drain(&mut record, seq);
         self.grid_strategies.insert(strategy_id, record.clone());
         Ok(LedgerOutcome::Grid {
             strategy_id,
@@ -791,14 +1980,10 @@ impl LedgerState {
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
         let record = self.owned_grid(user, strategy_id)?;
         let hash = transfer_hash(strategy_id, client_transfer_id);
-        if self
-            .grid_transfers
-            .iter()
-            .any(|t| t.strategy_id == strategy_id && t.client_transfer_id_hash == hash)
-        {
+        if let Some(revision) = self.grid_transfer_receipts.get(&(strategy_id, hash)) {
             return Ok(LedgerOutcome::Grid {
                 strategy_id,
-                revision: record.revision,
+                revision: *revision,
             });
         }
         let state = self.grid_core_state(&record)?;
@@ -822,6 +2007,8 @@ impl LedgerState {
         if self.grid_transfers.len() >= MAX_GRID_TRANSFERS {
             self.grid_transfers.remove(0);
         }
+        self.grid_transfer_receipts
+            .insert((strategy_id, hash), record.revision);
         self.grid_transfers.push(GridTransferRecord {
             strategy_id,
             owner_user_id: record.owner_user_id,
@@ -835,9 +2022,20 @@ impl LedgerState {
             client_transfer_id_hash: hash,
             seq,
         });
+        let revision = record.revision;
+        if direction == core_types::TransferDirection::Add
+            && record.halt_reason == Some(reason_code(core_types::StopReason::RiskReplenishBlocked))
+        {
+            let mut updated = record;
+            self.journal_grid_strategy(strategy_id);
+            updated.halt_reason = None;
+            updated.pending_action = None;
+            updated.updated_seq = seq;
+            self.grid_strategies.insert(strategy_id, updated);
+        }
         Ok(LedgerOutcome::Grid {
             strategy_id,
-            revision: record.revision,
+            revision,
         })
     }
 
@@ -858,6 +2056,54 @@ impl LedgerState {
         Ok(LedgerOutcome::Empty)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_set_grid_admission_policy(
+        &mut self,
+        enabled: bool,
+        max_grids_per_user: u32,
+        max_children_per_grid: u32,
+        max_active_grids: u32,
+        max_grids_per_symbol: u32,
+        max_same_fingerprint: u32,
+        max_trigger_bucket: u32,
+        max_tp_sl_bucket: u32,
+        price_bucket_ticks: u32,
+        max_grid_children_per_user: u32,
+        max_grid_children_per_symbol: u32,
+        reserved_risk_slots: u32,
+        entries_enabled: bool,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if max_grids_per_user == 0
+            || max_children_per_grid == 0
+            || max_active_grids == 0
+            || max_grids_per_symbol == 0
+            || max_same_fingerprint == 0
+            || max_trigger_bucket == 0
+            || max_tp_sl_bucket == 0
+            || price_bucket_ticks == 0
+            || max_grid_children_per_user == 0
+            || max_grid_children_per_symbol == 0
+        {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
+        self.grid_policy = GridPolicy {
+            enabled,
+            max_grids_per_user,
+            max_children_per_grid,
+            max_active_grids,
+            max_grids_per_symbol,
+            max_same_fingerprint,
+            max_trigger_bucket,
+            max_tp_sl_bucket,
+            price_bucket_ticks,
+            max_grid_children_per_user,
+            max_grid_children_per_symbol,
+            reserved_risk_slots,
+            entries_enabled,
+        };
+        Ok(LedgerOutcome::Empty)
+    }
+
     pub(crate) fn apply_pause_all_grids(
         &mut self,
         target: TargetId,
@@ -867,7 +2113,10 @@ impl LedgerState {
         let ids: Vec<u64> = self
             .grid_strategies
             .values()
-            .filter(|r| r.target == target && !status_from(r.status).unwrap().is_fenced())
+            .filter(|r| {
+                r.target == target
+                    && status_from(r.status).is_some_and(|status| !status.is_fenced())
+            })
             .map(|r| r.strategy_id)
             .collect();
         for strategy_id in ids {
@@ -881,8 +2130,26 @@ impl LedgerState {
             let effects =
                 core_machine::fence(&state, target_fence, core_types::StopReason::Operator)
                     .map_err(core_error)?;
-            self.apply_grid_status_effects(&effects, &mut record, seq);
-            self.grid_strategies.insert(strategy_id, record);
+            if !effects.is_empty() {
+                self.journal_grid_strategy(strategy_id);
+                let hint = if fence {
+                    crate::grid::FENCE_PAUSE
+                } else {
+                    crate::grid::FENCE_STOP
+                };
+                self.apply_grid_status_effects(&effects, &mut record, seq, Some(hint));
+                self.maybe_complete_grid_drain(&mut record, seq);
+                self.grid_strategies.insert(strategy_id, record);
+            }
+        }
+        let users: std::collections::HashSet<UserId> = self
+            .grid_strategies
+            .values()
+            .filter(|record| record.target == target)
+            .map(|record| record.owner_user_id)
+            .collect();
+        for user in users {
+            self.prune_terminal_grids_for_user(user);
         }
         Ok(LedgerOutcome::Empty)
     }
@@ -891,6 +2158,7 @@ impl LedgerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid::GRID_ORDER_NAMESPACE;
     use crate::grid::GridPolicy;
     use crate::grid::STATUS_STOPPING;
     use crate::state::LedgerState;
@@ -960,7 +2228,12 @@ mod tests {
             target: 42,
             symbol_id: 1,
             params: gbpusd_params(),
-            risk: GridRisk::default(),
+            risk: GridRisk {
+                take_profit: Some(SCALE * 130_200 / 100_000),
+                stop_loss: Some(SCALE * 129_800 / 100_000),
+                range_action: Some(crate::grid::RANGE_ACTION_PAUSE),
+                exit_slippage_bps: 50,
+            },
             reference_price: reference,
             trigger: None,
             created_ts_ms: 100,
@@ -1125,6 +2398,12 @@ mod tests {
                 code: LedgerErrorCode::InsufficientFunds
             }
         ));
+        let history = state.grid_transfers_for(7, 1);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].direction, TRANSFER_ADD);
+        assert_eq!(history[1].direction, TRANSFER_TAKE);
+        assert!(state.grid_transfers_for(8, 1).is_empty());
+        assert!(state.grid_transfers_for(7, 2).is_empty());
         assert_eq!(state.validate(), Ok(()));
     }
 
@@ -1285,5 +2564,1402 @@ mod tests {
             }
         );
         assert_eq!(state.validate(), Ok(()));
+    }
+
+    fn custom_create(
+        client_id: &str,
+        params: GridParams,
+        risk: GridRisk,
+        reference: Option<Fixed>,
+        trigger: Option<GridTrigger>,
+    ) -> LedgerCommand {
+        LedgerCommand::CreateGrid {
+            client_strategy_id: client_id.to_string(),
+            user: 7,
+            target: 42,
+            symbol_id: 1,
+            params,
+            risk,
+            reference_price: reference,
+            trigger,
+            created_ts_ms: 100,
+        }
+    }
+
+    fn admission_policy_command(max_tp_sl_bucket: u32, price_bucket_ticks: u32) -> LedgerCommand {
+        LedgerCommand::SetGridAdmissionPolicy {
+            enabled: true,
+            max_grids_per_user: 10,
+            max_children_per_grid: 8,
+            max_active_grids: 100,
+            max_grids_per_symbol: 10,
+            max_same_fingerprint: 10,
+            max_trigger_bucket: 10,
+            max_tp_sl_bucket,
+            price_bucket_ticks,
+            max_grid_children_per_user: 100,
+            max_grid_children_per_symbol: 100,
+            reserved_risk_slots: 2,
+            entries_enabled: true,
+        }
+    }
+
+    fn default_risk() -> GridRisk {
+        GridRisk {
+            take_profit: Some(SCALE * 130_200 / 100_000),
+            stop_loss: Some(SCALE * 129_800 / 100_000),
+            range_action: Some(crate::grid::RANGE_ACTION_PAUSE),
+            exit_slippage_bps: 50,
+        }
+    }
+
+    fn place_manual(
+        state: &mut LedgerState,
+        user: UserId,
+        order_id: OrderId,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+    ) {
+        let (base, quote) = (crate::types::asset_id("GBP"), crate::types::asset_id("USD"));
+        let (hold_asset, hold_amount) = match side {
+            OrderSide::Buy => (quote, Fixed::notional(price, volume).unwrap()),
+            OrderSide::Sell => (base, volume),
+        };
+        let mut engine_order = Order::new(
+            match side {
+                OrderSide::Buy => EngineOrderSide::Buy,
+                OrderSide::Sell => EngineOrderSide::Sell,
+            },
+            price,
+            volume,
+            0,
+        );
+        engine_order.symbol_id = 1;
+        let response = state.apply(&LedgerCommand::PlaceIntent {
+            order_id,
+            client_key: order_id,
+            user,
+            target: 42,
+            side,
+            base_asset: base,
+            quote_asset: quote,
+            price,
+            volume,
+            hold_id: order_id,
+            hold_asset,
+            hold_amount,
+            engine_order,
+        });
+        assert!(response.is_ok(), "{response:?}");
+    }
+
+    fn grid_child_at(
+        state: &LedgerState,
+        strategy_id: u64,
+        side: OrderSide,
+        level: u32,
+    ) -> OrderIntent {
+        state
+            .orders
+            .values()
+            .find(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&strategy_id)
+                    && order.side == side
+                    && decode_grid_order_id(order.id)
+                        .is_some_and(|(_, order_level, _)| order_level == level)
+                    && !order.state.is_terminal()
+            })
+            .copied()
+            .expect("grid child at level")
+    }
+
+    fn apply_grid_fill_event(
+        state: &mut LedgerState,
+        sequence: u64,
+        counterparty: u64,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+        fee: Fixed,
+    ) -> crate::types::LedgerResponse {
+        let event = crate::types::EngineEvent {
+            event_id: matchengine_raft::match_result::EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: crate::types::EngineEventKind::Fill,
+            order_sequence: sequence,
+            counterparty_sequence: Some(counterparty),
+            previous_sequence: None,
+            side,
+            price,
+            volume,
+            notional: Fixed::notional(price, volume).unwrap(),
+            taker_fee: fee,
+            taker_fee_leg: crate::types::FeeLeg::Base,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: crate::types::FeeLeg::Quote,
+        };
+        state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 42,
+            engine_id: 1,
+            events: vec![event],
+        })
+    }
+
+    #[test]
+    fn fill_settlement_replenishes_opposite_child_with_fee_lot_rounding() {
+        let mut state = enabled_state();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("GBP"),
+                    amount: Fixed::from_units(100),
+                    external_ref: 9,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state
+                .apply(&create_command(Some(gbpusd_reference())))
+                .outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 1
+            }
+        );
+        let buy = grid_child_at(&state, 1, OrderSide::Buy, 3);
+        let initial_ids: Vec<OrderId> = state.orders.keys().copied().collect();
+        let parent_gbp = state.available(7, crate::types::asset_id("GBP"));
+        let parent_usd = state.available(7, crate::types::asset_id("USD"));
+        let strategy_gbp_before = state.strategy_available(7, 1, crate::types::asset_id("GBP"));
+        let sell_price = buy.price;
+        place_manual(
+            &mut state,
+            8,
+            9_000,
+            OrderSide::Sell,
+            sell_price,
+            Fixed::from_units(10),
+        );
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: buy.id,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: 9_000,
+            engine_id: 1,
+            engine_sequence: 2,
+        });
+        let fee = "0.003".parse::<Fixed>().unwrap();
+        let response = apply_grid_fill_event(
+            &mut state,
+            1,
+            2,
+            OrderSide::Buy,
+            sell_price,
+            Fixed::from_units(1),
+            fee,
+        );
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+            "{:?}",
+            response.outcome
+        );
+        assert_eq!(
+            state.order(buy.id).unwrap().state,
+            OrderState::PartiallyFilled
+        );
+        // One filled slice creates one opposite child at the next level even
+        // while the source child keeps its unfilled remainder working.
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.working_children, 9);
+        let created: Vec<OrderIntent> = state
+            .orders
+            .values()
+            .filter(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&1)
+                    && !initial_ids.contains(&order.id)
+            })
+            .copied()
+            .collect();
+        assert_eq!(created.len(), 1, "{created:?}");
+        let child = created[0];
+        assert_eq!(child.side, OrderSide::Sell);
+        assert_eq!(decode_grid_order_id(child.id).unwrap().1, 4);
+        assert_eq!(child.volume, "0.99".parse::<Fixed>().unwrap());
+        let target_price = state.grid_core_state(&record).unwrap().levels[4].price;
+        assert_eq!(child.price, Fixed::from_raw(target_price.raw()));
+        assert_eq!(
+            state.strategy_available(7, 1, crate::types::asset_id("GBP")),
+            strategy_gbp_before + "0.997".parse::<Fixed>().unwrap()
+                - "0.99".parse::<Fixed>().unwrap()
+        );
+        assert_eq!(
+            state.balance(
+                AccountOwner::Strategy {
+                    user: 7,
+                    strategy_id: 1
+                },
+                crate::types::asset_id("GBP"),
+                Bucket::Held
+            ),
+            "31.75".parse::<Fixed>().unwrap()
+        );
+        assert_eq!(
+            state.available(7, crate::types::asset_id("GBP")),
+            parent_gbp
+        );
+        assert_eq!(
+            state.available(7, crate::types::asset_id("USD")),
+            parent_usd
+        );
+        assert_eq!(state.validate(), Ok(()));
+        let restored = LedgerState::from_canonical(state.canonical());
+        assert_eq!(restored.state_hash().unwrap(), state.state_hash().unwrap());
+        restored.validate().unwrap();
+
+        // Replaying the same engine event is a no-op and never duplicates the
+        // opposite child.
+        let orders_before = state.orders.len();
+        let replay = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 42,
+            engine_id: 1,
+            events: vec![crate::types::EngineEvent {
+                event_id: matchengine_raft::match_result::EventId {
+                    log_index: 1,
+                    ordinal: 0,
+                },
+                kind: crate::types::EngineEventKind::Fill,
+                order_sequence: 1,
+                counterparty_sequence: Some(2),
+                previous_sequence: None,
+                side: OrderSide::Buy,
+                price: sell_price,
+                volume: Fixed::from_units(1),
+                notional: Fixed::notional(sell_price, Fixed::from_units(1)).unwrap(),
+                taker_fee: fee,
+                taker_fee_leg: crate::types::FeeLeg::Base,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: crate::types::FeeLeg::Quote,
+            }],
+        });
+        assert!(matches!(
+            replay.outcome,
+            LedgerOutcome::Ingested { skipped: 1, .. }
+        ));
+        assert_eq!(state.orders.len(), orders_before);
+    }
+
+    #[test]
+    fn post_only_rejection_marks_level_dormant_and_managed_cancel_amend_are_refused() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let buy = grid_child_at(&state, 1, OrderSide::Buy, 0);
+        let response = state.apply(&LedgerCommand::RejectOrder { order_id: buy.id });
+        assert!(response.is_ok(), "{response:?}");
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_ACTIVE);
+        assert_eq!(record.working_children, 7);
+        assert_eq!(record.dormant_levels, vec![0]);
+        assert!(state.order(buy.id).unwrap().state == OrderState::Rejected);
+        assert!(!state.holds.contains_key(&buy.hold_id));
+
+        let other = grid_child_at(&state, 1, OrderSide::Sell, 7);
+        assert_eq!(
+            state
+                .apply(&LedgerCommand::CancelIntent { order_id: other.id })
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridManagedOrder
+            }
+        );
+        assert_eq!(
+            state
+                .apply(&LedgerCommand::AmendIntent {
+                    order_id: other.id,
+                    new_price: other.price,
+                    new_volume: other.volume,
+                    new_hold_amount: other.hold_amount,
+                })
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridManagedOrder
+            }
+        );
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn external_child_cancel_fences_and_drains_to_paused_after_terminal_reconciliation() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let child = grid_child_at(&state, 1, OrderSide::Buy, 2);
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: child.id,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        let response = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 42,
+            engine_id: 1,
+            events: vec![crate::types::EngineEvent {
+                event_id: matchengine_raft::match_result::EventId {
+                    log_index: 1,
+                    ordinal: 0,
+                },
+                kind: crate::types::EngineEventKind::Cancelled,
+                order_sequence: 1,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: OrderSide::Buy,
+                price: Fixed::ZERO,
+                volume: Fixed::ZERO,
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: crate::types::FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: crate::types::FeeLeg::Quote,
+            }],
+        });
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Ingested { applied: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.fence_target, crate::grid::FENCE_PAUSE);
+        assert_eq!(record.working_children, 7);
+        assert_eq!(
+            record.pending_action.unwrap().kind,
+            crate::grid::PENDING_CHILD_MISSING
+        );
+        assert_eq!(
+            record.halt_reason,
+            Some(reason_code(core_types::StopReason::ChildMissing))
+        );
+        let cancels: Vec<_> = state
+            .outbox
+            .iter()
+            .filter(|((order_id, kind), record)| {
+                *kind == OutboxKind::Cancel
+                    && record.state == OutboxState::Pending
+                    && state
+                        .order(*order_id)
+                        .is_some_and(|order| !order.state.is_terminal())
+            })
+            .collect();
+        assert_eq!(cancels.len(), 7);
+        assert!(cancels.iter().all(|(key, _)| {
+            state.outbox_traffic_class.get(key) == Some(&crate::grid::TRAFFIC_RISK)
+        }));
+        let remaining: Vec<OrderId> = state
+            .orders
+            .iter()
+            .filter(|(_, order)| {
+                state.strategy_holds.get(&order.hold_id) == Some(&1) && !order.state.is_terminal()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for order_id in remaining {
+            assert!(
+                state
+                    .apply(&LedgerCommand::CancelOrder { order_id })
+                    .is_ok()
+            );
+        }
+        let drained = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(drained.status, STATUS_PAUSED);
+        assert_eq!(drained.working_children, 0);
+        assert_eq!(drained.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(drained.cancelled_qty, SCALE * 769 / 100 * 8);
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn replenishment_over_order_budget_records_pending_action_and_fences() {
+        let mut state = enabled_state();
+        state.apply(&LedgerCommand::SetGridAdmissionPolicy {
+            enabled: true,
+            max_grids_per_user: 10,
+            max_children_per_grid: 8,
+            max_active_grids: 100,
+            max_grids_per_symbol: 100,
+            max_same_fingerprint: 32,
+            max_trigger_bucket: 64,
+            max_tp_sl_bucket: 64,
+            price_bucket_ticks: 100,
+            max_grid_children_per_user: 8,
+            max_grid_children_per_symbol: 100,
+            reserved_risk_slots: 8,
+            entries_enabled: true,
+        });
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("GBP"),
+                    amount: Fixed::from_units(100),
+                    external_ref: 9,
+                })
+                .is_ok()
+        );
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let buy = grid_child_at(&state, 1, OrderSide::Buy, 3);
+        let price = buy.price;
+        place_manual(
+            &mut state,
+            8,
+            9_000,
+            OrderSide::Sell,
+            price,
+            Fixed::from_units(10),
+        );
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: buy.id,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: 9_000,
+            engine_id: 1,
+            engine_sequence: 2,
+        });
+        let response = apply_grid_fill_event(
+            &mut state,
+            1,
+            2,
+            OrderSide::Buy,
+            price,
+            Fixed::from_units(1),
+            Fixed::ZERO,
+        );
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Ingested { applied: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.fence_target, crate::grid::FENCE_PAUSE);
+        let pending = record.pending_action.unwrap();
+        assert_eq!(pending.kind, crate::grid::PENDING_REPLENISHMENT);
+        assert_eq!(
+            pending.reason,
+            reason_code(core_types::StopReason::OrderLimitBacklog)
+        );
+        assert_eq!(record.halt_reason, Some(pending.reason));
+        assert_eq!(pending.level, Some(4));
+        assert_eq!(pending.side, Some(0));
+        assert_eq!(pending.qty, Fixed::from_units(1).raw());
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn fenced_unbound_submits_retire_on_claim_and_drain_to_paused() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        assert!(
+            state
+                .apply(&LedgerCommand::FenceGrid {
+                    user: 7,
+                    strategy_id: 1,
+                    fence_target: crate::grid::FENCE_PAUSE,
+                    reason: reason_code(core_types::StopReason::UserPause),
+                    client_command_id: "pause-1".to_string(),
+                })
+                .is_ok()
+        );
+        assert_eq!(state.grid_strategies[&1].status, STATUS_STOPPING);
+        assert_eq!(state.grid_strategies[&1].working_children, 8);
+        let claim = state.apply(&LedgerCommand::ClaimOutbox {
+            worker: 1,
+            now_ms: 1_000,
+            lease_ms: 5_000,
+            limit: 100,
+            targets: Vec::new(),
+        });
+        assert!(claim.records.is_empty());
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_PAUSED);
+        assert_eq!(record.working_children, 0);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert!(
+            state
+                .strategy_holds
+                .keys()
+                .all(|hold_id| !state.holds.contains_key(hold_id))
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn grid_fill_and_replenishment_roll_back_with_an_invalid_engine_page() {
+        let mut state = enabled_state();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("GBP"),
+                    amount: Fixed::from_units(100),
+                    external_ref: 9,
+                })
+                .is_ok()
+        );
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let buy = grid_child_at(&state, 1, OrderSide::Buy, 3);
+        place_manual(
+            &mut state,
+            8,
+            9_000,
+            OrderSide::Sell,
+            buy.price,
+            Fixed::from_units(10),
+        );
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: buy.id,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: 9_000,
+            engine_id: 1,
+            engine_sequence: 2,
+        });
+        let before_canonical = state.canonical();
+        let orders_before = state.orders.len();
+        let record_before = state.grid_strategies.get(&1).unwrap().clone();
+        let fee = "0.003".parse::<Fixed>().unwrap();
+        let valid = crate::types::EngineEvent {
+            event_id: matchengine_raft::match_result::EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: crate::types::EngineEventKind::Fill,
+            order_sequence: 1,
+            counterparty_sequence: Some(2),
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: buy.price,
+            volume: Fixed::from_units(1),
+            notional: Fixed::notional(buy.price, Fixed::from_units(1)).unwrap(),
+            taker_fee: fee,
+            taker_fee_leg: crate::types::FeeLeg::Base,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: crate::types::FeeLeg::Quote,
+        };
+        let invalid = crate::types::EngineEvent {
+            event_id: matchengine_raft::match_result::EventId {
+                log_index: 2,
+                ordinal: 0,
+            },
+            order_sequence: 999,
+            ..valid
+        };
+        let response = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 42,
+            engine_id: 1,
+            events: vec![valid, invalid],
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::UnknownSequence
+            }
+        );
+        let mut after_canonical = state.canonical();
+        assert_eq!(after_canonical.seq, before_canonical.seq + 1);
+        after_canonical.seq = before_canonical.seq;
+        assert_eq!(
+            postcard::to_allocvec(&after_canonical).unwrap(),
+            postcard::to_allocvec(&before_canonical).unwrap()
+        );
+        assert_eq!(state.orders.len(), orders_before);
+        let record_after = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(
+            record_after.working_children,
+            record_before.working_children
+        );
+        assert_eq!(record_after.filled_qty, record_before.filled_qty);
+        assert_eq!(record_after.next_slice, record_before.next_slice);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn admission_caps_budget_and_traffic_classes_are_replicated() {
+        let mut state = enabled_state();
+        state.apply(&LedgerCommand::SetGridAdmissionPolicy {
+            enabled: true,
+            max_grids_per_user: 10,
+            max_children_per_grid: 8,
+            max_active_grids: 100,
+            max_grids_per_symbol: 10,
+            max_same_fingerprint: 1,
+            max_trigger_bucket: 1,
+            max_tp_sl_bucket: 10,
+            price_bucket_ticks: 1_000,
+            max_grid_children_per_user: 20,
+            max_grid_children_per_symbol: 20,
+            reserved_risk_slots: 2,
+            entries_enabled: true,
+        });
+        assert_eq!(
+            state
+                .apply(&create_command(Some(gbpusd_reference())))
+                .outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 1
+            }
+        );
+        // Same config fingerprint exceeds max_same_fingerprint=1.
+        assert_eq!(
+            state
+                .apply(&custom_create(
+                    "grid-same",
+                    gbpusd_params(),
+                    default_risk(),
+                    Some(gbpusd_reference()),
+                    None,
+                ))
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridCrowding
+            }
+        );
+        // A different config still fits the fingerprint cap, but the first
+        // symbol cap and order-count budget are enforced.
+        let mut other = gbpusd_params();
+        other.grid_count = 6;
+        assert!(
+            state
+                .apply(&LedgerCommand::SetGridAdmissionPolicy {
+                    enabled: true,
+                    max_grids_per_user: 10,
+                    max_children_per_grid: 8,
+                    max_active_grids: 100,
+                    max_grids_per_symbol: 10,
+                    max_same_fingerprint: 10,
+                    max_trigger_bucket: 10,
+                    max_tp_sl_bucket: 10,
+                    price_bucket_ticks: 1_000,
+                    max_grid_children_per_user: 8,
+                    max_grid_children_per_symbol: 20,
+                    reserved_risk_slots: 2,
+                    entries_enabled: true,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state
+                .apply(&custom_create(
+                    "grid-budget",
+                    other,
+                    default_risk(),
+                    Some(gbpusd_reference()),
+                    None,
+                ))
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridLimit
+            }
+        );
+
+        // Outbox claim reserves slots for non-grid traffic and prioritizes it.
+        place_manual(
+            &mut state,
+            7,
+            9_500,
+            OrderSide::Sell,
+            gbpusd_reference(),
+            "0.10".parse::<Fixed>().unwrap(),
+        );
+        let claim = state.apply(&LedgerCommand::ClaimOutbox {
+            worker: 1,
+            now_ms: 1_000,
+            lease_ms: 5_000,
+            limit: 4,
+            targets: Vec::new(),
+        });
+        assert_eq!(claim.records.len(), 3);
+        assert_eq!(claim.records[0].order_id, 9_500);
+        assert!(claim.records[1..].iter().all(|record| {
+            state
+                .outbox_traffic_class
+                .get(&(record.order_id, record.kind))
+                == Some(&crate::grid::TRAFFIC_GRID_LADDER)
+        }));
+
+        // Armed-trigger bucket cap.
+        let mut armed_params = gbpusd_params();
+        armed_params.grid_count = 5;
+        let trigger = GridTrigger {
+            price: SCALE * 129_500 / 100_000,
+            direction: crate::grid::TRIGGER_ABOVE,
+        };
+        state.apply(&LedgerCommand::SetGridAdmissionPolicy {
+            enabled: true,
+            max_grids_per_user: 10,
+            max_children_per_grid: 8,
+            max_active_grids: 100,
+            max_grids_per_symbol: 10,
+            max_same_fingerprint: 10,
+            max_trigger_bucket: 1,
+            max_tp_sl_bucket: 10,
+            price_bucket_ticks: 1_000,
+            max_grid_children_per_user: 20,
+            max_grid_children_per_symbol: 20,
+            reserved_risk_slots: 2,
+            entries_enabled: true,
+        });
+        assert!(
+            state
+                .apply(&custom_create(
+                    "armed-a",
+                    armed_params.clone(),
+                    default_risk(),
+                    None,
+                    Some(trigger),
+                ))
+                .is_ok()
+        );
+        let mut armed_params_b = armed_params;
+        armed_params_b.grid_count = 4;
+        assert_eq!(
+            state
+                .apply(&custom_create(
+                    "armed-b",
+                    armed_params_b,
+                    default_risk(),
+                    None,
+                    Some(trigger),
+                ))
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridCrowding
+            }
+        );
+    }
+
+    #[test]
+    fn fencing_drained_paused_grid_stops_immediately() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        assert!(
+            state
+                .apply(&LedgerCommand::FenceGrid {
+                    user: 7,
+                    strategy_id: 1,
+                    fence_target: crate::grid::FENCE_PAUSE,
+                    reason: reason_code(core_types::StopReason::UserPause),
+                    client_command_id: "pause-1".to_string(),
+                })
+                .is_ok()
+        );
+        let children: Vec<OrderId> = state
+            .orders
+            .values()
+            .filter(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&1) && !order.state.is_terminal()
+            })
+            .map(|order| order.id)
+            .collect();
+        for order_id in children {
+            state.apply(&LedgerCommand::CancelOrder { order_id });
+        }
+        assert_eq!(state.grid_strategies[&1].status, STATUS_PAUSED);
+        assert_eq!(state.grid_strategies[&1].working_children, 0);
+        let stopped = state.apply(&LedgerCommand::FenceGrid {
+            user: 7,
+            strategy_id: 1,
+            fence_target: crate::grid::FENCE_STOP,
+            reason: reason_code(core_types::StopReason::UserStop),
+            client_command_id: "stop-1".to_string(),
+        });
+        assert_eq!(
+            stopped.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 3
+            }
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_STOPPED);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(record.working_children, 0);
+        assert!(record.terminal_seq.is_some());
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn trigger_activation_out_of_range_and_over_budget_record_pending_failures() {
+        let mut state = enabled_state();
+        let trigger = GridTrigger {
+            price: SCALE * 129_500 / 100_000,
+            direction: crate::grid::TRIGGER_ABOVE,
+        };
+        let armed = match create_command(None) {
+            LedgerCommand::CreateGrid {
+                client_strategy_id,
+                user,
+                target,
+                params,
+                risk,
+                created_ts_ms,
+                ..
+            } => LedgerCommand::CreateGrid {
+                client_strategy_id,
+                user,
+                target,
+                symbol_id: 1,
+                params,
+                risk,
+                reference_price: None,
+                trigger: Some(trigger),
+                created_ts_ms,
+            },
+            _ => unreachable!(),
+        };
+        state.apply(&armed);
+        let out_of_range = state.apply(&LedgerCommand::ApplyGridObservationWithEvidence {
+            user: 7,
+            strategy_id: 1,
+            decision_id: 11,
+            epoch: 200,
+            revision: 1,
+            kind: OBS_START_TRIGGER,
+            price: Fixed::from_raw(SCALE * 131_000 / 100_000),
+            source: 0,
+            evidence: "kind=start_trigger;price=1.31;epoch=200".to_string(),
+        });
+        assert_eq!(
+            out_of_range.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 2
+            }
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, crate::grid::STATUS_FAILED);
+        assert_eq!(
+            record.pending_action.unwrap().kind,
+            crate::grid::PENDING_ACTIVATION
+        );
+        assert_eq!(
+            record.pending_action.unwrap().reason,
+            reason_code(core_types::StopReason::ReferenceOutOfRange)
+        );
+        assert_eq!(state.orders.len(), 0);
+        assert_eq!(
+            state.strategy_available(7, 1, crate::types::asset_id("GBP")),
+            Fixed::ZERO
+        );
+
+        // A second armed grid with a larger ladder trips the replicated
+        // per-grid child budget at activation and records a durable failure.
+        assert!(
+            state
+                .apply(&LedgerCommand::SetGridAdmissionPolicy {
+                    enabled: true,
+                    max_grids_per_user: 10,
+                    max_children_per_grid: 4,
+                    max_active_grids: 100,
+                    max_grids_per_symbol: 10,
+                    max_same_fingerprint: 10,
+                    max_trigger_bucket: 10,
+                    max_tp_sl_bucket: 10,
+                    price_bucket_ticks: 100,
+                    max_grid_children_per_user: 100,
+                    max_grid_children_per_symbol: 100,
+                    reserved_risk_slots: 2,
+                    entries_enabled: true,
+                })
+                .is_ok()
+        );
+        let mut armed_b = gbpusd_params();
+        armed_b.grid_count = 6;
+        let armed_b = custom_create(
+            "armed-over-budget",
+            armed_b,
+            default_risk(),
+            None,
+            Some(trigger),
+        );
+        assert!(state.apply(&armed_b).is_ok());
+        let activated = state.apply(&LedgerCommand::ApplyGridObservationWithEvidence {
+            user: 7,
+            strategy_id: 2,
+            decision_id: 12,
+            epoch: 201,
+            revision: 1,
+            kind: OBS_START_TRIGGER,
+            price: gbpusd_reference(),
+            source: 0,
+            evidence: "kind=start_trigger;price=1.3;epoch=201".to_string(),
+        });
+        assert_eq!(
+            activated.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 2,
+                revision: 2
+            }
+        );
+        let pending = state.grid_strategies[&2].pending_action.unwrap();
+        assert_eq!(pending.kind, crate::grid::PENDING_ACTIVATION);
+        assert_eq!(
+            pending.reason,
+            reason_code(core_types::StopReason::OrderLimitBacklog)
+        );
+        assert_eq!(state.grid_strategies[&2].status, crate::grid::STATUS_FAILED);
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn tp_and_sl_buckets_cap_independently_and_reject_zero_caps() {
+        let mut zero_policy = admission_policy_command(1, 1_000);
+        if let LedgerCommand::SetGridAdmissionPolicy {
+            max_grids_per_user, ..
+        } = &mut zero_policy
+        {
+            *max_grids_per_user = 0;
+        }
+
+        // TP bucket cap: same TP bucket with a different SL bucket still trips.
+        let mut state = enabled_state();
+        assert_eq!(
+            state.apply(&admission_policy_command(1, 1_000)).outcome,
+            LedgerOutcome::Empty
+        );
+        assert_eq!(
+            state
+                .apply(&create_command(Some(gbpusd_reference())))
+                .outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 1
+            }
+        );
+        let mut same_tp = gbpusd_params();
+        same_tp.grid_count = 6;
+        let same_tp_risk = GridRisk {
+            take_profit: Some(SCALE * 130_250 / 100_000),
+            stop_loss: Some(SCALE * 128_900 / 100_000),
+            ..default_risk()
+        };
+        assert_eq!(
+            state
+                .apply(&custom_create(
+                    "same-tp-bucket",
+                    same_tp,
+                    same_tp_risk,
+                    Some(gbpusd_reference()),
+                    None,
+                ))
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridCrowding
+            }
+        );
+
+        // SL bucket cap: a different TP bucket with the same SL bucket trips.
+        let mut sl_state = enabled_state();
+        assert_eq!(
+            sl_state.apply(&admission_policy_command(1, 1_000)).outcome,
+            LedgerOutcome::Empty
+        );
+        assert_eq!(
+            sl_state
+                .apply(&create_command(Some(gbpusd_reference())))
+                .outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 1
+            }
+        );
+        let mut same_sl = gbpusd_params();
+        same_sl.grid_count = 6;
+        let same_sl_risk = GridRisk {
+            take_profit: Some(SCALE * 131_200 / 100_000),
+            stop_loss: Some(SCALE * 129_850 / 100_000),
+            ..default_risk()
+        };
+        assert_eq!(
+            sl_state
+                .apply(&custom_create(
+                    "same-sl-bucket",
+                    same_sl,
+                    same_sl_risk,
+                    Some(gbpusd_reference()),
+                    None,
+                ))
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridCrowding
+            }
+        );
+
+        // Zero admission caps are rejected rather than silently clamped.
+        assert_eq!(
+            sl_state.apply(&zero_policy).outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridInvalid
+            }
+        );
+    }
+
+    #[test]
+    fn fill_of_last_draining_child_does_not_replenish_paused_grid() {
+        let mut state = enabled_state();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("GBP"),
+                    amount: Fixed::from_units(100),
+                    external_ref: 9,
+                })
+                .is_ok()
+        );
+        state.apply(&create_command(Some(gbpusd_reference())));
+        assert!(
+            state
+                .apply(&LedgerCommand::FenceGrid {
+                    user: 7,
+                    strategy_id: 1,
+                    fence_target: crate::grid::FENCE_PAUSE,
+                    reason: reason_code(core_types::StopReason::UserPause),
+                    client_command_id: "pause-1".to_string(),
+                })
+                .is_ok()
+        );
+        assert_eq!(state.grid_strategies[&1].status, STATUS_STOPPING);
+        let remaining = grid_child_at(&state, 1, OrderSide::Buy, 3);
+        let other_ids: Vec<OrderId> = state
+            .orders
+            .values()
+            .filter(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&1)
+                    && order.id != remaining.id
+                    && !order.state.is_terminal()
+            })
+            .map(|order| order.id)
+            .collect();
+        for order_id in other_ids {
+            state.apply(&LedgerCommand::CancelOrder { order_id });
+        }
+        assert_eq!(state.grid_strategies[&1].working_children, 1);
+        assert_eq!(state.grid_strategies[&1].status, STATUS_STOPPING);
+        place_manual(
+            &mut state,
+            8,
+            9_000,
+            OrderSide::Sell,
+            remaining.price,
+            Fixed::from_units(10),
+        );
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: remaining.id,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: 9_000,
+            engine_id: 1,
+            engine_sequence: 2,
+        });
+        let orders_before = state.orders.len();
+        let filled_before = state.grid_strategies[&1].filled_qty;
+        let response = apply_grid_fill_event(
+            &mut state,
+            1,
+            2,
+            OrderSide::Buy,
+            remaining.price,
+            remaining.volume,
+            Fixed::ZERO,
+        );
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+            "{:?}",
+            response.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_PAUSED);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(record.working_children, 0);
+        assert_eq!(state.orders.len(), orders_before);
+        assert_eq!(record.filled_qty, filled_before + remaining.volume.raw());
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn sell_fill_bound_violation_records_opposite_side_pending_and_fences() {
+        let mut state = enabled_state();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("USD"),
+                    amount: Fixed::from_units(100_000),
+                    external_ref: 9,
+                })
+                .is_ok()
+        );
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let sell = state
+            .orders
+            .values()
+            .find(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&1)
+                    && order.side == OrderSide::Sell
+                    && !order.state.is_terminal()
+            })
+            .copied()
+            .expect("grid sell child");
+        let level = decode_grid_order_id(sell.id).unwrap().1;
+        place_manual(
+            &mut state,
+            8,
+            9_100,
+            OrderSide::Buy,
+            sell.price,
+            Fixed::from_units(10),
+        );
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: sell.id,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: 9_100,
+            engine_id: 1,
+            engine_sequence: 2,
+        });
+        // Force the Long-mode bound to trip on a sell fill.
+        state.grid_strategies.get_mut(&1).unwrap().filled_qty = 0;
+        let response = apply_grid_fill_event(
+            &mut state,
+            2,
+            1,
+            OrderSide::Buy,
+            sell.price,
+            Fixed::from_units(1),
+            Fixed::ZERO,
+        );
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+            "{:?}",
+            response.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.fence_target, crate::grid::FENCE_PAUSE);
+        let pending = record.pending_action.unwrap();
+        assert_eq!(pending.kind, crate::grid::PENDING_REPLENISHMENT);
+        assert_eq!(
+            pending.reason,
+            reason_code(core_types::StopReason::RiskReplenishBlocked)
+        );
+        assert_eq!(
+            pending.key,
+            core::keys::pending_key(
+                core_types::StrategyId(1),
+                1,
+                core_types::PendingKind::Replenishment,
+            )
+        );
+        assert_eq!(pending.revision, 1);
+        assert_eq!(pending.level, Some(level));
+        assert_eq!(pending.side, Some(1)); // missing opposite buy child
+        assert_eq!(pending.qty, Fixed::from_units(1).raw());
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn evidence_observations_validate_epoch_source_revision_and_duplicate_replay() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let valid = LedgerCommand::ApplyGridObservationWithEvidence {
+            user: 7,
+            strategy_id: 1,
+            decision_id: 77,
+            epoch: 200,
+            revision: 1,
+            kind: OBS_TAKE_PROFIT,
+            price: Fixed::from_raw(SCALE * 130_200 / 100_000),
+            source: 0,
+            evidence: "kind=take_profit;price=1.302;epoch=200".to_string(),
+        };
+        let expect_rejected = |state: &mut LedgerState, command: LedgerCommand, code| {
+            assert_eq!(
+                state.apply(&command).outcome,
+                LedgerOutcome::Rejected { code }
+            );
+        };
+        let mut invalid_evidence = valid.clone();
+        if let LedgerCommand::ApplyGridObservationWithEvidence { evidence, .. } =
+            &mut invalid_evidence
+        {
+            evidence.clear();
+        }
+        expect_rejected(&mut state, invalid_evidence, LedgerErrorCode::GridInvalid);
+        let mut long_evidence = valid.clone();
+        if let LedgerCommand::ApplyGridObservationWithEvidence { evidence, .. } = &mut long_evidence
+        {
+            *evidence = "x".repeat(257);
+        }
+        expect_rejected(&mut state, long_evidence, LedgerErrorCode::GridInvalid);
+        let mut wrong_source = valid.clone();
+        if let LedgerCommand::ApplyGridObservationWithEvidence { source, .. } = &mut wrong_source {
+            *source = 1;
+        }
+        expect_rejected(&mut state, wrong_source, LedgerErrorCode::GridInvalid);
+        let mut stale_epoch = valid.clone();
+        if let LedgerCommand::ApplyGridObservationWithEvidence { epoch, .. } = &mut stale_epoch {
+            *epoch = 100;
+        }
+        expect_rejected(&mut state, stale_epoch, LedgerErrorCode::GridState);
+        let mut wrong_revision = valid.clone();
+        if let LedgerCommand::ApplyGridObservationWithEvidence { revision, .. } =
+            &mut wrong_revision
+        {
+            *revision = 2;
+        }
+        expect_rejected(&mut state, wrong_revision, LedgerErrorCode::GridState);
+
+        assert_eq!(
+            state.apply(&valid).outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 2
+            }
+        );
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.last_decision_id, Some(77));
+        assert_eq!(record.decision_watermark, 200);
+        assert_eq!(
+            record.pending_action.unwrap().kind,
+            crate::grid::PENDING_CLOSE
+        );
+
+        let mut restored = LedgerState::from_canonical(state.canonical());
+        restored.validate().unwrap();
+        let before = restored.grid_strategies.get(&1).unwrap().clone();
+        let orders = restored.orders.len();
+        assert_eq!(
+            restored.apply(&valid).outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 2
+            }
+        );
+        assert_eq!(restored.grid_strategies.get(&1).unwrap(), &before);
+        assert_eq!(restored.orders.len(), orders);
+        assert_eq!(restored.validate(), Ok(()));
+    }
+
+    #[test]
+    fn grid_child_level_counts_are_derived_once_per_shape() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        let counts = state.grid_level_working_child_counts(1);
+        let shape = state.grid_core_state(&record).unwrap();
+        assert_eq!(shape.levels.len(), 8);
+        assert!(counts.values().all(|count| *count == 1));
+        assert_eq!(
+            shape
+                .levels
+                .iter()
+                .map(|level| level.working_children)
+                .sum::<u32>(),
+            8
+        );
+    }
+
+    #[test]
+    fn terminal_grid_retention_keeps_funded_records_and_drops_old_empty_ones() {
+        let mut state = enabled_state();
+        let user = 7;
+        let asset = crate::types::asset_id("USD");
+        let make = |strategy_id: u64, terminal_seq: u64| GridStrategyRecord {
+            strategy_id,
+            owner_user_id: user,
+            target: 42,
+            client_strategy_id: format!("retired-{strategy_id}"),
+            semantics_version: 1,
+            status: STATUS_STOPPED,
+            fence_target: crate::grid::FENCE_NONE,
+            halt_reason: None,
+            stop_reason: None,
+            revision: 1,
+            params: gbpusd_params(),
+            risk: default_risk(),
+            trigger: None,
+            reference: Some(gbpusd_reference().raw()),
+            decision_watermark: 0,
+            last_fill_seq: 0,
+            working_children: 0,
+            next_slice: 1,
+            created_ts_ms: 1,
+            updated_seq: terminal_seq,
+            terminal_seq: Some(terminal_seq),
+            filled_qty: 0,
+            cancelled_qty: 0,
+            dormant_levels: Vec::new(),
+            pending_action: None,
+            last_decision_id: None,
+            config_fingerprint: 0,
+        };
+        for (id, seq) in [(10, 10), (11, 11), (12, 12)] {
+            state.grid_strategies.insert(id, make(id, seq));
+            state.grid_by_user.entry(user).or_default().push(id);
+        }
+        state.accounts.insert(
+            AccountKey {
+                owner: AccountOwner::Strategy {
+                    user,
+                    strategy_id: 10,
+                },
+                asset,
+                bucket: Bucket::Available,
+            },
+            Fixed::from_units(5),
+        );
+        state.prune_terminal_grids_for_user_to(user, 1);
+        assert!(state.grid_strategies.contains_key(&10));
+        assert!(state.grid_strategies.contains_key(&12));
+        assert!(!state.grid_strategies.contains_key(&11));
+    }
+
+    #[test]
+    fn grid_transfer_receipt_is_idempotent_after_audit_rows_are_gone() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let command = LedgerCommand::TransferStrategyFund {
+            user: 7,
+            strategy_id: 1,
+            direction: TRANSFER_ADD,
+            asset: crate::types::asset_id("USD"),
+            amount: Fixed::from_units(10),
+            client_transfer_id: "durable-idempotency-key".to_string(),
+            expected_revision: Some(1),
+        };
+        let original = state.apply(&command);
+        let before = state.available(7, crate::types::asset_id("USD"));
+        state.grid_transfers.clear();
+        let retry = state.apply(&command);
+        assert_eq!(retry.outcome, original.outcome);
+        assert_eq!(state.available(7, crate::types::asset_id("USD")), before);
+        assert!(state.grid_transfers.is_empty());
+        assert_eq!(
+            state
+                .grid_transfer_receipts
+                .get(&(1, transfer_hash(1, "durable-idempotency-key"))),
+            Some(&1)
+        );
     }
 }

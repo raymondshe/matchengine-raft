@@ -2166,6 +2166,109 @@ async fn terminal_submission_records_track_event_retention() {
     assert!(keys.contains(&"trigger"));
 }
 
+/// A queue held over budget by live orders must not turn every placement into
+/// a full queue scan. One placement examines at most one bounded batch.
+#[tokio::test]
+async fn submission_trim_is_bounded_when_live_records_keep_the_queue_over_budget() {
+    use crate::match_result::MemorySink;
+    use crate::order_book::Order;
+    use crate::order_book::OrderSide;
+    use openraft::Entry;
+    use openraft::EntryPayload;
+    use openraft::alias::EntryOf;
+
+    fn entry(
+        index: u64,
+        payload: EntryPayloadOf<MatchEngineTypeConfig>,
+    ) -> EntryOf<MatchEngineTypeConfig> {
+        Entry {
+            log_id: log_id(1, index),
+            payload,
+        }
+    }
+
+    let dir = tempdir();
+    let mut store = StateMachineStore::<MatchEngineTypeConfig>::open_with_limits(
+        dir.path(),
+        Arc::new(MemorySink::new()),
+        None,
+        100_000,
+        8,
+    )
+    .await
+    .unwrap();
+
+    let requests: Vec<_> = (0..SUBMISSION_TRIM_BATCH * 4)
+        .map(|index| {
+            MatchEngineRequest::place_with_client_id(
+                Order::new(OrderSide::Buy, 10_000.0 - index as f64, 1.0, 0),
+                format!("live-{index}"),
+            )
+        })
+        .collect();
+    store
+        .apply(futures::stream::iter(vec![Ok((
+            entry(
+                1,
+                EntryPayload::Normal(MatchEngineRequest::Batch { requests }),
+            ),
+            None,
+        ))]))
+        .await
+        .unwrap();
+
+    let before = {
+        let inner = store.inner().lock().await;
+        inner.submission_trim_examined
+    };
+    store
+        .apply(futures::stream::iter(vec![Ok((
+            entry(
+                2,
+                EntryPayload::Normal(MatchEngineRequest::place_with_client_id(
+                    Order::new(OrderSide::Buy, 1.0, 1.0, 0),
+                    "final",
+                )),
+            ),
+            None,
+        ))]))
+        .await
+        .unwrap();
+    let after = {
+        let inner = store.inner().lock().await;
+        inner.submission_trim_examined
+    };
+
+    assert_eq!(SUBMISSION_TRIM_BATCH as u64, after - before);
+    let content = store.to_content().await;
+    assert_eq!(SUBMISSION_TRIM_BATCH * 4 + 1, content.submissions.len());
+    assert_eq!(0, content.submissions_evicted);
+}
+
+/// Lazy eviction examines and removes at most one batch per pass; the explicit
+/// startup/retention path still trims down to the configured maximum.
+#[test]
+fn submission_trim_evicts_dead_records_in_bounded_batches() {
+    let mut inner = StateMachineStoreInner::<MatchEngineTypeConfig>::default();
+    for index in 0..200u64 {
+        inner.record_submission(&format!("dead-{index}"), index, index + 1, 0, 1);
+    }
+    assert_eq!(200, inner.submission_order.len());
+    assert_eq!(0, inner.submissions_evicted);
+
+    inner.max_submissions = 10;
+    let examined = inner.trim_submissions_batch(SUBMISSION_TRIM_BATCH);
+    assert_eq!(SUBMISSION_TRIM_BATCH, examined);
+    assert_eq!(SUBMISSION_TRIM_BATCH as u64, inner.submissions_evicted);
+    assert_eq!(200 - SUBMISSION_TRIM_BATCH, inner.submission_order.len());
+    assert!(inner.submission_scan_cursor.is_some());
+
+    inner.trim_submissions_all();
+    assert_eq!(10, inner.submission_order.len());
+    assert_eq!(190, inner.submissions_evicted);
+    assert_eq!(10, inner.submissions.len());
+}
+
 /// Events are replicated, bounded, paged and deduplicated by client id.
 #[tokio::test]
 async fn event_log_retains_pages_and_dedupes_submissions() {
@@ -2767,6 +2870,101 @@ async fn staged_snapshot_with_a_bad_checksum_is_rejected() {
         !staging_path.exists(),
         "a rejected install still removes its staging file"
     );
+}
+
+/// The builder enforces the same byte cap as the receiver: an oversized state
+/// is neither written to disk nor kept as the installable current snapshot.
+#[tokio::test]
+async fn oversized_snapshot_is_not_built_or_persisted() {
+    let dir = tempdir();
+    let mut store = StateMachineStore::<MatchEngineTypeConfig>::open(dir.path())
+        .unwrap()
+        .with_max_snapshot_bytes(8);
+    {
+        let mut inner = store.inner().lock().await;
+        inner.orderbook.place_order(&mut Order::new(
+            crate::order_book::OrderSide::Buy,
+            10.0,
+            2.0,
+            0,
+        ));
+        inner.last_applied_log = Some(log_id(1, 3));
+    }
+
+    let error = store.persist_snapshot().await.unwrap_err();
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert!(error.to_string().contains("exceeds limit of 8 bytes"));
+    assert!(!dir.path().join(SNAPSHOT_FILE).exists());
+
+    let error = store.build_snapshot().await.unwrap_err();
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert!(error.to_string().contains("exceeds limit of 8 bytes"));
+    assert!(!dir.path().join(SNAPSHOT_FILE).exists());
+    assert!(
+        store.inner().lock().await.current_snapshot.is_none(),
+        "an oversized snapshot is not installed as the current snapshot"
+    );
+}
+
+/// An oversized snapshot is rejected before it is decoded, written or
+/// installed, for both in-memory and staged bodies.
+#[tokio::test]
+async fn oversized_snapshot_is_not_installed() {
+    use crate::store::state_machine::STAGING_FILE_PREFIX;
+
+    let source_dir = tempdir();
+    let snapshot = {
+        let mut source =
+            StateMachineStore::<MatchEngineTypeConfig>::open(source_dir.path()).unwrap();
+        {
+            let mut inner = source.inner().lock().await;
+            inner.orderbook.place_order(&mut Order::new(
+                crate::order_book::OrderSide::Buy,
+                10.0,
+                2.0,
+                0,
+            ));
+            inner.last_applied_log = Some(log_id(1, 3));
+        }
+        source.build_snapshot().await.unwrap()
+    };
+    let bytes = snapshot.snapshot.clone().into_bytes().unwrap();
+    assert!(bytes.len() > 8);
+
+    let memory_dir = tempdir();
+    let mut memory_target = StateMachineStore::<MatchEngineTypeConfig>::open(memory_dir.path())
+        .unwrap()
+        .with_max_snapshot_bytes(8);
+    let error = memory_target
+        .install_snapshot(&snapshot.meta, SnapshotData::Memory(bytes))
+        .await
+        .unwrap_err();
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert!(error.to_string().contains("exceeds limit of 8 bytes"));
+    assert!(!memory_dir.path().join(SNAPSHOT_FILE).exists());
+    assert!(memory_target.to_content().await.orders.is_empty());
+
+    let staged_dir = tempdir();
+    let mut staged_target = StateMachineStore::<MatchEngineTypeConfig>::open(staged_dir.path())
+        .unwrap()
+        .with_max_snapshot_bytes(8);
+    let staged_bytes = snapshot.snapshot.clone().into_bytes().unwrap();
+    let staging_path = staged_dir
+        .path()
+        .join(format!("{STAGING_FILE_PREFIX}oversized.tmp"));
+    std::fs::write(&staging_path, &staged_bytes).unwrap();
+    let staged = StagedSnapshot::new(
+        &staging_path,
+        staged_bytes.len() as u64,
+        crc32fast::hash(&staged_bytes),
+    );
+    let error = staged_target
+        .install_snapshot(&snapshot.meta, SnapshotData::Staged(Arc::new(staged)))
+        .await
+        .unwrap_err();
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert!(!staged_dir.path().join(SNAPSHOT_FILE).exists());
+    assert!(staged_target.to_content().await.orders.is_empty());
 }
 
 #[tokio::test]

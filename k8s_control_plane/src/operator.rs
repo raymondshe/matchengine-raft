@@ -144,7 +144,17 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
         }
         let started = Instant::now();
         let mut next_resync = options.resync.max(Duration::from_secs(1));
-        match reconcile_once(&client, &options, &mut apply_cache, &http).await {
+        let fence = keeper.fence();
+        let result = with_leadership_fence(
+            &fence,
+            reconcile_once(&client, &options, &mut apply_cache, &http),
+        )
+        .await;
+        if fence.is_lost() {
+            metrics.set_leader(false);
+            bail!("leader lease lost; stopping reconciliation");
+        }
+        match result {
             Ok(stats) => {
                 if stats.option_retirements_pending > 0 || stats.delivery_retirements_pending > 0 {
                     // A retirement drain has a short grace window and live
@@ -207,6 +217,72 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
 
 struct LeaseKeeper {
     lost: watch::Receiver<bool>,
+}
+
+tokio::task_local! {
+    static LEADERSHIP_FENCE: LeaseFence;
+}
+
+/// Leadership state shared with an in-flight reconcile. The renewal task flips
+/// the watch channel on renewal failure, loss to another holder, or task exit;
+/// every mutating API call checks it immediately before sending the request.
+#[derive(Clone)]
+struct LeaseFence {
+    lost: watch::Receiver<bool>,
+}
+
+impl LeaseFence {
+    fn is_lost(&self) -> bool {
+        *self.lost.borrow() || self.lost.has_changed().is_err()
+    }
+
+    fn ensure_leader(&self) -> Result<()> {
+        if self.is_lost() {
+            bail!("leader lease lost; refusing to mutate")
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn cancelled(&self) {
+        let mut lost = self.lost.clone();
+        loop {
+            if *lost.borrow() {
+                return;
+            }
+            if lost.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Checks the leadership fence attached to the current reconcile. Mutations
+/// outside a fenced reconcile fail closed.
+fn ensure_leader() -> Result<()> {
+    match LEADERSHIP_FENCE.try_with(LeaseFence::ensure_leader) {
+        Ok(result) => result,
+        Err(_) => bail!("mutation attempted outside a leadership-fenced reconcile"),
+    }
+}
+
+/// Runs a reconcile under its leadership fence. Losing the Lease cancels the
+/// in-flight observation/probe/rollout future instead of waiting for it to
+/// finish and then selecting the next reconcile.
+async fn with_leadership_fence<T, F>(fence: &LeaseFence, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let guard = fence.clone();
+    LEADERSHIP_FENCE
+        .scope(fence.clone(), async move {
+            tokio::select! {
+                biased;
+                _ = guard.cancelled() => bail!("leader lease lost; stopping reconciliation"),
+                result = future => result,
+            }
+        })
+        .await
 }
 
 impl LeaseKeeper {
@@ -274,6 +350,12 @@ impl LeaseKeeper {
             }
         });
         Self { lost: rx }
+    }
+
+    fn fence(&self) -> LeaseFence {
+        LeaseFence {
+            lost: self.lost.clone(),
+        }
     }
 
     async fn lost(&mut self) {
@@ -779,6 +861,7 @@ fn render_options(shard: &SymbolShard, options: &OperatorOptions) -> RenderOptio
 async fn resolve_chain_anchor(
     catalog: &Catalog,
     service: &crate::model::OptionLedgerService,
+    http: &reqwest::Client,
 ) -> Result<String> {
     let listing = service
         .spec
@@ -799,11 +882,9 @@ async fn resolve_chain_anchor(
                     "strike.anchor is previous_close but strike.previousCloseUrl is empty; set a closing-price endpoint or use live_index/fixed"
                 );
             }
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(3))
-                .build()?;
-            let value: Value = client
+            let value: Value = http
                 .get(url)
+                .timeout(Duration::from_secs(3))
                 .send()
                 .await
                 .with_context(|| format!("GET {url}"))?
@@ -865,12 +946,10 @@ async fn resolve_chain_anchor(
                     anyhow!("no options pricer target for underlying {code}; cannot resolve {code} anchor")
                 })?;
             let id = option_underlying_id(code);
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(2))
-                .build()?;
             let url = format!("{}/v1/mark/{id}", base.trim_end_matches('/'));
-            let value: Value = client
+            let value: Value = http
                 .get(&url)
+                .timeout(Duration::from_secs(2))
                 .send()
                 .await
                 .with_context(|| format!("GET {url}"))?
@@ -986,6 +1065,7 @@ async fn delete_generated_object(
 ) -> Result<bool> {
     let api =
         Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &kind.api_resource());
+    ensure_leader()?;
     match api.delete(name, &DeleteParams::default()).await {
         Ok(_) => Ok(true),
         Err(kube::Error::Api(error)) if error.code == 404 => Ok(false),
@@ -1161,6 +1241,7 @@ async fn mark_option_date_retired(
         namespace,
         &CrdKind::OptionLedgerService.api_resource(),
     );
+    ensure_leader()?;
     api.patch(
         &service.name,
         &PatchParams::default(),
@@ -1673,6 +1754,7 @@ async fn patch_option_retire_since_object(
 ) -> Result<bool> {
     let api =
         Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &kind.api_resource());
+    ensure_leader()?;
     match api
         .patch(
             name,
@@ -1903,7 +1985,7 @@ async fn worker_and_target_drain_complete(
             return false;
         };
         let url = format!("http://{ip}:9090/processes");
-        let Ok(response) = http.get(&url).send().await else {
+        let Ok(response) = http.get(&url).timeout(Duration::from_secs(2)).send().await else {
             return false;
         };
         if !response.status().is_success() {
@@ -1969,7 +2051,8 @@ async fn engine_drain_complete(
                     return false;
                 };
                 let url = format!("http://{ip}:9090/processes");
-                let Ok(response) = http.get(&url).send().await else {
+                let Ok(response) = http.get(&url).timeout(Duration::from_secs(2)).send().await
+                else {
                     return false;
                 };
                 if !response.status().is_success() {
@@ -2032,12 +2115,12 @@ struct OptionRetireOutcome {
 /// feeds and engine children have drained does the operator delete the
 /// generated CRs and date shard. Ledger settlement history is never touched;
 /// PVCs then follow the shard retention path.
-async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOutcome {
+async fn retire_option_chains(
+    client: &Client,
+    view: &CrdView,
+    http: &reqwest::Client,
+) -> OptionRetireOutcome {
     let catalog = &view.catalog;
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     let now = crate::store::now_epoch().saturating_mul(1_000);
     let mut outcome = OptionRetireOutcome::default();
     for service in catalog.option_ledger_services.values() {
@@ -2067,7 +2150,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                 .iter()
                 .any(|chain| admin_dates.contains(&chain.date) && chain.admin_close);
         let summary = if needs_ledger {
-            fetch_option_ledger_summary(&http, service, namespace).await
+            fetch_option_ledger_summary(http, service, namespace).await
         } else {
             None
         };
@@ -2153,6 +2236,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                             namespace,
                             &CrdKind::OptionLedgerService.api_resource(),
                         );
+                        ensure_leader()?;
                         api.patch(
                             &service.name,
                             &PatchParams::default(),
@@ -2181,6 +2265,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                             namespace,
                             &CrdKind::Route.api_resource(),
                         );
+                        ensure_leader()?;
                         match api
                             .patch(
                                 route_name,
@@ -2210,6 +2295,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                             namespace,
                             &CrdKind::Deployment.api_resource(),
                         );
+                        ensure_leader()?;
                         match api
                             .patch(
                                 deployment_name,
@@ -2263,14 +2349,14 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                     continue;
                 }
                 if !worker_and_target_drain_complete(
-                    client, &http, catalog, service, namespace, chain,
+                    client, http, catalog, service, namespace, chain,
                 )
                 .await
                 {
                     pending += 1;
                     continue;
                 }
-                if !engine_drain_complete(client, &http, catalog, namespace, chain).await {
+                if !engine_drain_complete(client, http, catalog, namespace, chain).await {
                     pending += 1;
                     continue;
                 }
@@ -2349,6 +2435,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                             namespace,
                             &CrdKind::Shard.api_resource(),
                         );
+                        ensure_leader()?;
                         match api
                             .patch(
                                 &shard_name,
@@ -2375,6 +2462,7 @@ async fn retire_option_chains(client: &Client, view: &CrdView) -> OptionRetireOu
                             namespace,
                             &CrdKind::Shard.api_resource(),
                         );
+                        ensure_leader()?;
                         match api
                             .patch(
                                 &shard_name,
@@ -2482,6 +2570,7 @@ async fn apply_generated_object(
             }
         }
         Err(kube::Error::Api(error)) if error.code == 404 => {
+            ensure_leader()?;
             match api.create(&PostParams::default(), &object).await {
                 Ok(_) => Ok(true),
                 Err(kube::Error::Api(error)) if error.code == 409 => {
@@ -2535,21 +2624,18 @@ fn delivery_chain_labels(service: &str, family: &str) -> BTreeMap<String, String
 async fn materialize_delivery_chains(
     client: &Client,
     catalog: &Catalog,
+    http: &reqwest::Client,
 ) -> (bool, BTreeSet<String>, usize) {
     let mut changed = false;
     let mut failed = BTreeSet::new();
     let mut creates = 0;
     let now_ms = crate::store::now_epoch().saturating_mul(1_000);
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     for service in catalog.delivery_ledger_services.values() {
         if !delivery_listing_enabled_for_operator(service) {
             continue;
         }
         let namespace = namespace_or_default(&service.namespace);
-        let statuses = fetch_delivery_ledger_statuses(&http, service, namespace).await;
+        let statuses = fetch_delivery_ledger_statuses(http, service, namespace).await;
         let materialized = match crate::delivery_chain::materialize_with_status(
             catalog,
             service,
@@ -2667,6 +2753,7 @@ async fn materialize_delivery_chains(
                     namespace,
                     &CrdKind::DeliveryLedgerService.api_resource(),
                 );
+                ensure_leader()?;
                 api.patch(
                     &service.name,
                     &PatchParams::default(),
@@ -2734,7 +2821,12 @@ async fn fetch_delivery_ledger_statuses(
         dns_label(&service.name),
         service.spec.api_port.saturating_add(2)
     );
-    let response = http.get(&console_url).send().await.ok()?;
+    let response = http
+        .get(&console_url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -2872,6 +2964,7 @@ async fn patch_delivery_retire_since(
         namespace,
         &CrdKind::DeliveryLedgerService.api_resource(),
     );
+    ensure_leader()?;
     match api
         .patch(
             service,
@@ -2941,7 +3034,8 @@ async fn delivery_engine_drain_complete(
                     return false;
                 };
                 let url = format!("http://{ip}:9090/processes");
-                let Ok(response) = http.get(&url).send().await else {
+                let Ok(response) = http.get(&url).timeout(Duration::from_secs(2)).send().await
+                else {
                     return false;
                 };
                 if !response.status().is_success() {
@@ -3038,6 +3132,7 @@ async fn remove_retired_symbol_from_market_data(
             namespace,
             &CrdKind::MarketData.api_resource(),
         );
+        ensure_leader()?;
         api.patch(
             &service.name,
             &PatchParams::default(),
@@ -3223,7 +3318,7 @@ async fn delivery_drain_complete(
             return false;
         };
         let url = format!("http://{ip}:9090/processes");
-        let Ok(response) = http.get(&url).send().await else {
+        let Ok(response) = http.get(&url).timeout(Duration::from_secs(2)).send().await else {
             return false;
         };
         if !response.status().is_success() {
@@ -3270,12 +3365,12 @@ async fn delivery_drain_complete(
 /// are then disabled, worker/target/registration/process drains verified
 /// after the grace window, and finally generated CRs are deleted. Ledger
 /// settlement history and the retired-contract record are retained.
-async fn retire_delivery_contracts(client: &Client, view: &CrdView) -> DeliveryRetireOutcome {
+async fn retire_delivery_contracts(
+    client: &Client,
+    view: &CrdView,
+    http: &reqwest::Client,
+) -> DeliveryRetireOutcome {
     let catalog = &view.catalog;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     let now = crate::store::now_epoch().saturating_mul(1_000);
     let mut outcome = DeliveryRetireOutcome::default();
     for service in catalog.delivery_ledger_services.values() {
@@ -3283,7 +3378,7 @@ async fn retire_delivery_contracts(client: &Client, view: &CrdView) -> DeliveryR
             continue;
         }
         let namespace = namespace_or_default(&service.namespace);
-        let statuses = fetch_delivery_ledger_statuses(&http, service, namespace).await;
+        let statuses = fetch_delivery_ledger_statuses(http, service, namespace).await;
         let result: Result<(bool, usize)> = async {
             let mut changed = false;
             let mut pending = 0usize;
@@ -3323,6 +3418,7 @@ async fn retire_delivery_contracts(client: &Client, view: &CrdView) -> DeliveryR
                     namespace,
                     &CrdKind::DeliveryLedgerService.api_resource(),
                 );
+                ensure_leader()?;
                 api.patch(
                     &service.name,
                     &PatchParams::default(),
@@ -3385,6 +3481,7 @@ async fn retire_delivery_contracts(client: &Client, view: &CrdView) -> DeliveryR
                         namespace,
                         &CrdKind::Deployment.api_resource(),
                     );
+                    ensure_leader()?;
                     match api
                         .patch(
                             &deployment.name,
@@ -3416,6 +3513,7 @@ async fn retire_delivery_contracts(client: &Client, view: &CrdView) -> DeliveryR
                         namespace,
                         &CrdKind::Route.api_resource(),
                     );
+                    ensure_leader()?;
                     match api
                         .patch(
                             &route.name,
@@ -3459,7 +3557,7 @@ async fn retire_delivery_contracts(client: &Client, view: &CrdView) -> DeliveryR
                 }
                 if !delivery_drain_complete(
                     client,
-                    &http,
+                    http,
                     catalog,
                     view,
                     service,
@@ -3555,6 +3653,7 @@ fn option_chain_listing_partial(chain: &OptionChainStatus) -> bool {
 async fn materialize_option_chains(
     client: &Client,
     catalog: &Catalog,
+    http: &reqwest::Client,
 ) -> (bool, BTreeSet<String>, usize) {
     let mut changed = false;
     let mut failed = BTreeSet::new();
@@ -3577,7 +3676,7 @@ async fn materialize_option_chains(
             );
             continue;
         }
-        let anchor = match resolve_chain_anchor(catalog, service).await {
+        let anchor = match resolve_chain_anchor(catalog, service, http).await {
             Ok(anchor) => anchor,
             Err(error) => {
                 // The pricer that serves a live-index anchor is created by the
@@ -3716,6 +3815,7 @@ async fn materialize_option_chains(
                     namespace,
                     &CrdKind::OptionLedgerService.api_resource(),
                 );
+                ensure_leader()?;
                 api.patch(
                     &service.name,
                     &PatchParams::default(),
@@ -3801,19 +3901,19 @@ async fn reconcile_once(
     let mut failed_delivery_ledger_services = BTreeSet::new();
     if !options.dry_run {
         let (chain_changed, chain_failed, chain_creates) =
-            materialize_option_chains(client, &view.catalog).await;
+            materialize_option_chains(client, &view.catalog, http).await;
         if chain_changed {
             // Retirement must see bindings/objects materialized in the same
             // reconcile, otherwise its binding patch could overwrite them.
             view = load_view(client, options.namespace.as_deref()).await?;
         }
-        let retire = retire_option_chains(client, &view).await;
+        let retire = retire_option_chains(client, &view, http).await;
         stats.option_chain_creates = chain_creates;
         stats.option_retirements_pending = retire.pending;
         failed_option_ledger_services.extend(chain_failed);
         failed_option_ledger_services.extend(retire.failed.iter().cloned());
         let (delivery_changed, delivery_failed, delivery_creates) =
-            materialize_delivery_chains(client, &view.catalog).await;
+            materialize_delivery_chains(client, &view.catalog, http).await;
         stats.delivery_chain_creates = delivery_creates;
         failed_delivery_ledger_services.extend(delivery_failed);
         if retire.changed || delivery_changed {
@@ -3821,7 +3921,7 @@ async fn reconcile_once(
             // appended or removed bindings in this same reconcile.
             view = load_view(client, options.namespace.as_deref()).await?;
         }
-        let retire_delivery = retire_delivery_contracts(client, &view).await;
+        let retire_delivery = retire_delivery_contracts(client, &view, http).await;
         stats.delivery_retirements_pending = retire_delivery.pending;
         failed_delivery_ledger_services.extend(retire_delivery.failed.iter().cloned());
         if retire_delivery.changed {
@@ -4061,15 +4161,16 @@ async fn reconcile_once(
     let observations = observe_catalog(&view.catalog, options, http).await;
     let market_data_observations = observe_market_data(client, &view.catalog, options, http).await;
     let order_system_statuses = observe_order_systems(client, &view.catalog).await;
-    let ledger_observations = observe_ledger_services(client, &view.catalog).await;
+    let ledger_observations = observe_ledger_services(client, &view.catalog, http).await;
     let perp_ledger_observations = observe_perp_ledger_services(client, &view.catalog).await;
     let delivery_ledger_observations =
         observe_delivery_ledger_services(client, &view.catalog).await;
-    let option_ledger_observations = observe_option_ledger_services(client, &view.catalog).await;
+    let option_ledger_observations =
+        observe_option_ledger_services(client, &view.catalog, http).await;
     let trading_terminal_statuses = observe_trading_terminals(client, &view.catalog).await;
     stats.trading_terminal_statuses = trading_terminal_statuses.len();
     if !options.dry_run {
-        let actions = actuate_catalog(&view.catalog, &observations, options).await;
+        let actions = actuate_catalog(&view.catalog, &observations, options, http).await;
         stats.bootstraps = actions.bootstraps;
         stats.membership_changes = actions.membership_changes;
         stats.config_writes = actions.config_writes;
@@ -4080,9 +4181,10 @@ async fn reconcile_once(
             &observations,
             &market_data_observations,
             options,
+            http,
         )
         .await?;
-        let rollout = rollout_shards(client, &view.catalog, &observations).await?;
+        let rollout = rollout_shards(client, &view.catalog, &observations, http).await?;
         stats.rollouts = rollout.actions;
         stats.ledger_rollouts =
             rollout_ledger_services(client, &view.catalog, &ledger_observations).await?;
@@ -4213,6 +4315,7 @@ async fn project_live_contracts(
             &CrdKind::LiveContract.api_resource(),
         );
         if update.created {
+            ensure_leader()?;
             api.create(
                 &PostParams::default(),
                 &crd::live_contract_object(&update.contract, namespace),
@@ -4220,6 +4323,7 @@ async fn project_live_contracts(
             .await
             .with_context(|| format!("create LiveContract {namespace}/{}", update.contract.name))?;
         } else if update.spec_changed {
+            ensure_leader()?;
             api.patch(
                 &update.contract.name,
                 &PatchParams::default(),
@@ -4229,6 +4333,7 @@ async fn project_live_contracts(
             .with_context(|| format!("patch LiveContract {} spec", update.contract.name))?;
         }
         // CRD status is a subresource; write it explicitly even after create.
+        ensure_leader()?;
         api.patch_status(
             &update.contract.name,
             &PatchParams::default(),
@@ -4285,6 +4390,7 @@ async fn prune_live_contracts(
         );
         match tombstone_action(&contract.status, now_ms) {
             TombstoneAction::Delete => {
+                ensure_leader()?;
                 match api.delete(name, &DeleteParams::default()).await {
                     Ok(_) => writes += 1,
                     Err(kube::Error::Api(error)) if error.code == 404 => {}
@@ -4311,6 +4417,7 @@ async fn prune_live_contracts(
         status.revision = status.revision.saturating_add(1);
         status.observed_revision = status.revision;
         status.updated_at_ms = now_ms;
+        ensure_leader()?;
         api.patch_status(
             name,
             &PatchParams::default(),
@@ -4330,6 +4437,7 @@ async fn apply_object(client: &Client, key: &WorkloadKey, object: &Value) -> Res
         &key.kind.api_resource(),
     );
     let params = PatchParams::apply(FIELD_MANAGER).force();
+    ensure_leader()?;
     match api.patch(&key.name, &params, &Patch::Apply(object)).await {
         Ok(_) => Ok(()),
         Err(error) if key.kind == WorkloadKind::StatefulSet && is_validation_error(&error) => {
@@ -4346,6 +4454,7 @@ async fn apply_object(client: &Client, key: &WorkloadKey, object: &Value) -> Res
                 "server-side apply failed; retrying StatefulSet with a merge patch"
             );
             let params = PatchParams::default();
+            ensure_leader()?;
             api.patch(&key.name, &params, &Patch::Merge(object))
                 .await
                 .with_context(|| {
@@ -4509,6 +4618,7 @@ async fn prune_objects(
                 &namespace,
                 &kind.api_resource(),
             );
+            ensure_leader()?;
             match namespaced.delete(&name, &DeleteParams::default()).await {
                 Ok(_) => {
                     info!(?kind, namespace, name, "pruned managed object");
@@ -4609,15 +4719,61 @@ struct LogIdProbe {
     index: u64,
 }
 
+/// Maximum number of pod probes in flight across the whole catalog.
+const CATALOG_PROBE_CONCURRENCY: usize = 32;
+/// Total wall-clock budget for one catalog-wide probe pass. Probes still
+/// outstanding at the deadline are dropped and their deployments fall back to
+/// the unready/Pending shape until the next reconcile.
+const CATALOG_OBSERVATION_BUDGET: Duration = Duration::from_secs(10);
+
+/// Runs independent probe futures with one catalog-wide concurrency bound and
+/// a total time budget. Results completed before the deadline are retained so
+/// one black-holed endpoint cannot serialize or stall the rest of the catalog.
+async fn collect_probes<F, T>(
+    probes: Vec<F>,
+    concurrency: usize,
+    budget: Duration,
+) -> (Vec<T>, bool)
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut stream = futures::stream::iter(probes).buffer_unordered(concurrency.max(1));
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut results = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(value)) => results.push(value),
+            Ok(None) => return (results, false),
+            Err(_) => return (results, true),
+        }
+    }
+}
+
 async fn observe_catalog(
     catalog: &Catalog,
     options: &OperatorOptions,
     http: &reqwest::Client,
 ) -> Observations {
+    observe_catalog_with_budget(catalog, options, http, CATALOG_OBSERVATION_BUDGET).await
+}
+
+async fn observe_catalog_with_budget(
+    catalog: &Catalog,
+    options: &OperatorOptions,
+    http: &reqwest::Client,
+    budget: Duration,
+) -> Observations {
+    struct Target<'a> {
+        shard: &'a SymbolShard,
+        deployment: &'a SymbolDeployment,
+        desired_config: Option<Value>,
+    }
+
     let mut observations = BTreeMap::new();
+    let mut targets = Vec::new();
+    let mut probes = Vec::new();
     for shard in catalog.shards.values() {
         for deployment in catalog.shard_deployments(&shard.name) {
-            let deployment = deployment.clone();
             if deployment.spec.desired_state == DeploymentState::Disabled {
                 observations.insert(
                     deployment.name.clone(),
@@ -4632,22 +4788,55 @@ async fn observe_catalog(
                 .symbols
                 .get(&deployment.spec.symbol_ref)
                 .map(desired_symbol_config);
-            let futures = (0..shard.spec.replicas).map(|pod| {
+            targets.push(Target {
+                shard,
+                deployment,
+                desired_config,
+            });
+            for pod in 0..shard.spec.replicas {
                 let http = http.clone();
                 let shard = shard.clone();
                 let deployment = deployment.clone();
+                let deployment_name = deployment.name.clone();
                 let timeout = options.observe_timeout;
-                async move { observe_pod(&http, &shard, &deployment, pod, timeout).await }
-            });
-            let pods: Vec<PodObservation> = futures::stream::iter(futures)
-                .buffer_unordered(16)
-                .collect()
-                .await;
-            observations.insert(
-                deployment.name.clone(),
-                deployment_observation(shard, &deployment, pods, desired_config.as_ref()),
-            );
+                probes.push(async move {
+                    let observation = observe_pod(&http, &shard, &deployment, pod, timeout).await;
+                    (deployment_name, observation)
+                });
+            }
         }
+    }
+    let total = probes.len();
+    let (results, timed_out) = collect_probes(probes, CATALOG_PROBE_CONCURRENCY, budget).await;
+    let mut pods_by_deployment: BTreeMap<String, Vec<PodObservation>> = BTreeMap::new();
+    for (deployment, observation) in results {
+        pods_by_deployment
+            .entry(deployment)
+            .or_default()
+            .push(observation);
+    }
+    if timed_out {
+        let completed: usize = pods_by_deployment.values().map(Vec::len).sum();
+        warn!(
+            probes = total,
+            completed,
+            budget_ms = budget.as_millis() as u64,
+            "catalog observation budget exhausted; continuing with partial probe results"
+        );
+    }
+    for target in targets {
+        let pods = pods_by_deployment
+            .remove(&target.deployment.name)
+            .unwrap_or_default();
+        observations.insert(
+            target.deployment.name.clone(),
+            deployment_observation(
+                target.shard,
+                target.deployment,
+                pods,
+                target.desired_config.as_ref(),
+            ),
+        );
     }
     observations
 }
@@ -5019,6 +5208,15 @@ pub(crate) async fn observe_pod(
         "http://{workload}-{pod}.{workload}-headless.{namespace}.svc.cluster.local:{}",
         deployment.spec.placement.http_port
     );
+    observe_pod_base(http, &base, pod, timeout).await
+}
+
+async fn observe_pod_base(
+    http: &reqwest::Client,
+    base: &str,
+    pod: u8,
+    timeout: Duration,
+) -> PodObservation {
     let health_url = format!("{base}/health");
     let metrics_url = format!("{base}/metrics");
     let pretrade_url = format!("{base}/pretrade/status");
@@ -5218,6 +5416,7 @@ async fn post_json_with_header(
     if let Some((name, value)) = header {
         request = request.header(name, value);
     }
+    ensure_leader()?;
     let response = request
         .send()
         .await
@@ -5238,8 +5437,8 @@ async fn actuate_catalog(
     catalog: &Catalog,
     observations: &Observations,
     options: &OperatorOptions,
+    http: &reqwest::Client,
 ) -> ActuationStats {
-    let http = reqwest::Client::new();
     let mut stats = ActuationStats::default();
     for shard in catalog.shards.values() {
         if !shard_actuation_allowed(shard) {
@@ -5281,7 +5480,7 @@ async fn actuate_catalog(
             if voters.is_empty() && known.is_empty() {
                 let endpoints = voter_endpoints(shard, deployment);
                 match post_json(
-                    &http,
+                    http,
                     &process_url(shard, deployment, 0, "init"),
                     &json!(endpoints),
                     options.observe_timeout,
@@ -5313,7 +5512,7 @@ async fn actuate_catalog(
                             .map(|(_, address)| address)
                             .unwrap_or_default();
                         match post_json(
-                            &http,
+                            http,
                             &process_url(shard, deployment, leader, "add-learner"),
                             &json!([id, address]),
                             options.observe_timeout,
@@ -5377,7 +5576,7 @@ async fn actuate_catalog(
                     Some(_) => {}
                 }
                 match post_json(
-                    &http,
+                    http,
                     &process_url(shard, deployment, leader, "change-membership"),
                     &json!(desired_ids),
                     options.observe_timeout,
@@ -5411,7 +5610,7 @@ async fn actuate_catalog(
                 }
             });
             match post_json(
-                &http,
+                http,
                 &process_url(
                     shard,
                     deployment,
@@ -5449,10 +5648,10 @@ async fn execute_migrations(
     observations: &Observations,
     market_data: &BTreeMap<String, MarketDataObservation>,
     options: &OperatorOptions,
+    http: &reqwest::Client,
 ) -> Result<usize> {
-    let http = reqwest::Client::new();
     let mut actions = finish_cutovers(client, view, observations, market_data).await?;
-    actions += rollback_migrations(client, view, observations, options).await?;
+    actions += rollback_migrations(client, view, observations, options, http).await?;
 
     for deployment in view.catalog.deployments.values() {
         if deployment.spec.desired_state != DeploymentState::Shadow {
@@ -5569,7 +5768,7 @@ async fn execute_migrations(
                     continue;
                 };
                 match post_json(
-                    &http,
+                    http,
                     &process_url(source_shard, source, leader, "add-learner"),
                     &json!([id, address]),
                     options.observe_timeout,
@@ -5627,7 +5826,7 @@ async fn execute_migrations(
             continue;
         }
         match post_json(
-            &http,
+            http,
             &process_url(source_shard, source, leader, "change-membership"),
             &json!(target_ids),
             options.observe_timeout,
@@ -5771,8 +5970,8 @@ async fn rollback_migrations(
     view: &CrdView,
     observations: &Observations,
     options: &OperatorOptions,
+    http: &reqwest::Client,
 ) -> Result<usize> {
-    let http = reqwest::Client::new();
     let mut actions = 0;
     for route in view.catalog.routes.values() {
         if route.spec.state != RouteState::Rollback {
@@ -5901,7 +6100,7 @@ async fn rollback_migrations(
                     continue;
                 };
                 match post_json(
-                    &http,
+                    http,
                     &process_url(target_shard, target, leader, "add-learner"),
                     &json!([id, address]),
                     options.observe_timeout,
@@ -5941,7 +6140,7 @@ async fn rollback_migrations(
             continue;
         }
         match post_json(
-            &http,
+            http,
             &process_url(target_shard, target, leader, "change-membership"),
             &json!(source_ids),
             options.observe_timeout,
@@ -6016,6 +6215,7 @@ async fn patch_spec(
     let namespace = namespace_or_default(namespace);
     let api =
         Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &kind.api_resource());
+    ensure_leader()?;
     api.patch(
         name,
         &PatchParams::default(),
@@ -6108,6 +6308,7 @@ async fn label_shard_pvcs(client: &Client, view: &CrdView) -> Result<usize> {
                 continue;
             }
             let patch = json!({ "metadata": { "labels": &desired } });
+            ensure_leader()?;
             api.patch(&name, &PatchParams::default(), &Patch::Merge(patch))
                 .await
                 .with_context(|| format!("label PVC {namespace}/{name}"))?;
@@ -6171,6 +6372,7 @@ async fn reconcile_retention(
                         }
                     }
                 });
+                ensure_leader()?;
                 api.patch(name, &PatchParams::default(), &Patch::Merge(patch))
                     .await
                     .with_context(|| format!("clear PVC retention on {namespace}/{name}"))?;
@@ -6211,6 +6413,7 @@ async fn reconcile_retention(
                         }
                     }
                 });
+                ensure_leader()?;
                 api.patch(name, &PatchParams::default(), &Patch::Merge(patch))
                     .await
                     .with_context(|| format!("mark PVC retention on {namespace}/{name}"))?;
@@ -6229,6 +6432,7 @@ async fn reconcile_retention(
                         }
                     }
                 });
+                ensure_leader()?;
                 api.patch(name, &PatchParams::default(), &Patch::Merge(patch))
                     .await
                     .with_context(|| format!("mark PVC retention on {namespace}/{name}"))?;
@@ -6241,20 +6445,23 @@ async fn reconcile_retention(
                     "marked orphaned PVC for retention"
                 );
             }
-            RetentionAction::Delete => match api.delete(name, &DeleteParams::default()).await {
-                Ok(_) => {
-                    deletes += 1;
-                    info!(
-                        namespace,
-                        name, shard, "deleted PVC after the retention window"
-                    );
+            RetentionAction::Delete => {
+                ensure_leader()?;
+                match api.delete(name, &DeleteParams::default()).await {
+                    Ok(_) => {
+                        deletes += 1;
+                        info!(
+                            namespace,
+                            name, shard, "deleted PVC after the retention window"
+                        );
+                    }
+                    Err(kube::Error::Api(error)) if error.code == 404 => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("delete retained PVC {namespace}/{name}"));
+                    }
                 }
-                Err(kube::Error::Api(error)) if error.code == 404 => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("delete retained PVC {namespace}/{name}"));
-                }
-            },
+            }
         }
     }
     Ok((marks, deletes))
@@ -6645,8 +6852,8 @@ async fn rollout_shards(
     client: &Client,
     catalog: &Catalog,
     observations: &Observations,
+    http: &reqwest::Client,
 ) -> Result<RolloutOutcome> {
-    let http = reqwest::Client::new();
     let mut outcome = RolloutOutcome::default();
     let mut candidates: Vec<ShardRolloutCandidate> = Vec::new();
     for shard in catalog.shards.values() {
@@ -6831,12 +7038,13 @@ async fn rollout_shards(
             ShardRolloutDecision::TransferLeader { pod } => {
                 // Hand off only a pod whose removal is already quorum-safe; deleting it
                 // happens on the next reconcile so the new leader can settle first.
-                let transferred = transfer_leaders(&http, shard, &active, observations, &pod).await;
+                let transferred = transfer_leaders(http, shard, &active, observations, &pod).await;
                 if transferred > 0 {
                     outcome.actions += transferred;
                 }
             }
             ShardRolloutDecision::Delete { pod } => {
+                ensure_leader()?;
                 match Api::<Pod>::namespaced(client.clone(), namespace.as_str())
                     .delete(&pod, &DeleteParams::default())
                     .await
@@ -7336,6 +7544,7 @@ async fn recover_oom_ledger_resources(client: &Client, view: &CrdView) -> Result
             &target.namespace,
             &target.kind.api_resource(),
         );
+        ensure_leader()?;
         let patch = json!({ "spec": { "resources": next } });
         match api
             .patch(&target.name, &PatchParams::default(), &Patch::Merge(patch))
@@ -8039,11 +8248,8 @@ fn ledger_voter_pods(pods: Vec<Pod>, stateful_set: &str) -> Vec<Pod> {
 async fn observe_ledger_services(
     client: &Client,
     catalog: &Catalog,
+    http: &reqwest::Client,
 ) -> BTreeMap<String, LedgerObservation> {
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     let mut observations = BTreeMap::new();
     for service in catalog.ledger_services.values() {
         let namespace = namespace_or_default(&service.namespace);
@@ -8085,7 +8291,8 @@ async fn observe_ledger_services(
                         "http://{ip}:{}/metrics",
                         service.spec.api_port.saturating_add(2)
                     );
-                    let Ok(response) = http.get(url).send().await else {
+                    let Ok(response) = http.get(url).timeout(Duration::from_secs(2)).send().await
+                    else {
                         continue;
                     };
                     let Ok(text) = response.text().await else {
@@ -8298,6 +8505,7 @@ async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Res
             let Some(pod_name) = pod.metadata.name.clone() else {
                 continue;
             };
+            ensure_leader()?;
             Api::<Pod>::namespaced(client.clone(), namespace)
                 .delete(&pod_name, &DeleteParams::default())
                 .await
@@ -8322,6 +8530,7 @@ async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Res
                 replicas,
             ) && let Some(pod_name) = pod.metadata.name.clone()
             {
+                ensure_leader()?;
                 Api::<Pod>::namespaced(client.clone(), namespace)
                     .delete(&pod_name, &DeleteParams::default())
                     .await
@@ -8346,6 +8555,7 @@ async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Res
         let Some(pod_name) = pod.metadata.name.clone() else {
             continue;
         };
+        ensure_leader()?;
         Api::<Pod>::namespaced(client.clone(), namespace)
             .delete(&pod_name, &DeleteParams::default())
             .await
@@ -8521,6 +8731,7 @@ async fn rollout_delivery_ledger_services(client: &Client, catalog: &Catalog) ->
             let Some(pod_name) = pod.metadata.name.clone() else {
                 continue;
             };
+            ensure_leader()?;
             Api::<Pod>::namespaced(client.clone(), namespace)
                 .delete(&pod_name, &DeleteParams::default())
                 .await
@@ -8545,6 +8756,7 @@ async fn rollout_delivery_ledger_services(client: &Client, catalog: &Catalog) ->
                 replicas,
             ) && let Some(pod_name) = pod.metadata.name.clone()
             {
+                ensure_leader()?;
                 Api::<Pod>::namespaced(client.clone(), namespace)
                     .delete(&pod_name, &DeleteParams::default())
                     .await
@@ -8569,6 +8781,7 @@ async fn rollout_delivery_ledger_services(client: &Client, catalog: &Catalog) ->
         let Some(pod_name) = pod.metadata.name.clone() else {
             continue;
         };
+        ensure_leader()?;
         Api::<Pod>::namespaced(client.clone(), namespace)
             .delete(&pod_name, &DeleteParams::default())
             .await
@@ -8736,6 +8949,7 @@ async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> R
             let Some(pod_name) = pod.metadata.name.clone() else {
                 continue;
             };
+            ensure_leader()?;
             Api::<Pod>::namespaced(client.clone(), namespace)
                 .delete(&pod_name, &DeleteParams::default())
                 .await
@@ -8760,6 +8974,7 @@ async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> R
                 replicas,
             ) && let Some(pod_name) = pod.metadata.name.clone()
             {
+                ensure_leader()?;
                 Api::<Pod>::namespaced(client.clone(), namespace)
                     .delete(&pod_name, &DeleteParams::default())
                     .await
@@ -8784,6 +8999,7 @@ async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> R
         let Some(pod_name) = pod.metadata.name.clone() else {
             continue;
         };
+        ensure_leader()?;
         Api::<Pod>::namespaced(client.clone(), namespace)
             .delete(&pod_name, &DeleteParams::default())
             .await
@@ -8821,7 +9037,12 @@ async fn fetch_option_ledger_summary(
         dns_label(&service.name),
         service.spec.api_port.saturating_add(2)
     );
-    let response = http.get(&console_url).send().await.ok()?;
+    let response = http
+        .get(&console_url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -9052,7 +9273,7 @@ async fn probe_market_data_service(
             "http://{ip}:{}/discovery/status",
             service.spec.websocket.port
         );
-        let response = match http.get(&url).send().await {
+        let response = match http.get(&url).timeout(Duration::from_secs(2)).send().await {
             Ok(response) if response.status().is_success() => response,
             Ok(response) => {
                 probe
@@ -9092,11 +9313,8 @@ async fn probe_market_data_service(
 async fn observe_option_ledger_services(
     client: &Client,
     catalog: &Catalog,
+    http: &reqwest::Client,
 ) -> BTreeMap<String, OptionLedgerObservation> {
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     let mut observations = BTreeMap::new();
     for service in catalog.option_ledger_services.values() {
         let namespace = namespace_or_default(&service.namespace);
@@ -9132,7 +9350,7 @@ async fn observe_option_ledger_services(
         // One summary request per ledger cell gives the replicated contract
         // statuses; the compact chain projection uses them to gate `Settled`
         // and readiness (#56/D1b).
-        if let Some(summary) = fetch_option_ledger_summary(&http, service, namespace).await {
+        if let Some(summary) = fetch_option_ledger_summary(http, service, namespace).await {
             observation.ledger_contracts = summary.contracts;
             observation.settlements = summary.settlements;
         }
@@ -9152,7 +9370,7 @@ async fn observe_option_ledger_services(
                     continue;
                 };
                 let url = format!("http://{ip}:9090/processes");
-                if let Ok(response) = http.get(&url).send().await
+                if let Ok(response) = http.get(&url).timeout(Duration::from_secs(2)).send().await
                     && response.status().is_success()
                     && let Ok(value) = response.json::<Value>().await
                 {
@@ -9217,7 +9435,7 @@ async fn observe_option_ledger_services(
             let probe_key = format!("{md_namespace}/{}", market_data.name);
             if !probes.contains_key(&probe_key) {
                 let probe =
-                    probe_market_data_service(client, market_data, md_namespace, &http).await;
+                    probe_market_data_service(client, market_data, md_namespace, http).await;
                 probes.insert(probe_key.clone(), probe);
             }
             let probe = &probes[&probe_key];
@@ -9906,6 +10124,7 @@ async fn rollout_ledger_services(
             let Some(pod_name) = pod.metadata.name.clone() else {
                 continue;
             };
+            ensure_leader()?;
             Api::<Pod>::namespaced(client.clone(), namespace)
                 .delete(&pod_name, &DeleteParams::default())
                 .await
@@ -9942,6 +10161,7 @@ async fn rollout_ledger_services(
         let Some(candidate) = stale.first().and_then(|pod| pod.metadata.name.clone()) else {
             continue;
         };
+        ensure_leader()?;
         match Api::<Pod>::namespaced(client.clone(), namespace)
             .delete(&candidate, &DeleteParams::default())
             .await
@@ -10526,6 +10746,7 @@ async fn write_status<T: serde::Serialize>(
     updated.data["status"] = value;
     let api =
         Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &kind.api_resource());
+    ensure_leader()?;
     match api
         .replace_status(name, &PostParams::default(), &updated)
         .await
@@ -10600,6 +10821,7 @@ async fn label_leaders(
                     }
                 }
             });
+            ensure_leader()?;
             api.patch(&name, &PatchParams::default(), &Patch::Merge(patch))
                 .await
                 .with_context(|| format!("patch leader label on pod {namespace}/{name}"))?;
@@ -10622,6 +10844,11 @@ mod tests {
     }
     use super::*;
     use crate::model::{ShardNodeStatus, SymbolDeployment};
+
+    fn active_test_lease() -> (watch::Sender<bool>, LeaseFence) {
+        let (tx, rx) = watch::channel(false);
+        (tx, LeaseFence { lost: rx })
+    }
 
     #[test]
     fn market_data_quorum_policy_counts_distinct_replicas() {
@@ -11362,7 +11589,10 @@ mod tests {
 
         let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
         let client = Client::try_from(config).unwrap();
-        apply_object(&client, &key, &pvc).await.unwrap();
+        let (_lease_tx, fence) = active_test_lease();
+        with_leadership_fence(&fence, apply_object(&client, &key, &pvc))
+            .await
+            .unwrap();
         let patch = requests_rx.recv().await.unwrap();
         assert!(patch.0.starts_with("PATCH "), "{patch:?}");
         assert!(patch.0.contains(
@@ -11373,18 +11603,21 @@ mod tests {
         // A failed market-data render removes the PVC from `desired`. Its
         // managed market-data label must make the existing prune guard skip it.
         let failed_market_data = BTreeSet::from([service.name]);
-        let pruned = prune_objects(
-            &client,
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            &failed_market_data,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            None,
+        let pruned = with_leadership_fence(
+            &fence,
+            prune_objects(
+                &client,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &failed_market_data,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                None,
+            ),
         )
         .await
         .unwrap();
@@ -11406,18 +11639,21 @@ mod tests {
 
         // Once the service is actually removed, the spool PVC is pruned. The
         // managed shard data PVC must never be selected or deleted.
-        let pruned = prune_objects(
-            &client,
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            None,
+        let pruned = with_leadership_fence(
+            &fence,
+            prune_objects(
+                &client,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                None,
+            ),
         )
         .await
         .unwrap();
@@ -14166,5 +14402,371 @@ mod tests {
         );
         assert_eq!(status.phase, Phase::Disabled);
         assert_eq!(status.message, "paused by spec");
+    }
+
+    struct MockHttpRequest {
+        line: String,
+        headers: String,
+        body: String,
+    }
+
+    type MockServer = (
+        u16,
+        mpsc::UnboundedReceiver<MockHttpRequest>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    async fn spawn_mock_http<F>(handler: F) -> MockServer
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        use std::io::{Read, Write};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests_tx, requests_rx) = mpsc::unbounded_channel();
+        let handler = Arc::new(handler);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let requests_tx = requests_tx.clone();
+                let handler = handler.clone();
+                tokio::task::spawn_blocking(move || {
+                    let Ok(mut stream) = stream.into_std() else {
+                        return;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0_u8; 16_384];
+                    let header_end = loop {
+                        let Ok(size) = stream.read(&mut chunk) else {
+                            return;
+                        };
+                        if size == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..size]);
+                        if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break position + 4;
+                        }
+                    };
+                    let header = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let request_line = header.lines().next().unwrap_or_default().to_string();
+                    let length = header.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    });
+                    if let Some(length) = length {
+                        while buffer.len() < header_end + length {
+                            let Ok(size) = stream.read(&mut chunk) else {
+                                return;
+                            };
+                            if size == 0 {
+                                return;
+                            }
+                            buffer.extend_from_slice(&chunk[..size]);
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&buffer[header_end..]).to_string();
+                    let response = handler(&request_line);
+                    let _ = requests_tx.send(MockHttpRequest {
+                        line: request_line,
+                        headers: header,
+                        body,
+                    });
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                            response.len()
+                        )
+                        .as_bytes(),
+                    );
+                });
+            }
+        });
+        (port, requests_rx, server)
+    }
+
+    #[tokio::test]
+    async fn leadership_loss_blocks_mutation_before_the_api_call() {
+        let (tx, rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        let fence = LeaseFence { lost: rx };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connections_tx, mut connections_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                let _ = connections_tx.send(());
+            }
+        });
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = Client::try_from(config).unwrap();
+        let key = WorkloadKey {
+            kind: WorkloadKind::ConfigMap,
+            namespace: "match-eu-1".to_string(),
+            name: "fenced".to_string(),
+        };
+        let error = LEADERSHIP_FENCE
+            .scope(
+                fence,
+                apply_object(
+                    &client,
+                    &key,
+                    &serde_json::json!({"apiVersion": "v1", "kind": "ConfigMap"}),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("leader lease lost"), "{error:#}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), connections_rx.recv())
+                .await
+                .is_err(),
+            "a lost lease must fence the PATCH before it reaches the API server"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lease_loss_cancels_an_inflight_reconcile_without_later_mutations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::oneshot;
+
+        let (tx, rx) = watch::channel(false);
+        let fence = LeaseFence { lost: rx };
+        let (started_tx, started_rx) = oneshot::channel();
+        let mutations = Arc::new(AtomicUsize::new(0));
+        let task_fence = fence.clone();
+        let task_mutations = mutations.clone();
+        let task = tokio::spawn(async move {
+            with_leadership_fence(&task_fence, async move {
+                ensure_leader()?;
+                let _ = started_tx.send(());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                ensure_leader()?;
+                task_mutations.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+        });
+        started_rx.await.unwrap();
+        tx.send(true).unwrap();
+        let result = task.await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn catalog_probe_concurrency_is_bounded_across_deployments() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let probes = (0..16_usize)
+            .map(|_| {
+                let active = active.clone();
+                let peak = peak.clone();
+                async move {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .collect::<Vec<_>>();
+        let (results, timed_out) = collect_probes(probes, 4, Duration::from_secs(2)).await;
+        assert!(!timed_out);
+        assert_eq!(results.len(), 16);
+        assert!(
+            peak.load(Ordering::SeqCst) <= 4,
+            "probe concurrency exceeded the bound"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) > 1,
+            "probes from different deployments should run concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_probe_budget_returns_partial_results() {
+        let probes = [
+            (Duration::from_millis(10), 7_u32),
+            (Duration::from_secs(30), 9),
+        ]
+        .into_iter()
+        .map(|(delay, value)| async move {
+            tokio::time::sleep(delay).await;
+            value
+        })
+        .collect::<Vec<_>>();
+        let started = Instant::now();
+        let (mut results, timed_out) = collect_probes(probes, 2, Duration::from_millis(80)).await;
+        assert!(timed_out);
+        results.sort_unstable();
+        assert_eq!(results, vec![7]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn pod_probe_uses_the_supplied_shared_http_client() {
+        let (port, mut requests, server) = spawn_mock_http(|line| {
+            if line.contains("/health") {
+                serde_json::json!({
+                    "healthy": true,
+                    "ready": true,
+                    "node_id": 2,
+                    "leadership": {"leader_id": 2, "is_leader": true},
+                    "storage": {
+                        "wal": {"last_log_id": {"index": 12}},
+                        "state_machine": {"last_applied": {"index": 11}}
+                    }
+                })
+                .to_string()
+            } else if line.contains("/metrics") {
+                "{}".to_string()
+            } else {
+                serde_json::json!({
+                    "symbol_config": {"symbol_id": 1},
+                    "symbol_locked": false
+                })
+                .to_string()
+            }
+        })
+        .await;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-operator-shared-client"),
+            "probe".parse().unwrap(),
+        );
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let observation = observe_pod_base(
+            &http,
+            &format!("http://127.0.0.1:{port}"),
+            2,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(observation.ready);
+        assert!(observation.is_leader);
+        assert_eq!(observation.last_log_index, Some(12));
+        assert_eq!(observation.applied_index, Some(11));
+        let mut paths = BTreeSet::new();
+        for _ in 0..3 {
+            let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(request.line.starts_with("GET "));
+            assert!(
+                request
+                    .headers
+                    .to_ascii_lowercase()
+                    .contains("x-operator-shared-client: probe")
+            );
+            paths.insert(
+                request
+                    .line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "/health".to_string(),
+                "/metrics".to_string(),
+                "/pretrade/status".to_string(),
+            ])
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn actuation_reuses_the_shared_http_client() {
+        let (port, mut requests, server) = spawn_mock_http(|_| "{}".to_string()).await;
+        let mut catalog = demo_catalog();
+        let shard = catalog.shards.get_mut("fx-eu-01").unwrap();
+        shard.spec.replicas = 1;
+        let host = format!(
+            "{}-0.{}-headless.{}.svc.cluster.local",
+            shard.workload_name(),
+            shard.workload_name(),
+            namespace_or_default(&shard.namespace)
+        );
+        let shard = shard.clone();
+        let deployment = catalog.deployments.get_mut("eurusd-g1").unwrap();
+        deployment.spec.desired_state = DeploymentState::Active;
+        deployment.spec.placement.http_port = port;
+        let deployment = deployment.clone();
+        let observation = deployment_observation(
+            &shard,
+            &deployment,
+            vec![PodObservation {
+                pod: 0,
+                healthy: true,
+                ready: true,
+                ..PodObservation::default()
+            }],
+            None,
+        );
+        let observations = Observations::from([(deployment.name.clone(), observation)]);
+        let options = OperatorOptions {
+            profile: Profile::Local,
+            resync: Duration::from_secs(30),
+            observe_timeout: Duration::from_secs(1),
+            lease_namespace: "match-control".to_string(),
+            lease_name: "operator".to_string(),
+            identity: "test".to_string(),
+            lease_duration: Duration::from_secs(15),
+            lease_renew: Duration::from_secs(5),
+            namespace: None,
+            retention_seconds: 0,
+            dry_run: false,
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-operator-shared-client"),
+            "actuation".parse().unwrap(),
+        );
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .resolve(&host, format!("127.0.0.1:{port}").parse().unwrap())
+            .build()
+            .unwrap();
+        let (_lease_tx, fence) = active_test_lease();
+        let stats = LEADERSHIP_FENCE
+            .scope(
+                fence,
+                actuate_catalog(&catalog, &observations, &options, &http),
+            )
+            .await;
+        assert_eq!(stats.bootstraps, 1);
+        let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.line.starts_with("POST /init "), "{}", request.line);
+        assert!(
+            request
+                .headers
+                .to_ascii_lowercase()
+                .contains("x-operator-shared-client: actuation")
+        );
+        assert!(!request.body.is_empty());
+        server.abort();
     }
 }

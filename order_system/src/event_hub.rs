@@ -21,6 +21,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use actix_web::web;
+use futures::StreamExt;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
@@ -37,13 +38,20 @@ use crate::private_assets::AssetHub;
 use crate::private_limits::DeskSocketTx;
 use crate::state::ApiError;
 use crate::state::DemoApp;
-use crate::state::EngineBackend;
 use crate::state::EventsPage;
 use crate::state::StreamOrder;
 
 const WAIT_MS: u64 = 1_000;
 const PAGE_LIMIT: usize = 1_000;
 const RECENT_LIMIT: usize = 4_096;
+/// Order-context lookups for one event page run with this small concurrency
+/// bound and share a single whole-page deadline. A slow or stale ledger must
+/// not delay the fan-out socket by socket.
+const EVENT_CONTEXT_CONCURRENCY: usize = 16;
+const EVENT_CONTEXT_DEADLINE: Duration = Duration::from_secs(1);
+/// Empty targets keep their recent-event ring for a short reconnect window.
+/// The watcher evicts the target when no subscriber returned before it ends.
+const TARGET_IDLE_GRACE: Duration = Duration::from_secs(30);
 /// Bounded look-back window used to hydrate a fresh watcher/terminal with the
 /// current user's recent fills/events. Expressing the start as a log-index
 /// floor lets the engine's existing cursor API return a recent slice without a
@@ -95,6 +103,12 @@ struct TargetState {
     oldest: Option<EventId>,
     last_error: Option<String>,
     watching: bool,
+    /// Unique per insertion. A stale idle watcher must not evict a target
+    /// re-created under the same name.
+    generation: u64,
+    /// Bumped whenever a new watcher takes ownership. A watcher that already
+    /// retired cannot evict a target whose reconnect grace restarted.
+    watch_epoch: u64,
 }
 
 #[derive(Default)]
@@ -116,6 +130,7 @@ pub struct EventHub {
     assets: Option<Arc<AssetHub>>,
     inner: Mutex<HubInner>,
     next: AtomicU64,
+    idle_grace: Duration,
     /// Runtime captured at startup so per-target event watchers run off the
     /// Actix worker threads that also serve HTTP and probes.
     runtime: Option<tokio::runtime::Handle>,
@@ -136,12 +151,22 @@ impl EventHub {
         app: Option<web::Data<DemoApp>>,
         assets: Option<Arc<AssetHub>>,
     ) -> Arc<Self> {
+        Self::with_parts_grace(fetch, app, assets, TARGET_IDLE_GRACE)
+    }
+
+    fn with_parts_grace(
+        fetch: EventFetch,
+        app: Option<web::Data<DemoApp>>,
+        assets: Option<Arc<AssetHub>>,
+        idle_grace: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             fetch,
             app,
             assets,
             inner: Mutex::new(HubInner::default()),
             next: AtomicU64::new(1),
+            idle_grace,
             runtime: tokio::runtime::Handle::try_current().ok(),
         })
     }
@@ -165,6 +190,15 @@ impl EventHub {
         Self::with_parts(fetch, None, assets)
     }
 
+    #[cfg(test)]
+    fn with_fetch_grace(
+        fetch: EventFetch,
+        assets: Option<Arc<AssetHub>>,
+        idle_grace: Duration,
+    ) -> Arc<Self> {
+        Self::with_parts_grace(fetch, None, assets, idle_grace)
+    }
+
     /// Registers a socket and returns `(target, id, start_watcher)`. The caller
     /// spawns `watch` when `start_watcher` is true. Backfill is sent under the
     /// same lock that registers the socket, so a live page cannot overtake it.
@@ -178,7 +212,14 @@ impl EventHub {
     ) -> (String, u64, bool) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let state = inner.targets.entry(target.clone()).or_default();
+        let generation = self.next.fetch_add(1, Ordering::Relaxed);
+        let state = inner
+            .targets
+            .entry(target.clone())
+            .or_insert_with(|| TargetState {
+                generation,
+                ..TargetState::default()
+            });
         // A first subscriber with an explicit cursor must make the shared
         // watcher start there; `None` would start at the retained tail and
         // skip the reconnect gap.
@@ -195,6 +236,7 @@ impl EventHub {
         let start = !state.watching;
         if start {
             state.watching = true;
+            state.watch_epoch = self.next.fetch_add(1, Ordering::Relaxed);
         }
         (target, id, start)
     }
@@ -411,26 +453,58 @@ async fn hydrate_recent(
 /// `subscribe`; a reconnect for the same target starts a fresh watcher.
 pub async fn watch(hub: web::Data<EventHub>, target: String) {
     loop {
-        let (cursor, has_subscribers) = {
+        let (cursor, has_subscribers, generation, watch_epoch) = {
             let inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
             match inner.targets.get(&target) {
-                Some(state) => (state.cursor, !state.subscribers.is_empty()),
-                None => (None, false),
+                Some(state) => (
+                    state.cursor,
+                    !state.subscribers.is_empty(),
+                    state.generation,
+                    state.watch_epoch,
+                ),
+                None => return,
             }
         };
         if !has_subscribers {
+            let retired = {
+                let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(state) = inner.targets.get_mut(&target) else {
+                    return;
+                };
+                if state.generation != generation || state.watch_epoch != watch_epoch {
+                    // A reconnecting socket already started a replacement
+                    // watcher; this one has nothing left to own.
+                    return;
+                }
+                if !state.subscribers.is_empty() {
+                    false
+                } else {
+                    state.watching = false;
+                    true
+                }
+            };
+            if !retired {
+                continue;
+            }
+            // Keep the recent-event ring available for a short reconnect
+            // window, then drop the target when nobody came back. The
+            // generation/epoch checks prevent this stale watcher from
+            // evicting a target that was re-created or re-watched meanwhile.
+            tokio::time::sleep(hub.idle_grace).await;
             let mut inner = hub.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(state) = inner.targets.get_mut(&target)
+            if let Some(state) = inner.targets.get(&target)
+                && state.generation == generation
+                && state.watch_epoch == watch_epoch
+                && !state.watching
                 && state.subscribers.is_empty()
             {
-                state.watching = false;
-                return;
+                inner.targets.remove(&target);
             }
-            continue;
+            return;
         }
-        // A fresh target has no cursor yet. Establish the retained tail with a
-        // one-event probe instead of replaying the whole retained window.
         if cursor.is_none() {
+            // A fresh target has no cursor yet. Establish the retained tail with a
+            // one-event probe instead of replaying the whole retained window.
             match hub.fetch.clone()(target.clone(), None, 1, 0).await {
                 Ok(page) => {
                     let last_event_id = page.last_event_id;
@@ -460,8 +534,8 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
                     };
                     // Hydrate a fresh watcher with the current user's recent
                     // fills/events from the engine's retained tail. Run it off
-                    // the watcher task: resolving order owners is a sequence of
-                    // engine/ledger reads and must not stall live event pages.
+                    // the watcher task: resolving order owners is a bounded
+                    // fan of engine/ledger reads and must not stall live pages.
                     if let Some(last) = last_event_id {
                         let hub = hub.clone();
                         let target = target.clone();
@@ -696,19 +770,6 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |value| value.as_millis() as u64)
-}
-
-async fn order_context(
-    backend: &EngineBackend,
-    sequence: u64,
-    cache: &mut HashMap<u64, Option<StreamOrder>>,
-) -> Option<StreamOrder> {
-    if let Some(order) = cache.get(&sequence) {
-        return order.clone();
-    }
-    let order = backend.stream_order(sequence).await;
-    cache.insert(sequence, order.clone());
-    order
 }
 
 fn fee_code(event: &MatchEvent, is_maker: bool, base: &str, quote: &str) -> String {
@@ -992,7 +1053,26 @@ async fn normalize_events(
     let symbol = backend.public_id();
     let (base, quote) = backend.stream_asset_codes().await.unwrap_or_default();
     let now = now_ms();
-    let mut contexts: HashMap<u64, Option<StreamOrder>> = HashMap::new();
+    // Resolve each distinct sequence identity once and concurrently. Fills
+    // contribute a taker and an optional maker identity; amended events may
+    // need both their post-amend and previous identity. The whole page shares
+    // one deadline so a slow ledger cannot hold every private socket behind
+    // one page of owner lookups.
+    let contexts = resolve_contexts_bounded(
+        context_keys(events),
+        EVENT_CONTEXT_CONCURRENCY,
+        EVENT_CONTEXT_DEADLINE,
+        |(sequence, previous)| {
+            let backend = &backend;
+            async move {
+                match previous {
+                    Some(previous) => backend.stream_order_amended(sequence, Some(previous)).await,
+                    None => backend.stream_order(sequence).await,
+                }
+            }
+        },
+    )
+    .await;
     let mut updates: HashMap<u64, Vec<String>> = HashMap::new();
     let mut events_by_user: HashMap<u64, Vec<MatchEvent>> = HashMap::new();
     let mut perp_users: HashSet<u64> = HashSet::new();
@@ -1001,7 +1081,9 @@ async fn normalize_events(
     for event in events {
         let mut seen_users: Vec<u64> = Vec::new();
         if event.kind == MatchEventKind::Fill {
-            if let Some(order) = order_context(&backend, event.order_sequence, &mut contexts).await
+            if let Some(order) = contexts
+                .get(&context_key(event.order_sequence, None))
+                .cloned()
             {
                 let user = order.user;
                 let subscribed = subscribed_users.contains(&user);
@@ -1034,7 +1116,7 @@ async fn normalize_events(
                 }
             }
             if let Some(counterparty) = event.counterparty_sequence
-                && let Some(order) = order_context(&backend, counterparty, &mut contexts).await
+                && let Some(order) = contexts.get(&context_key(counterparty, None)).cloned()
             {
                 let user = order.user;
                 let subscribed = subscribed_users.contains(&user);
@@ -1070,13 +1152,12 @@ async fn normalize_events(
             // An amended event can carry the new sequence before the ledger's
             // binding update is visible, or after the previous mapping was
             // removed. Try both identities during the bounded bind wait.
-            let resolved = if event.kind == MatchEventKind::Amended {
-                backend
-                    .stream_order_amended(event.order_sequence, event.previous_sequence)
-                    .await
+            let key = if event.kind == MatchEventKind::Amended {
+                context_key(event.order_sequence, event.previous_sequence)
             } else {
-                order_context(&backend, event.order_sequence, &mut contexts).await
+                context_key(event.order_sequence, None)
             };
+            let resolved = contexts.get(&key).cloned();
             if let Some(order) = resolved {
                 let user = order.user;
                 if subscribed_users.contains(&user) {
@@ -1118,6 +1199,74 @@ async fn normalize_events(
         owners,
         broadcast_all: false,
     }
+}
+
+/// Distinct order identities a page needs for owner attribution. The previous
+/// sequence is only relevant to amended events and only when it differs from
+/// the live sequence.
+fn context_key(sequence: u64, previous: Option<u64>) -> (u64, Option<u64>) {
+    (sequence, previous.filter(|previous| *previous != sequence))
+}
+
+fn context_keys(events: &[MatchEvent]) -> Vec<(u64, Option<u64>)> {
+    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
+    let mut add = |key: (u64, Option<u64>)| {
+        if seen.insert(key) {
+            keys.push(key);
+        }
+    };
+    for event in events {
+        match event.kind {
+            MatchEventKind::Fill => {
+                add(context_key(event.order_sequence, None));
+                if let Some(counterparty) = event.counterparty_sequence {
+                    add(context_key(counterparty, None));
+                }
+            }
+            MatchEventKind::Amended => {
+                add(context_key(event.order_sequence, event.previous_sequence));
+            }
+            _ => add(context_key(event.order_sequence, None)),
+        }
+    }
+    keys
+}
+
+/// Resolves page identities with a bounded number of concurrent lookups and a
+/// single deadline. Results that finish before the deadline are kept; missing
+/// keys are treated as unresolved by the caller.
+async fn resolve_contexts_bounded<K, V, F, Fut>(
+    keys: Vec<K>,
+    concurrency: usize,
+    deadline: Duration,
+    mut resolve: F,
+) -> HashMap<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+    F: FnMut(K) -> Fut,
+    Fut: Future<Output = Option<V>>,
+{
+    let pending = futures::stream::iter(keys)
+        .map(|key| {
+            let resolved = resolve(key.clone());
+            async move { (key, resolved.await) }
+        })
+        .buffer_unordered(concurrency.max(1));
+    let mut pending = Box::pin(pending);
+    let deadline = tokio::time::Instant::now() + deadline;
+    let mut resolved = HashMap::new();
+    loop {
+        match tokio::time::timeout_at(deadline, pending.next()).await {
+            Ok(Some((key, Some(value)))) => {
+                resolved.insert(key, value);
+            }
+            Ok(Some((_, None))) => {}
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]
@@ -1705,5 +1854,159 @@ mod tests {
         assert_eq!(maker.counterparty_sequence, Some(42));
         assert_eq!(maker.side, OrderSide::Sell);
         assert_eq!(maker.event_id, fill.event_id);
+    }
+
+    #[test]
+    fn context_keys_deduplicate_fill_maker_and_amended_identities() {
+        let mut fill = event(1, 42);
+        fill.kind = MatchEventKind::Fill;
+        fill.counterparty_sequence = Some(77);
+        let mut amended = event(2, 43);
+        amended.kind = MatchEventKind::Amended;
+        amended.previous_sequence = Some(42);
+        // A same-price amend keeps its sequence: one identity, not two.
+        let mut same_sequence = event(3, 44);
+        same_sequence.kind = MatchEventKind::Amended;
+        same_sequence.previous_sequence = Some(44);
+        let mut duplicate_maker = event(4, 45);
+        duplicate_maker.kind = MatchEventKind::Fill;
+        duplicate_maker.counterparty_sequence = Some(42);
+        let keys = context_keys(&[fill, amended, same_sequence, duplicate_maker, event(5, 46)]);
+        assert_eq!(
+            keys,
+            vec![
+                (42, None),
+                (77, None),
+                (43, Some(42)),
+                (44, None),
+                (45, None),
+                (46, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_context_resolution_caps_concurrency_and_keeps_completed_results() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let keys: Vec<u64> = (0..16).collect();
+        let results: HashMap<u64, u64> =
+            resolve_contexts_bounded(keys, 4, Duration::from_secs(2), {
+                let active = active.clone();
+                let peak = peak.clone();
+                move |key| {
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    async move {
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(current, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Some(key * 2)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(results.len(), 16);
+        assert_eq!(results.get(&3), Some(&6));
+        assert!(
+            peak.load(Ordering::SeqCst) <= 4,
+            "resolver exceeded its concurrency bound: {}",
+            peak.load(Ordering::SeqCst)
+        );
+
+        // The whole page shares one deadline. A lookup that has not completed
+        // when it fires is dropped instead of delaying the fan-out.
+        let partial: HashMap<u64, u64> = resolve_contexts_bounded(
+            vec![1, 2, 3, 4],
+            2,
+            Duration::from_millis(30),
+            |key| async move {
+                if key == 1 {
+                    Some(10)
+                } else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Some(0)
+                }
+            },
+        )
+        .await;
+        assert_eq!(partial.get(&1), Some(&10));
+        assert_eq!(partial.len(), 1);
+    }
+
+    fn fast_empty_fetch() -> EventFetch {
+        Arc::new(|_target, after, _limit, wait_ms| {
+            Box::pin(async move {
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(page(Vec::new(), after, Some(id(0)), after, false))
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn idle_target_is_evicted_after_the_reconnect_grace() {
+        let hub = EventHub::with_fetch_grace(fast_empty_fetch(), None, Duration::from_millis(30));
+        let (tx, _inbox) = DeskSocketTx::channel(8);
+        let (_, id, start) = hub.subscribe("gbpusd".to_string(), 7, Some(id(1)), 10, tx);
+        assert!(start);
+        let watch_hub = web::Data::from(hub.clone());
+        let watcher = tokio::spawn(async move {
+            watch(watch_hub, "gbpusd".to_string()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hub.unsubscribe("gbpusd", id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while hub.stats().targets != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            hub.stats().targets,
+            0,
+            "an empty target must not retain its event ring indefinitely"
+        );
+        let _ = watcher.await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_during_grace_keeps_a_new_watcher_and_target() {
+        let hub = EventHub::with_fetch_grace(fast_empty_fetch(), None, Duration::from_millis(250));
+        let (first_tx, _first_inbox) = DeskSocketTx::channel(8);
+        let (_, first_id, start) =
+            hub.subscribe("gbpusd".to_string(), 7, Some(id(1)), 10, first_tx);
+        assert!(start);
+        let watch_hub = web::Data::from(hub.clone());
+        let first_watcher = tokio::spawn(async move {
+            watch(watch_hub, "gbpusd".to_string()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hub.unsubscribe("gbpusd", first_id);
+        // Let the retired watcher observe the empty subscriber set and begin
+        // its grace sleep, then reconnect inside that window.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (second_tx, _second_inbox) = DeskSocketTx::channel(8);
+        let (_, second_id, restart) =
+            hub.subscribe("gbpusd".to_string(), 7, Some(id(1)), 10, second_tx);
+        assert!(restart, "a reconnect during grace must start a watcher");
+        let watch_hub = web::Data::from(hub.clone());
+        let second_watcher = tokio::spawn(async move {
+            watch(watch_hub, "gbpusd".to_string()).await;
+        });
+        // Wait past the first watcher's grace. Its epoch is stale, so it must
+        // leave the revived target and its new watcher alone.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let stats = hub.stats();
+        assert_eq!(stats.targets, 1);
+        assert_eq!(stats.subscribers, 1);
+        hub.unsubscribe("gbpusd", second_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while hub.stats().targets != 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(hub.stats().targets, 0);
+        first_watcher.abort();
+        second_watcher.abort();
     }
 }

@@ -18,6 +18,7 @@ use crate::grid::GridPolicyRequest;
 use crate::grid::GridTransferRequest;
 use crate::state::ApiError;
 use crate::state::DemoApp;
+use matchengine_raft::order_book::Fixed;
 
 #[derive(Deserialize, Default)]
 pub struct GridListQuery {
@@ -70,6 +71,183 @@ pub async fn grid_policy(
     }
     match app.grid_set_policy(body.into_inner()).await {
         Ok(policy) => HttpResponse::Ok().json(policy),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct GridStrategyQuery {
+    #[serde(default, alias = "product")]
+    pub target: Option<String>,
+    pub user_id: Option<u64>,
+    pub limit: Option<u32>,
+    pub before_seq: Option<u64>,
+    pub before_order_id: Option<String>,
+    pub before_trade_id: Option<u64>,
+    pub level: Option<u32>,
+    pub side: Option<String>,
+    pub state: Option<String>,
+    pub mark_price: Option<String>,
+}
+
+fn grid_user(query: &GridStrategyQuery) -> u64 {
+    query.user_id.unwrap_or(0)
+}
+
+fn parse_before_order_id(query: &GridStrategyQuery) -> Result<Option<u128>, ApiError> {
+    match query.before_order_id.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => value
+            .parse::<u128>()
+            .map(Some)
+            .map_err(|_| ApiError::bad_request("before_order_id must be a decimal order id")),
+    }
+}
+
+fn parse_mark_price(query: &GridStrategyQuery) -> Result<Option<Fixed>, ApiError> {
+    match query.mark_price.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => {
+            let mark = value
+                .parse::<Fixed>()
+                .map_err(|_| ApiError::bad_request("mark_price must be an exact decimal"))?;
+            if mark <= Fixed::ZERO {
+                return Err(ApiError::bad_request("mark_price must be positive"));
+            }
+            Ok(Some(mark))
+        }
+    }
+}
+
+#[get("/api/v1/grids/{strategy_id}")]
+pub async fn grid_detail(
+    app: Data<DemoApp>,
+    path: Path<u64>,
+    query: Query<GridStrategyQuery>,
+) -> HttpResponse {
+    match app
+        .grid_detail(
+            query.target.as_deref().unwrap_or(""),
+            grid_user(&query),
+            path.into_inner(),
+        )
+        .await
+    {
+        Ok(detail) => HttpResponse::Ok().json(detail),
+        Err(error) => api_error(error),
+    }
+}
+
+#[get("/api/v1/grids/{strategy_id}/levels")]
+pub async fn grid_levels(
+    app: Data<DemoApp>,
+    path: Path<u64>,
+    query: Query<GridStrategyQuery>,
+) -> HttpResponse {
+    match app
+        .grid_levels(
+            query.target.as_deref().unwrap_or(""),
+            grid_user(&query),
+            path.into_inner(),
+        )
+        .await
+    {
+        Ok(levels) => HttpResponse::Ok().json(levels),
+        Err(error) => api_error(error),
+    }
+}
+
+#[get("/api/v1/grids/{strategy_id}/orders")]
+pub async fn grid_orders(
+    app: Data<DemoApp>,
+    path: Path<u64>,
+    query: Query<GridStrategyQuery>,
+) -> HttpResponse {
+    let before_order_id = match parse_before_order_id(&query) {
+        Ok(value) => value,
+        Err(error) => return api_error(error),
+    };
+    match app
+        .grid_orders(
+            query.target.as_deref().unwrap_or(""),
+            grid_user(&query),
+            path.into_inner(),
+            query.level,
+            query.side.as_deref(),
+            query.state.as_deref(),
+            query.before_seq,
+            before_order_id,
+            query.limit.unwrap_or(200) as usize,
+        )
+        .await
+    {
+        Ok(page) => HttpResponse::Ok().json(page),
+        Err(error) => api_error(error),
+    }
+}
+
+#[get("/api/v1/grids/{strategy_id}/fills")]
+pub async fn grid_fills(
+    app: Data<DemoApp>,
+    path: Path<u64>,
+    query: Query<GridStrategyQuery>,
+) -> HttpResponse {
+    match app
+        .grid_fills(
+            query.target.as_deref().unwrap_or(""),
+            grid_user(&query),
+            path.into_inner(),
+            query.before_trade_id,
+            query.limit.unwrap_or(200) as usize,
+        )
+        .await
+    {
+        Ok(page) => HttpResponse::Ok().json(page),
+        Err(error) => api_error(error),
+    }
+}
+
+#[get("/api/v1/grids/{strategy_id}/pnl")]
+pub async fn grid_pnl(
+    app: Data<DemoApp>,
+    path: Path<u64>,
+    query: Query<GridStrategyQuery>,
+) -> HttpResponse {
+    let mark_price = match parse_mark_price(&query) {
+        Ok(value) => value,
+        Err(error) => return api_error(error),
+    };
+    match app
+        .grid_pnl(
+            query.target.as_deref().unwrap_or(""),
+            grid_user(&query),
+            path.into_inner(),
+            mark_price,
+        )
+        .await
+    {
+        Ok(pnl) => HttpResponse::Ok().json(pnl),
+        Err(error) => api_error(error),
+    }
+}
+
+#[get("/api/v1/grids/{strategy_id}/transfers")]
+pub async fn grid_transfers(
+    app: Data<DemoApp>,
+    path: Path<u64>,
+    query: Query<GridStrategyQuery>,
+) -> HttpResponse {
+    match app
+        .grid_transfers(
+            query.target.as_deref().unwrap_or(""),
+            grid_user(&query),
+            path.into_inner(),
+            query.before_seq,
+            query.limit.unwrap_or(100) as usize,
+        )
+        .await
+    {
+        Ok(page) => HttpResponse::Ok().json(page),
         Err(error) => api_error(error),
     }
 }

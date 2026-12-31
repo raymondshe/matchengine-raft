@@ -2103,7 +2103,9 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     // holding the request (and a query slot) until it finishes.
     let rows = with_query_slot(slots, async {
         if is_materialized(interval_ms) {
-            store.bars(interval_ms, &spec.symbol, from_us, to_us).await
+            store
+                .bars_limited(interval_ms, &spec.symbol, from_us, to_us, limit)
+                .await
         } else {
             store
                 .rollup(interval_ms, source_interval, &spec.symbol, from_us, to_us)
@@ -2726,7 +2728,11 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         }
         (None, None, Some(start), Some(end)) => {
             let start = align(start.saturating_mul(1_000));
-            let end = align(end.saturating_mul(1_000).max(start));
+            let requested_end = align(end.saturating_mul(1_000).max(start));
+            // Bound the SQL scan to the requested page; native_bars still caps
+            // the dense response at `limit`.
+            let end =
+                requested_end.min(start.saturating_add(width_us.saturating_mul(limit as u64 - 1)));
             (start, end)
         }
         (None, None, Some(start), None) => {
@@ -2827,7 +2833,9 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     }
     let rows = with_query_slot(slots, async {
         if source_interval == interval_ms {
-            store.bars(interval_ms, &spec.symbol, from_us, to_us).await
+            store
+                .bars_limited(interval_ms, &spec.symbol, from_us, to_us, limit)
+                .await
         } else {
             store
                 .rollup(interval_ms, source_interval, &spec.symbol, from_us, to_us)

@@ -4,12 +4,21 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use axum::Router;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::routing::get;
 use matchengine_options_ledger::OptionCommand;
 use matchengine_options_ledger::OptionLogStore;
 use matchengine_options_ledger::OptionRaft;
@@ -381,6 +390,42 @@ async fn seed_filled_contract(
         )
         .await
     );
+}
+
+#[derive(Clone)]
+struct MockSourceReply {
+    status: u16,
+    body: String,
+}
+
+type SharedSourceReply = Arc<Mutex<MockSourceReply>>;
+
+#[derive(Clone)]
+struct MockSources {
+    replies: Arc<Vec<SharedSourceReply>>,
+}
+
+async fn mock_settlement_source(
+    State(sources): State<MockSources>,
+    Path(index): Path<usize>,
+) -> Response {
+    let reply = sources.replies[index].lock().unwrap().clone();
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, [(CONTENT_TYPE, "application/json")], reply.body).into_response()
+}
+
+fn source_reply(status: u16, body: impl Into<String>) -> SharedSourceReply {
+    Arc::new(Mutex::new(MockSourceReply {
+        status,
+        body: body.into(),
+    }))
+}
+
+fn set_source_reply(reply: &SharedSourceReply, status: u16, body: impl Into<String>) {
+    *reply.lock().unwrap() = MockSourceReply {
+        status,
+        body: body.into(),
+    };
 }
 
 fn worker(client: &OptionLedgerClient) -> ExpiryWorker {
@@ -1344,6 +1389,171 @@ async fn expiry_worker_quorum_settles_from_file_sources_with_evidence() {
         let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_worker_rejects_unhealthy_http_sources_then_settles_from_quorum() {
+    let (_dir, raft, state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    seed_filled_contract(&mut admin).await;
+
+    // One source fails HTTP, one is malformed, and one is stale. All fail the
+    // freshness/parse gates before quorum, so the worker must not invent a
+    // settlement price.
+    let first = source_reply(503, "unavailable");
+    let second = source_reply(200, "not-json");
+    let stale = source_reply(200, format!(r#"{{"price":"600","tsMs":{NOW}}}"#));
+    let replies = Arc::new(vec![first.clone(), second.clone(), stale.clone()]);
+    let app = Router::new()
+        .route("/source/{index}", get(mock_settlement_source))
+        .with_state(MockSources {
+            replies: replies.clone(),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let config = ExpiryConfig {
+        contract: 1,
+        open_ts: 0,
+        cutoff_before_last_trade_ms: 5_000,
+        settlement_delay_ms: 0,
+        delist_after_ms: 0,
+        max_positions: 100,
+        min_sources: 2,
+        quorum_bps: 50.0,
+        max_source_age_ms: 5_000,
+        page_limit: 128,
+        admin_close: false,
+        admin_close_price: String::new(),
+    };
+    let mut worker = ExpiryWorker::new(
+        client.clone(),
+        config.clone(),
+        (0..3)
+            .map(|index| SettlementSource::Http(format!("http://{address}/source/{index}")))
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(worker.tick(NOW + 6_000).await.unwrap().phase, "close_only");
+    assert_eq!(worker.tick(NOW + 10_000).await.unwrap().phase, "halted");
+    assert_eq!(
+        worker.tick(NOW + 10_000).await.unwrap().phase,
+        "awaiting_settlement_window"
+    );
+    let failed = worker.tick(NOW + 30_000).await;
+    assert!(failed.is_err(), "unhealthy sources must fail closed");
+    assert_eq!(
+        read::<OptionContractSpec>(&mut admin, "contract:1")
+            .await
+            .status,
+        matchengine_options_ledger::types::ContractStatus::ExpiryHalt
+    );
+    assert!(
+        read::<Option<matchengine_options_ledger::types::ExpirySettlement>>(
+            &mut admin,
+            "settlement:1"
+        )
+        .await
+        .is_none()
+    );
+    assert!(
+        read::<Option<matchengine_options_ledger::types::OptionPositionView>>(
+            &mut admin,
+            "position:7:1"
+        )
+        .await
+        .is_some()
+    );
+
+    // Two agreeing fresh sources survive an outlier via the quorum band.
+    let fresh_ts = NOW + 30_000;
+    set_source_reply(
+        &first,
+        200,
+        format!(r#"{{"price":"600","tsMs":{fresh_ts}}}"#),
+    );
+    set_source_reply(
+        &second,
+        200,
+        format!(r#"{{"price":"600","tsMs":{fresh_ts}}}"#),
+    );
+    set_source_reply(
+        &stale,
+        200,
+        format!(r#"{{"price":"800","tsMs":{fresh_ts}}}"#),
+    );
+    let settled = worker.tick(NOW + 30_000).await.unwrap();
+    assert!(settled.done);
+    assert_eq!(settled.phase, "settled");
+    assert_eq!(settled.pages_settled, 1);
+    assert_eq!(settled.settlement_price, Some(Fixed::from_units(600)));
+
+    let record: matchengine_options_ledger::types::ExpirySettlement =
+        read(&mut admin, "settlement:1").await;
+    assert_eq!(record.settlement_price, Fixed::from_units(600));
+    assert!(
+        record.evidence.contains("quorum_bps=50"),
+        "{}",
+        record.evidence
+    );
+    assert!(
+        record.evidence.contains("sources=http:"),
+        "{}",
+        record.evidence
+    );
+    assert!(
+        read::<Option<matchengine_options_ledger::types::OptionPositionView>>(
+            &mut admin,
+            "position:7:1"
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(
+        read::<matchengine_options_ledger::types::OptionSettlement>(&mut admin, "settlement:1:7")
+            .await
+            .value,
+        Fixed::from_units(10_000)
+    );
+    assert_eq!(
+        read::<OptionContractSpec>(&mut admin, "contract:1")
+            .await
+            .status,
+        matchengine_options_ledger::types::ContractStatus::Settled
+    );
+
+    // A restarted worker adopts the replicated settlement without re-pricing.
+    let mut restarted = ExpiryWorker::new(
+        client,
+        config,
+        vec![SettlementSource::Static(Fixed::from_units(700))],
+    )
+    .unwrap();
+    let adopted = restarted.tick(NOW + 31_000).await.unwrap();
+    assert!(adopted.done);
+    assert_eq!(adopted.pages_settled, 0);
+    assert_eq!(adopted.settlement_price, Some(Fixed::from_units(600)));
+    assert_eq!(
+        read::<matchengine_options_ledger::types::ExpirySettlement>(&mut admin, "settlement:1")
+            .await
+            .settlement_price,
+        Fixed::from_units(600)
+    );
+
+    server.abort();
+    let _ = state_machine;
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

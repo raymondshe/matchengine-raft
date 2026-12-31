@@ -38,6 +38,8 @@ use matchengine_raft::order_book::SymbolConfig;
 use matchengine_raft::order_book::TimeInForce;
 use matchengine_raft::order_book::VolumeUnit;
 
+use crate::history_projection::OrderQuery;
+use crate::history_projection::ProjectedOrderRow;
 use crate::state::ApiError;
 use crate::state::CancelTicket;
 use crate::state::DemoApp;
@@ -2629,6 +2631,95 @@ pub async fn perp_all_orders(
     finish_rate(usage, response)
 }
 
+fn projection_route<'a>(
+    app: &'a DemoApp,
+    backend: &'a crate::state::EngineBackend,
+    perp: bool,
+    user: u64,
+) -> Option<(
+    &'a crate::history_projection::ProjectionHistoryStore,
+    &'a str,
+    u64,
+)> {
+    let store = app.history_projection();
+    if !store.is_enabled() {
+        return None;
+    }
+    let stream = backend.history_projection_stream(user)?;
+    let filter = backend.history_projection_filter(perp)?;
+    Some((store.as_ref(), stream, filter))
+}
+
+fn projected_order_type(row: &ProjectedOrderRow) -> String {
+    if row.post_only {
+        "LIMIT_MAKER".to_string()
+    } else if row.stop_price > Fixed::ZERO {
+        if row.order_kind == 1 {
+            "STOP_LOSS".to_string()
+        } else {
+            "STOP_LOSS_LIMIT".to_string()
+        }
+    } else if row.order_kind == 1 {
+        "MARKET".to_string()
+    } else {
+        "LIMIT".to_string()
+    }
+}
+
+fn exchange_order_from_projection(
+    target: &str,
+    row: &ProjectedOrderRow,
+    perp: bool,
+) -> ExchangeOrder {
+    let sequence = row.engine_sequence.unwrap_or(0);
+    let client_order_id = row
+        .client_order_id
+        .clone()
+        .unwrap_or_else(|| format!("seq-{sequence}"));
+    let status = crate::state::lifecycle_status(&row.state, row.cancel_pending, row.pending_amend);
+    let implied_quote = Fixed::notional(row.price, row.filled_volume).unwrap_or(Fixed::ZERO);
+    let cummulative_quote_qty = if perp {
+        implied_quote
+    } else {
+        row.filled_notional.unwrap_or(implied_quote)
+    };
+    ExchangeOrder {
+        symbol: symbol_name(target),
+        order_id: sequence,
+        order_list_id: ORDER_LIST_ID,
+        client_order_id,
+        orig_client_order_id: None,
+        transact_time: row.engine_timestamp,
+        price: row.price,
+        orig_qty: row.volume,
+        executed_qty: row.filled_volume,
+        cummulative_quote_qty,
+        status: status.clone(),
+        time_in_force: row.time_in_force.clone(),
+        order_type: projected_order_type(row),
+        side: if row.side_buy { "BUY" } else { "SELL" }.to_string(),
+        stop_price: row.stop_price,
+        iceberg_qty: row.display_volume,
+        time: row.engine_timestamp,
+        update_time: row.engine_timestamp,
+        is_working: matches!(
+            status.as_str(),
+            "NEW" | "PARTIALLY_FILLED" | "PENDING_CANCEL" | "PENDING_AMEND"
+        ),
+        working_time: row.engine_timestamp,
+        self_trade_prevention_mode: "NONE".to_string(),
+        orig_quote_order_qty: if row.volume_unit == 1 {
+            row.requested_volume
+        } else {
+            Fixed::ZERO
+        },
+        fills: None,
+        intent_id: Some(row.order_id.to_string()),
+        desk: None,
+        pending: false,
+    }
+}
+
 pub(crate) async fn all_orders_inner(
     app: &DemoApp,
     params: HistoryOrdersParams,
@@ -2640,6 +2731,51 @@ pub(crate) async fn all_orders_inner(
     let start_time = params.start_time;
     let end_time = params.end_time;
     let from_id = params.from_id;
+
+    if let Some((store, stream, filter_id)) = projection_route(app, &backend, perp, user) {
+        if let Some(order_id) = params.order_id {
+            let Some(row) = store
+                .order_by_sequence(stream, perp, filter_id, user, order_id)
+                .await?
+            else {
+                return Ok((Vec::new(), None));
+            };
+            let in_range = start_time.is_none_or(|start| row.engine_timestamp >= start)
+                && end_time.is_none_or(|end| row.engine_timestamp <= end)
+                && from_id.is_none_or(|floor| row.created_seq >= floor);
+            let rows = if in_range {
+                vec![exchange_order_from_projection(&backend.id, &row, perp)]
+            } else {
+                Vec::new()
+            };
+            return Ok((rows, None));
+        }
+        let before = params.before.or(params.cursor).unwrap_or(u64::MAX);
+        let before_seq = (before != u64::MAX).then_some(before);
+        let rows = store
+            .orders_page(OrderQuery {
+                stream: stream.to_string(),
+                perp,
+                filter_id,
+                user,
+                before_seq,
+                from_id,
+                start_time,
+                end_time,
+                limit: limit.saturating_add(1),
+            })
+            .await?;
+        let has_more = rows.len() > limit;
+        let next_cursor = has_more
+            .then(|| rows.get(limit.saturating_sub(1)).map(|row| row.created_seq))
+            .flatten();
+        let order_rows = rows
+            .iter()
+            .take(limit)
+            .map(|row| exchange_order_from_projection(&backend.id, row, perp))
+            .collect();
+        return Ok((order_rows, next_cursor));
+    }
 
     if let Some(order_id) = params.order_id {
         let Some(summary) = backend.exchange_summary_by_sequence(order_id).await? else {
@@ -2958,54 +3094,223 @@ async fn collect_trade_rows(
         }
     }
     if perp {
-        let mut position_size = Fixed::ZERO;
-        let mut entry_price = Fixed::ZERO;
-        for row in rows.iter_mut() {
-            let signed = if row.side == OrderSide::Buy {
-                row.qty
-            } else {
-                -row.qty
-            };
-            let mut realized = Fixed::ZERO;
-            if position_size == Fixed::ZERO {
-                position_size = signed;
-                entry_price = row.price;
-            } else if (position_size > Fixed::ZERO) == (signed > Fixed::ZERO) {
-                let open = position_size.abs();
-                let new_abs = open + row.qty;
-                entry_price = if new_abs > Fixed::ZERO {
-                    (entry_price * open + row.price * row.qty) / new_abs
-                } else {
-                    row.price
-                };
-                position_size += signed;
-            } else {
-                let open = position_size.abs();
-                let close = if open < row.qty { open } else { row.qty };
-                realized = if position_size > Fixed::ZERO {
-                    (row.price - entry_price) * close
-                } else {
-                    (entry_price - row.price) * close
-                };
-                if row.qty > open {
-                    let residual = row.qty - open;
-                    position_size = if signed > Fixed::ZERO {
-                        residual
-                    } else {
-                        -residual
-                    };
-                    entry_price = row.price;
-                } else if row.qty == open {
-                    position_size = Fixed::ZERO;
-                    entry_price = Fixed::ZERO;
-                } else {
-                    position_size += signed;
-                }
-            }
-            row.realized_pnl = realized;
-        }
+        replay_perp_trade_pnl(&mut rows);
     }
     Ok(rows)
+}
+
+/// Replays perp realized PnL from a flat position over fill rows already in
+/// engine event order. This is the historical BFF contract; the ledger's own
+/// weighted-entry PnL remains the authority for account views.
+fn replay_perp_trade_pnl(rows: &mut [TradeHistoryRow]) {
+    let mut position_size = Fixed::ZERO;
+    let mut entry_price = Fixed::ZERO;
+    for row in rows.iter_mut() {
+        let signed = if row.side == OrderSide::Buy {
+            row.qty
+        } else {
+            -row.qty
+        };
+        let mut realized = Fixed::ZERO;
+        if position_size == Fixed::ZERO {
+            position_size = signed;
+            entry_price = row.price;
+        } else if (position_size > Fixed::ZERO) == (signed > Fixed::ZERO) {
+            let open = position_size.abs();
+            let new_abs = open + row.qty;
+            entry_price = if new_abs > Fixed::ZERO {
+                (entry_price * open + row.price * row.qty) / new_abs
+            } else {
+                row.price
+            };
+            position_size += signed;
+        } else {
+            let open = position_size.abs();
+            let close = if open < row.qty { open } else { row.qty };
+            realized = if position_size > Fixed::ZERO {
+                (row.price - entry_price) * close
+            } else {
+                (entry_price - row.price) * close
+            };
+            if row.qty > open {
+                let residual = row.qty - open;
+                position_size = if signed > Fixed::ZERO {
+                    residual
+                } else {
+                    -residual
+                };
+                entry_price = row.price;
+            } else if row.qty == open {
+                position_size = Fixed::ZERO;
+                entry_price = Fixed::ZERO;
+            } else {
+                position_size += signed;
+            }
+        }
+        row.realized_pnl = realized;
+    }
+}
+
+async fn trade_history_context(
+    backend: &crate::state::EngineBackend,
+) -> Result<(String, String, String, u32, u32), ExchangeError> {
+    let symbol_config: SymbolConfig = backend.symbol_config().await?;
+    let symbol = symbol_name(&backend.id);
+    let quote_asset = symbol_config.quote_asset.code.clone();
+    let base_asset = symbol_config.base_asset.code.clone();
+    let base_id = matchengine_ledger::types::asset_id(&base_asset);
+    let quote_id = matchengine_ledger::types::asset_id(&quote_asset);
+    Ok((symbol, quote_asset, base_asset, base_id, quote_id))
+}
+
+fn trade_rows_from_projection(
+    symbol: &str,
+    quote_asset: &str,
+    base_asset: &str,
+    base_id: u32,
+    quote_id: u32,
+    projected: Vec<crate::history_projection::ProjectedFillRow>,
+) -> Vec<TradeHistoryRow> {
+    let mut rows = Vec::with_capacity(projected.len());
+    for row in projected {
+        let fee_asset = if row.fee_asset == base_id {
+            base_asset.to_string()
+        } else if row.fee_asset == quote_id || row.fee_asset == 0 {
+            quote_asset.to_string()
+        } else {
+            row.fee_asset.to_string()
+        };
+        rows.push(TradeHistoryRow {
+            symbol: symbol.to_string(),
+            quote_asset: quote_asset.to_string(),
+            trade_id: row.trade_id,
+            order_sequence: row.order_sequence,
+            side: if row.side_buy {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            },
+            price: row.price,
+            qty: row.volume,
+            quote_qty: row.notional,
+            time: row.time_ms,
+            fee: row.fee,
+            fee_asset,
+            is_maker: row.is_maker,
+            intent_id: row.order_id,
+            client_order_id: row.client_order_id,
+            realized_pnl: row.realized_pnl,
+        });
+    }
+    rows
+}
+
+fn fill_cursor_from_trade_cursor(cursor: TradeCursor) -> crate::history_projection::FillCursor {
+    use crate::history_projection::FillCursor;
+    match cursor {
+        TradeCursor::TradeOnly { trade_id } => FillCursor::TradeOnly(trade_id),
+        TradeCursor::TiedTrade {
+            trade_id,
+            order_sequence,
+        } => FillCursor::TiedTrade {
+            trade_id,
+            order_sequence,
+        },
+        TradeCursor::TimeKey {
+            time,
+            trade_id,
+            order_sequence,
+        } => FillCursor::TimeKey {
+            time,
+            trade_id,
+            order_sequence,
+        },
+    }
+}
+
+/// Projected trade-history page. Cursor, time, order and row-limit filters run
+/// in PostgreSQL; no account-lifetime fill list is materialized in the BFF.
+#[allow(clippy::too_many_arguments)]
+async fn projected_trade_page(
+    backend: &crate::state::EngineBackend,
+    perp: bool,
+    store: &crate::history_projection::ProjectionHistoryStore,
+    stream: &str,
+    filter_id: u64,
+    user: u64,
+    params: &TradeHistoryParams,
+    cursor: Option<TradeCursor>,
+    limit: usize,
+) -> Result<(Vec<TradeHistoryRow>, Option<String>), ExchangeError> {
+    let (symbol, quote_asset, base_asset, base_id, quote_id) =
+        trade_history_context(backend).await?;
+    let projected = store
+        .fills_page(crate::history_projection::FillQuery {
+            stream,
+            perp,
+            filter_id,
+            user,
+            order_sequence: params.order_id,
+            from_trade_id: params.from_id,
+            start_time: params.start_time,
+            end_time: params.end_time,
+            cursor: cursor.map(fill_cursor_from_trade_cursor),
+            limit: limit.saturating_add(1),
+        })
+        .await
+        .map_err(ExchangeError::from)?;
+    let mut rows = trade_rows_from_projection(
+        &symbol,
+        &quote_asset,
+        &base_asset,
+        base_id,
+        quote_id,
+        projected,
+    );
+    let next_cursor = (rows.len() > limit).then(|| TradeCursor::after(&rows[limit - 1]).to_key());
+    rows.truncate(limit);
+    Ok((rows, next_cursor))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn projected_income_fill_rows(
+    backend: &crate::state::EngineBackend,
+    store: &crate::history_projection::ProjectionHistoryStore,
+    stream: &str,
+    filter_id: u64,
+    user: u64,
+    want_realized: bool,
+    want_fee: bool,
+    start_time: Option<u64>,
+    end_time: Option<u64>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Vec<TradeHistoryRow>, ExchangeError> {
+    let (symbol, quote_asset, base_asset, base_id, quote_id) =
+        trade_history_context(backend).await?;
+    let projected = store
+        .income_fills_page(
+            stream,
+            true,
+            filter_id,
+            user,
+            want_realized,
+            want_fee,
+            start_time,
+            end_time,
+            cursor,
+            limit,
+        )
+        .await
+        .map_err(ExchangeError::from)?;
+    Ok(trade_rows_from_projection(
+        &symbol,
+        &quote_asset,
+        &base_asset,
+        base_id,
+        quote_id,
+        projected,
+    ))
 }
 
 #[get("/api/v3/myTrades")]
@@ -3142,27 +3447,39 @@ pub(crate) async fn trades_history_inner(
     let backend = resolve_exchange_backend(app, &params.symbol, perp)?;
     let user = params.user_id.unwrap_or(0);
     let limit = history_limit(params.limit, 500)?;
-    let rows = collect_trade_rows(&backend, perp, user, params.order_id).await?;
-    let cursor = params.cursor.or(params.before);
+    let cursor = params.cursor.clone().or(params.before.clone());
     let cursor = cursor.as_deref().map(TradeCursor::parse).transpose()?;
-    let mut filtered: Vec<TradeHistoryRow> = rows
-        .into_iter()
-        .filter(|row| {
-            params
-                .order_id
-                .is_none_or(|order_id| row.order_sequence == order_id)
-                && params.from_id.is_none_or(|from_id| row.trade_id >= from_id)
-                && cursor.is_none_or(|cursor| cursor.allows(row))
-                && params.start_time.is_none_or(|start| row.time >= start)
-                && params.end_time.is_none_or(|end| row.time <= end)
-        })
-        .collect();
-    sort_trade_rows(&mut filtered);
-    let next_cursor =
-        (filtered.len() > limit).then(|| TradeCursor::after(&filtered[limit - 1]).to_key());
-    filtered.truncate(limit);
-    let output = filtered
-        .into_iter()
+    let (rows, next_cursor) =
+        if let Some((store, stream, filter_id)) = projection_route(app, &backend, perp, user) {
+            projected_trade_page(
+                &backend, perp, store, stream, filter_id, user, &params, cursor, limit,
+            )
+            .await?
+        } else {
+            let rows = collect_trade_rows(&backend, perp, user, params.order_id).await?;
+            let mut filtered: Vec<TradeHistoryRow> = rows
+                .into_iter()
+                .filter(|row| {
+                    params
+                        .order_id
+                        .is_none_or(|order_id| row.order_sequence == order_id)
+                        && params.from_id.is_none_or(|from_id| row.trade_id >= from_id)
+                        && cursor.is_none_or(|cursor| cursor.allows(row))
+                        && params.start_time.is_none_or(|start| row.time >= start)
+                        && params.end_time.is_none_or(|end| row.time <= end)
+                })
+                .collect();
+            sort_trade_rows(&mut filtered);
+            let next_cursor =
+                (filtered.len() > limit).then(|| TradeCursor::after(&filtered[limit - 1]).to_key());
+            filtered.truncate(limit);
+            (filtered, next_cursor)
+        };
+    Ok((trade_history_values(rows, perp), next_cursor))
+}
+
+fn trade_history_values(rows: Vec<TradeHistoryRow>, perp: bool) -> Vec<serde_json::Value> {
+    rows.into_iter()
         .map(|row| {
             if perp {
                 serde_json::json!({
@@ -3206,8 +3523,7 @@ pub(crate) async fn trades_history_inner(
                 })
             }
         })
-        .collect();
-    Ok((output, next_cursor))
+        .collect()
 }
 
 #[get("/fapi/v1/income")]
@@ -3237,6 +3553,64 @@ pub async fn perp_income(
     finish_rate(usage, response)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn transfer_income_row(
+    symbol: &str,
+    quote_id: u32,
+    base_id: u32,
+    quote_code: &str,
+    base_code: &str,
+    transfer_id: u128,
+    asset_id: u32,
+    amount: Fixed,
+    withdraw: bool,
+    state: &str,
+    reason: &str,
+    created_ms: u64,
+) -> (serde_json::Value, String) {
+    let asset = if asset_id == quote_id {
+        quote_code.to_string()
+    } else if asset_id == base_id {
+        base_code.to_string()
+    } else {
+        asset_id.to_string()
+    };
+    let signed = if withdraw { -amount } else { amount };
+    let value = serde_json::json!({
+        "symbol": symbol,
+        "incomeType": "TRANSFER",
+        "income": signed,
+        "asset": asset,
+        "time": created_ms,
+        "transactionId": transfer_id.to_string(),
+        "info": state,
+        "reason": reason,
+    });
+    (value, format!("{created_ms}:{transfer_id}"))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FillIncomeWants {
+    realized: bool,
+    fee: bool,
+}
+
+/// Which fill-derived income rows the requested `incomeType` filter can
+/// contain. The SQL query only selects fills that actually produce one of
+/// them, so every returned fill contributes to the page.
+fn income_fill_wants(types: Option<&[String]>) -> FillIncomeWants {
+    match types {
+        Some(types) if !types.is_empty() => FillIncomeWants {
+            realized: types.iter().any(|kind| kind == "REALIZED_PNL"),
+            fee: types.iter().any(|kind| kind == "COMMISSION"),
+        },
+        _ => FillIncomeWants {
+            realized: true,
+            fee: true,
+        },
+    }
+}
+
 pub(crate) async fn income_inner(
     app: &DemoApp,
     params: IncomeParams,
@@ -3252,10 +3626,36 @@ pub(crate) async fn income_inner(
     };
     let user = params.user_id.unwrap_or(0);
     let limit = history_limit(params.limit, 100)?;
+    let wanted_types: Option<Vec<String>> = params.income_type.as_deref().map(|raw| {
+        raw.split(',')
+            .map(|part| part.trim().to_ascii_uppercase())
+            .filter(|part| !part.is_empty())
+            .collect()
+    });
+    let fill_wants = income_fill_wants(wanted_types.as_deref());
+    let cursor_value = params.cursor.clone().or(params.before.clone());
     let mut rows: Vec<(serde_json::Value, String)> = Vec::new();
     let mut seen_transfers = std::collections::HashSet::new();
     for backend in backends {
-        let filled = collect_trade_rows(&backend, true, user, None).await?;
+        let route = projection_route(app, &backend, true, user);
+        let filled = if let Some((store, stream, filter_id)) = route {
+            projected_income_fill_rows(
+                &backend,
+                store,
+                stream,
+                filter_id,
+                user,
+                fill_wants.realized,
+                fill_wants.fee,
+                params.start_time,
+                params.end_time,
+                cursor_value.as_deref(),
+                limit.saturating_add(1),
+            )
+            .await?
+        } else {
+            collect_trade_rows(&backend, true, user, None).await?
+        };
         for row in filled {
             if row.realized_pnl != Fixed::ZERO {
                 let value = serde_json::json!({
@@ -3293,7 +3693,32 @@ pub(crate) async fn income_inner(
             let quote_code = symbol_config.quote_asset.code.clone();
             let base_code = symbol_config.base_asset.code.clone();
             let symbol = symbol_name(&backend.id);
-            if let Ok(transfers) = perp.bridge_transfers_for_user(user, 4_096).await {
+            if let Some((store, stream, _)) = route {
+                let transfers = store
+                    .completed_transfers(stream, user, 4_096)
+                    .await
+                    .map_err(ExchangeError::from)?;
+                for transfer in transfers {
+                    if !seen_transfers.insert(transfer.transfer_id) {
+                        continue;
+                    }
+                    let (value, key) = transfer_income_row(
+                        &symbol,
+                        quote_id,
+                        base_id,
+                        &quote_code,
+                        &base_code,
+                        transfer.transfer_id,
+                        transfer.asset_id,
+                        transfer.amount,
+                        transfer.direction == "withdraw",
+                        &transfer.state,
+                        &transfer.reason,
+                        transfer.created_ms,
+                    );
+                    rows.push((value, key));
+                }
+            } else if let Ok(transfers) = perp.bridge_transfers_for_user(user, 4_096).await {
                 for transfer in transfers {
                     if transfer.state != matchengine_perp_ledger::types::BridgeState::Complete {
                         continue;
@@ -3301,44 +3726,26 @@ pub(crate) async fn income_inner(
                     if !seen_transfers.insert(transfer.transfer_id) {
                         continue;
                     }
-                    let asset = if transfer.asset == quote_id {
-                        quote_code.clone()
-                    } else if transfer.asset == base_id {
-                        base_code.clone()
-                    } else {
-                        transfer.asset.to_string()
-                    };
-                    let signed = match transfer.direction {
-                        matchengine_perp_ledger::types::BridgeDirection::Deposit => transfer.amount,
-                        matchengine_perp_ledger::types::BridgeDirection::Withdraw => {
-                            -transfer.amount
-                        }
-                    };
-                    let value = serde_json::json!({
-                        "symbol": symbol,
-                        "incomeType": "TRANSFER",
-                        "income": signed,
-                        "asset": asset,
-                        "time": transfer.created_ms,
-                        "transactionId": transfer.transfer_id.to_string(),
-                        "info": transfer.state.as_str(),
-                        "reason": transfer.reason,
-                    });
-                    rows.push((
-                        value,
-                        format!("{}:{}", transfer.created_ms, transfer.transfer_id),
-                    ));
+                    let (value, key) = transfer_income_row(
+                        &symbol,
+                        quote_id,
+                        base_id,
+                        &quote_code,
+                        &base_code,
+                        transfer.transfer_id,
+                        transfer.asset,
+                        transfer.amount,
+                        transfer.direction
+                            == matchengine_perp_ledger::types::BridgeDirection::Withdraw,
+                        transfer.state.as_str(),
+                        &transfer.reason,
+                        transfer.created_ms,
+                    );
+                    rows.push((value, key));
                 }
             }
         }
     }
-    let wanted_types: Option<Vec<String>> = params.income_type.as_deref().map(|raw| {
-        raw.split(',')
-            .map(|part| part.trim().to_ascii_uppercase())
-            .filter(|part| !part.is_empty())
-            .collect()
-    });
-    let cursor = params.cursor.or(params.before);
     rows.retain(|(value, key)| {
         let income_type = value["incomeType"].as_str().unwrap_or_default();
         let time = value["time"].as_u64().unwrap_or(0);
@@ -3346,9 +3753,9 @@ pub(crate) async fn income_inner(
             types.is_empty() || types.iter().any(|wanted| wanted == income_type)
         }) && params.start_time.is_none_or(|start| time >= start)
             && params.end_time.is_none_or(|end| time <= end)
-            && cursor
-                .as_ref()
-                .is_none_or(|cursor| key.as_str() < cursor.as_str())
+            && cursor_value
+                .as_deref()
+                .is_none_or(|cursor| key.as_str() < cursor)
     });
     rows.sort_by(|left, right| right.1.cmp(&left.1));
     let has_more = rows.len() > limit;
@@ -3747,6 +4154,8 @@ mod tests {
             order_entry: Some(OrderEntryMode::Inline),
             ledger_shards: Vec::new(),
             perp_ledger_shards: Vec::new(),
+            projection_stream: None,
+            perp_projection_stream: None,
 
             market_hours: None,
         }];
@@ -3789,5 +4198,202 @@ mod tests {
         assert_eq!(200, response.status());
         let body: serde_json::Value = actix_test::read_body_json(response).await;
         assert!(body["serverTime"].as_u64().is_some());
+    }
+    #[test]
+    fn projected_orders_map_to_exchange_orders_for_both_products() {
+        let row = ProjectedOrderRow {
+            order_id: 42,
+            side_buy: true,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            filled_volume: Fixed::from_units(1),
+            filled_notional: Some(Fixed::from_units(95)),
+            state: "open".to_string(),
+            cancel_pending: true,
+            pending_amend: false,
+            engine_sequence: Some(7),
+            client_order_id: Some("cid-7".to_string()),
+            engine_timestamp: 1_700_000_000_123,
+            order_kind: 1,
+            post_only: false,
+            time_in_force: "IOC".to_string(),
+            stop_price: Fixed::from_units(90),
+            display_volume: Fixed::from_units(1),
+            volume_unit: 1,
+            requested_volume: Fixed::from_units(200),
+            created_seq: 3,
+        };
+        let spot = exchange_order_from_projection("btcusdt", &row, false);
+        assert_eq!(spot.symbol, "BTCUSDT");
+        assert_eq!(spot.order_id, 7);
+        assert_eq!(spot.client_order_id, "cid-7");
+        assert_eq!(spot.status, "PENDING_CANCEL");
+        assert_eq!(spot.order_type, "STOP_LOSS");
+        assert_eq!(spot.time_in_force, "IOC");
+        assert_eq!(spot.side, "BUY");
+        assert_eq!(spot.time, 1_700_000_000_123);
+        assert_eq!(spot.cummulative_quote_qty, Fixed::from_units(95));
+        assert_eq!(spot.orig_quote_order_qty, Fixed::from_units(200));
+        assert!(spot.is_working);
+        assert_eq!(spot.intent_id.as_deref(), Some("42"));
+        let perp = exchange_order_from_projection("btcusdt", &row, true);
+        assert_eq!(perp.cummulative_quote_qty, Fixed::from_units(100));
+        assert_eq!(perp.order_type, "STOP_LOSS");
+
+        let mut limit = row.clone();
+        limit.order_kind = 0;
+        limit.stop_price = Fixed::ZERO;
+        limit.post_only = false;
+        limit.filled_notional = None;
+        limit.state = "filled".to_string();
+        limit.cancel_pending = false;
+        assert_eq!(projected_order_type(&limit), "LIMIT");
+        let filled = exchange_order_from_projection("btcusdt", &limit, false);
+        assert_eq!(filled.status, "FILLED");
+        assert!(!filled.is_working);
+        assert_eq!(filled.cummulative_quote_qty, Fixed::from_units(100));
+        limit.post_only = true;
+        assert_eq!(projected_order_type(&limit), "LIMIT_MAKER");
+        limit.post_only = false;
+        limit.order_kind = 1;
+        assert_eq!(projected_order_type(&limit), "MARKET");
+    }
+
+    #[test]
+    fn transfer_income_rows_sign_deposits_and_withdrawals() {
+        let (value, key) = transfer_income_row(
+            "BTCUSDT",
+            12,
+            11,
+            "USDT",
+            "BTC",
+            99,
+            12,
+            Fixed::from_units(25),
+            false,
+            "complete",
+            "",
+            1_700_000_000_000,
+        );
+        assert_eq!(value["incomeType"], "TRANSFER");
+        assert_eq!(value["income"], "25");
+        assert_eq!(value["asset"], "USDT");
+        assert_eq!(value["transactionId"], "99");
+        assert_eq!(key, "1700000000000:99");
+        let (value, _) = transfer_income_row(
+            "BTCUSDT",
+            12,
+            11,
+            "USDT",
+            "BTC",
+            100,
+            11,
+            Fixed::from_units(2),
+            true,
+            "complete",
+            "reason",
+            1,
+        );
+        assert_eq!(value["income"], "-2");
+        assert_eq!(value["asset"], "BTC");
+        assert_eq!(value["reason"], "reason");
+        let (value, _) = transfer_income_row(
+            "BTCUSDT",
+            12,
+            11,
+            "USDT",
+            "BTC",
+            101,
+            77,
+            Fixed::from_units(1),
+            false,
+            "complete",
+            "",
+            1,
+        );
+        assert_eq!(value["asset"], "77");
+    }
+
+    #[test]
+    fn income_fill_wants_maps_requested_income_types() {
+        assert_eq!(
+            (
+                income_fill_wants(None).realized,
+                income_fill_wants(None).fee
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            (
+                income_fill_wants(Some(&[])).realized,
+                income_fill_wants(Some(&[])).fee
+            ),
+            (true, true)
+        );
+        let realized = vec!["REALIZED_PNL".to_string()];
+        assert_eq!(
+            (
+                income_fill_wants(Some(&realized)).realized,
+                income_fill_wants(Some(&realized)).fee
+            ),
+            (true, false)
+        );
+        let commission = vec!["COMMISSION".to_string()];
+        assert_eq!(
+            (
+                income_fill_wants(Some(&commission)).realized,
+                income_fill_wants(Some(&commission)).fee
+            ),
+            (false, true)
+        );
+        let transfer = vec!["TRANSFER".to_string()];
+        assert_eq!(
+            (
+                income_fill_wants(Some(&transfer)).realized,
+                income_fill_wants(Some(&transfer)).fee
+            ),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn projected_trade_rows_use_the_stored_realized_pnl() {
+        let row = crate::history_projection::ProjectedFillRow {
+            order_id: 42,
+            order_sequence: 10,
+            client_order_id: Some("cid".to_string()),
+            side_buy: true,
+            is_maker: false,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(100),
+            fee: Fixed::from_units(1),
+            fee_asset: 12,
+            time_ms: 1_700_000_000_000,
+            trade_id: 7_000,
+            realized_pnl: Fixed::from_units(5),
+        };
+        let rows = trade_rows_from_projection("BTCUSDT", "USDT", "BTC", 11, 12, vec![row]);
+        assert_eq!(rows.len(), 1);
+        // One opening buy would replay to zero PnL; the projected row carries
+        // the ledger-authoritative realized value instead.
+        assert_eq!(rows[0].realized_pnl, Fixed::from_units(5));
+        assert_eq!(rows[0].fee_asset, "USDT");
+        assert_eq!(rows[0].client_order_id.as_deref(), Some("cid"));
+        assert_eq!(rows[0].intent_id, 42);
+
+        let cursor = fill_cursor_from_trade_cursor(TradeCursor::TimeKey {
+            time: 1_700_000_000_000,
+            trade_id: 7_000,
+            order_sequence: 10,
+        });
+        assert_eq!(
+            cursor,
+            crate::history_projection::FillCursor::TimeKey {
+                time: 1_700_000_000_000,
+                trade_id: 7_000,
+                order_sequence: 10,
+            }
+        );
     }
 }

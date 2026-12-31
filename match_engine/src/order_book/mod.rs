@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::collections::btree_map::OccupiedEntry;
 
 mod book;
@@ -640,6 +641,19 @@ pub struct OrderBook {
     /// pegs and visit only pegs on a deep book. Derived from the maps.
     #[serde(skip)]
     pegs: PegIndex,
+    /// Sequences of every live order, whether resting or parked as a stop.
+    /// Derived from the three authoritative maps; lets idempotency cleanup test
+    /// liveness in O(log n) without materialising every live order.
+    #[serde(skip)]
+    live_sequences: HashSet<u64>,
+    /// Non-pegged best bid/ask and last trade price seen by the previous peg
+    /// pass. Repricing compares against this to skip pegs whose relevant
+    /// reference did not move.
+    #[serde(skip)]
+    peg_references: Option<PegReferences>,
+    /// Set whenever a book or trade change may have moved a peg reference.
+    #[serde(skip)]
+    peg_references_stale: bool,
     /// Reusable sequence buffer for trailing-stop updates. A print must visit
     /// trailing stops in trade order; keeping the buffer avoids one allocation
     /// per print.
@@ -1143,6 +1157,17 @@ struct PegIndex {
     asks: BTreeSet<AskKey>,
 }
 
+/// The external prices a pegged order can reference, captured once per pass.
+///
+/// `None` means the reference is currently unavailable, which is different
+/// from a price that has never been observed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PegReferences {
+    non_pegged_bid: Option<Fixed>,
+    non_pegged_ask: Option<Fixed>,
+    last_trade: Option<Fixed>,
+}
+
 impl PegIndex {
     fn is_empty(&self) -> bool {
         self.bids.is_empty() && self.asks.is_empty()
@@ -1218,6 +1243,7 @@ struct SweepContext<'a> {
     journal: &'a mut Vec<DepthChange>,
     expiries: &'a mut ExpiryIndex,
     pegs: &'a mut PegIndex,
+    live: &'a mut HashSet<u64>,
     track_expiry: bool,
     stp_cancelled: &'a mut Vec<StpCancel>,
 }

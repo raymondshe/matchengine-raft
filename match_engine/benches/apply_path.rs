@@ -71,6 +71,17 @@ const PEG_COUNT: usize = 32;
 const TRAIL_COUNT: usize = 8;
 const TRAIL_ENTRIES: usize = 5_000;
 
+/// `--submission` workload: more live idempotent orders than the default
+/// submission budget (262,144 plus 1/8 slack). Once the queue crosses that
+/// threshold, every new placement attempts cleanup; all prior records are
+/// pinned by their live orders, so an unbounded cleanup would rescan all
+/// 300k records on every placement. The measured rows must stay within a
+/// small per-entry allocation ceiling.
+const LIVE_SUBMISSION_SETUP: usize = 300_000;
+const LIVE_SUBMISSION_ENTRIES: usize = 256;
+const LIVE_SUBMISSION_MAX_CALLS: usize = LIVE_SUBMISSION_ENTRIES * 128;
+const LIVE_SUBMISSION_MAX_BYTES: usize = LIVE_SUBMISSION_ENTRIES * 128 * 1024;
+
 /// The blank row is a harness baseline, not an engine workload. CI has shown a
 /// one-time runtime/toolchain lazy initialisation (initially 3 calls / 4,143
 /// bytes, then 7 calls / 2,157 bytes after a toolchain refresh) despite the
@@ -628,6 +639,61 @@ async fn ids_workload() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn submission_workload() -> anyhow::Result<()> {
+    let (mut store, dir) = open_store("submissions")?;
+    for index in 0..LIVE_SUBMISSION_SETUP {
+        apply_entry(
+            &mut store,
+            1 + index as u64,
+            EntryPayload::Normal(MatchEngineRequest::place_with_client_id(
+                Order::new(OrderSide::Buy, 100.0, 1.0, 0),
+                format!("live-{index}"),
+            )),
+        )
+        .await;
+    }
+    // Build measured payloads before the window so only apply-time work counts.
+    let payloads: Vec<_> = (0..LIVE_SUBMISSION_ENTRIES)
+        .map(|index| {
+            EntryPayload::Normal(MatchEngineRequest::place_with_client_id(
+                Order::new(OrderSide::Buy, 100.0, 1.0, 0),
+                format!("measured-{index}"),
+            ))
+        })
+        .collect();
+
+    let check = std::env::args().any(|arg| arg == "--check");
+    if check {
+        CHECK_MODE.store(true, Ordering::Relaxed);
+    }
+    reset_allocations();
+    let started = Instant::now();
+    for (offset, payload) in payloads.into_iter().enumerate() {
+        apply_entry(
+            &mut store,
+            1 + LIVE_SUBMISSION_SETUP as u64 + offset as u64,
+            payload,
+        )
+        .await;
+    }
+    let elapsed = started.elapsed();
+    let alloc = allocation_snapshot();
+    report(
+        "live idempotent order",
+        LIVE_SUBMISSION_ENTRIES,
+        elapsed,
+        alloc,
+        LIVE_SUBMISSION_MAX_CALLS,
+        LIVE_SUBMISSION_MAX_BYTES,
+    );
+    if check && CHECK_FAILED.load(Ordering::Relaxed) {
+        anyhow::bail!("live submission cleanup grew with the live book");
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+    Ok(())
+}
+
 async fn batch_peg_workload() -> anyhow::Result<()> {
     let (mut store, dir) = open_store("batch-peg")?;
     let mut index = 1u64;
@@ -778,6 +844,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Some("--ids") => {
             ids_workload().await?;
+            return Ok(());
+        }
+        Some("--submission") => {
+            submission_workload().await?;
             return Ok(());
         }
         Some("--batch-peg") => {

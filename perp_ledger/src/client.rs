@@ -28,6 +28,8 @@ use crate::api::pb::CursorRequest;
 use crate::api::pb::OrderRequest;
 use crate::api::pb::OrdersRequest;
 use crate::api::pb::OutboxRequest;
+use crate::api::pb::ProjectionFeedRequest;
+use crate::api::pb::ProjectionSnapshotRequest;
 use crate::api::pb::ReadRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::SubmitBatchRequest;
@@ -37,6 +39,9 @@ use crate::api::pb::UserStateRequest;
 use crate::api::pb::WaitOrdersRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
+use crate::projection::ProjectionFeedPage;
+use crate::projection::ProjectionSnapshot;
+use crate::projection::ProjectionSnapshotChunk;
 use crate::types::AccountView;
 use crate::types::AssetId;
 use crate::types::BridgeBacking;
@@ -629,6 +634,73 @@ impl PerpLedgerClient {
             .map(OrderView::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(ClientError::Decode)
+    }
+
+    /// Fetches committed projection entries after `after_seq`, or a full
+    /// snapshot when the checkpoint is outside the bounded journal window.
+    pub async fn projection_feed(
+        &self,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<ProjectionFeedPage, ClientError> {
+        let response = self
+            .with_leader(|mut client| {
+                let request = ProjectionFeedRequest { after_seq, limit };
+                async move { client.projection_feed(request).await }
+            })
+            .await?
+            .into_inner();
+        let mut page: ProjectionFeedPage =
+            decode_value(&response.payload).map_err(ClientError::Wire)?;
+        if page.needs_snapshot() {
+            let mut snapshot_seq = 0u64;
+            let mut offset = 0u64;
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = self.projection_snapshot_chunk(snapshot_seq, offset).await?;
+                if snapshot_seq == 0 || snapshot_seq != chunk.seq || offset != chunk.offset {
+                    snapshot_seq = chunk.seq;
+                    bytes.clear();
+                }
+                bytes.extend_from_slice(&chunk.data);
+                if let Some(next) = chunk.next_offset {
+                    offset = next;
+                    continue;
+                }
+                let snapshot: ProjectionSnapshot =
+                    postcard::from_bytes(&bytes).map_err(|error| {
+                        ClientError::Decode(format!("perp projection snapshot: {error}"))
+                    })?;
+                if snapshot.seq != snapshot_seq {
+                    return Err(ClientError::Decode(
+                        "perp projection snapshot sequence mismatch".to_string(),
+                    ));
+                }
+                page.snapshot = Some(snapshot);
+                break;
+            }
+        }
+        self.note_seq(page.head_seq);
+        Ok(page)
+    }
+
+    async fn projection_snapshot_chunk(
+        &self,
+        snapshot_seq: u64,
+        offset: u64,
+    ) -> Result<ProjectionSnapshotChunk, ClientError> {
+        let response = self
+            .with_leader(|mut client| {
+                let request = ProjectionSnapshotRequest {
+                    snapshot_seq,
+                    offset,
+                    max_bytes: 4 * 1024 * 1024,
+                };
+                async move { client.projection_snapshot(request).await }
+            })
+            .await?
+            .into_inner();
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, ClientError> {

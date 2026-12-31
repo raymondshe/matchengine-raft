@@ -706,6 +706,7 @@ pub async fn build_match_engine_node_with_sink(
     // Snapshot decode and state-machine restore can be large, so run them off the async runtime.
     let snapshot_dir = storage.snapshot_dir(node_id);
     let max_events = storage.max_events;
+    let max_snapshot_bytes = storage.max_snapshot_bytes;
     let snapshot_tap = market_data.as_ref().map(|handle| handle.tap());
     let state_machine_latency = latency.clone();
     let state_machine_store = tokio::task::spawn_blocking(move || {
@@ -719,7 +720,11 @@ pub async fn build_match_engine_node_with_sink(
             snapshot_tap,
             max_events,
         )
-        .map(|store| store.with_latency(state_machine_latency))
+        .map(|store| {
+            store
+                .with_latency(state_machine_latency)
+                .with_max_snapshot_bytes(max_snapshot_bytes)
+        })
     })
     .await
     .map_err(|error| std::io::Error::other(format!("state-machine open task failed: {error}")))??;
@@ -788,7 +793,8 @@ pub async fn build_match_engine_node_with_sink(
     // Create the network layer that will connect and communicate the raft instances and
     // will be used in conjunction with the store created above.
     let transport_metrics = TransportMetrics::shared();
-    let network = GrpcNetworkFactory::with_metrics(node_id, transport_metrics.clone());
+    let network = GrpcNetworkFactory::with_metrics(node_id, transport_metrics.clone())
+        .with_max_snapshot_bytes(storage.max_snapshot_bytes);
     #[cfg(debug_assertions)]
     let partition = PartitionControl::new();
     #[cfg(debug_assertions)]
@@ -905,7 +911,8 @@ pub async fn build_match_engine_node_with_sink(
         storage.snapshot_dir(node_id),
         transport_metrics.clone(),
     )
-    .with_latency(latency.clone());
+    .with_latency(latency.clone())
+    .with_max_snapshot_bytes(storage.max_snapshot_bytes);
     #[cfg(debug_assertions)]
     let grpc_service = grpc_service.with_partition(partition.clone());
     let event_service = EventStreamService::new(app_data.clone().into_inner());

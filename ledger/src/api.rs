@@ -59,6 +59,10 @@ use pb::AwaitPendingRequest;
 use pb::ChangeMembershipRequest;
 use pb::CursorRequest;
 use pb::CursorResponse;
+use pb::GridCandidatesRequest;
+use pb::GridCandidatesResponse;
+use pb::GridTransfersRequest;
+use pb::GridTransfersResponse;
 use pb::GridsRequest;
 use pb::GridsResponse;
 use pb::InitRequest;
@@ -76,6 +80,8 @@ use pb::PendingAmendsRequest;
 use pb::PendingAmendsResponse;
 use pb::ProjectionFeedRequest;
 use pb::ProjectionFeedResponse;
+use pb::ProjectionSnapshotRequest;
+use pb::ProjectionSnapshotResponse;
 use pb::SequenceRequest;
 use pb::StateDigestRequest;
 use pb::StateDigestResponse;
@@ -575,11 +581,33 @@ impl LedgerApi for LedgerApiService {
         };
         let page = self
             .state_machine
-            .projection_feed(request.after_seq, limit)
+            .projection_feed_tail(request.after_seq, limit)
             .await;
         let buffer = encode_value_pooled(&page, &self.buffers)
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(ProjectionFeedResponse { payload: buffer }))
+    }
+
+    async fn projection_snapshot(
+        &self,
+        request: Request<ProjectionSnapshotRequest>,
+    ) -> Result<Response<ProjectionSnapshotResponse>, Status> {
+        let request = request.get_ref();
+        let max_bytes = if request.max_bytes == 0 {
+            4 * 1024 * 1024
+        } else {
+            request.max_bytes as usize
+        };
+        let chunk = self
+            .state_machine
+            .projection_snapshot_chunk(request.snapshot_seq, request.offset, max_bytes)
+            .await
+            .map_err(Status::internal)?;
+        let buffer = encode_value_pooled(&chunk, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ProjectionSnapshotResponse {
+            payload: buffer,
+        }))
     }
 
     async fn pending_outbox(
@@ -787,6 +815,43 @@ impl LedgerApi for LedgerApiService {
         let buffer = encode_value_pooled(&view, &self.buffers)
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(GridsResponse {
+            payload: buffer,
+            seq,
+        }))
+    }
+
+    async fn grid_decision_candidates(
+        &self,
+        request: Request<GridCandidatesRequest>,
+    ) -> Result<Response<GridCandidatesResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let limit = request.limit.clamp(1, 4096) as usize;
+        let (page, seq) = self
+            .state_machine
+            .grid_candidates_with_seq(request.target, request.after_strategy_id, limit)
+            .await;
+        let buffer = encode_value_pooled(&page, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(GridCandidatesResponse {
+            payload: buffer,
+            seq,
+        }))
+    }
+
+    async fn list_grid_transfers(
+        &self,
+        request: Request<GridTransfersRequest>,
+    ) -> Result<Response<GridTransfersResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let (rows, seq) = self
+            .state_machine
+            .grid_transfers_with_seq(request.user, request.strategy_id)
+            .await;
+        let buffer = encode_value_pooled(&rows, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(GridTransfersResponse {
             payload: buffer,
             seq,
         }))

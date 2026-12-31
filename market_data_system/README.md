@@ -219,7 +219,9 @@ pod loss and R3 stream retention against the lab cluster.
 
 The service can add a live symbol without a restart. Registrations are one
 versioned document; the Kubernetes path stores a `MarketDataRegistration` CR in
-etcd and lists it read-only through the API server. For bare metal, the durable
+etcd and lists it read-only through the API server, following `metadata.continue`
+until the complete registration set is assembled before reconciling; a failed
+page or non-advancing token aborts the pass without removals. For bare metal, the durable
 choice is a JetStream KV bucket (`--discovery-nats-kv-bucket`), while NATS
 announcements and a watched JSON file cover soft-state and test paths. A registration starts the feed,
 adds the symbol to the WebSocket catalogue and reports `subscribed` → `ready`
@@ -657,7 +659,8 @@ synthetic `<underlying>`/`!index` owners never gate `/ready`. The perpetual `mar
 projection of the private `perp-mark` service; delivery marks come from each cell's
 `delivery-mark` service through the same `markSources` path and publish the same latest-value
 `<symbol>@markPrice` frame. Spot symbols use that path for an external reference publisher (the
-quickstart's `spyiusd` polls `quick-spyi-index` over HTTP and emits `healthy:false` when stale).
+quickstart's `spyiusd` polls `quick-spyi-index` and `xauusd` polls `quick-xau-index` over HTTP,
+and both emit `healthy:false` when stale).
 The primary path is NATS:
 `--mark-nats <symbol>:<instrument>:<subject>` (repeatable, with `--nats-url` or
 `--mark-nats-url`), which subscribes to the subject the publisher writes the
@@ -844,7 +847,9 @@ per-symbol merge lock across "read existing rows, upsert missing", so REST canno
 overwrite a concurrently arrived live row. The REST tail follows Binance
 `/api/v3/klines` pagination and reports an incomplete page-cap result with the
 first unprocessed window; spool replay streams day files and repairs a torn
-tail on open.
+tail on open. `/bars` and `/klines` clamp explicit start/end ranges to the
+requested bar page before querying TDengine, so a wide seconds- or
+microsecond-based range cannot materialize the full retained history.
 
 `GET /klines?symbol=eurusd&interval=1s&startTime=...&limit=500` returns
 Binance-shaped dense arrays straight from TDengine; empty windows carry the

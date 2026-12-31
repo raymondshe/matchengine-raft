@@ -3,7 +3,8 @@
 // Grids run on existing spot targets (GBP/USD, SPYI/USD, ...). The BFF returns
 // the target's actual tick/lot rules and suggested band/reference derived from
 // the live book. Child orders are ledger intents that dispatch to the target's
-// matching engine; fill-driven replenishment is not wired yet.
+// matching engine. Fill-driven replenishment, admission controls and strategy
+// detail reads are live; private GRID_* stream frames remain #69d.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -20,9 +21,8 @@ import {
   gridIsLiveStatus,
   gridRangePercent,
   gridRules,
-  gridStatusLabel,
-  gridStatusTone,
   gridValuesPreview,
+  newGridTransferId,
   parseGridKlines,
   runGridAction,
   setGridPolicy,
@@ -39,9 +39,16 @@ import {
 } from "../../lib/grid";
 import { feedSymbolForTarget } from "../../lib/catalog";
 import { formatAmount, formatAmountCompact } from "../../lib/format";
+import {
+  createSingleFlight,
+  type SingleFlight,
+} from "../../lib/refresh";
 import { formatLocalDateTime } from "../../lib/time";
 import type { DeskTarget } from "../../lib/types";
-import { GridPriceChart, type GridChartLine } from "./GridPriceChart";
+import { useGridStream } from "../../hooks/useGridStream";
+import { BotEmptyState, BotMetricGrid, BotRangeMeter, BotStatusPill, botProductLabel } from "../bots/BotWidgets";
+import { GridDetailPanel } from "./GridDetailPanel";
+import { GridPriceChart, type GridChartLine, type GridChartRange } from "./GridPriceChart";
 
 interface Props {
   targets: DeskTarget[];
@@ -52,17 +59,15 @@ interface Props {
 
 type GridFilter = "all" | "live" | "history";
 
+interface GridRefreshContext {
+  target: string;
+  userId: number;
+  seq: number;
+}
+
 function errorText(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
   return "request failed";
-}
-
-function statusClass(status: string): string {
-  const tone = gridStatusTone(status);
-  if (tone === "good") return "grid-pill good";
-  if (tone === "warn") return "grid-pill warn";
-  if (tone === "bad") return "grid-pill bad";
-  return "grid-pill";
 }
 
 function GridRangeFallback({
@@ -148,6 +153,8 @@ function GridCard({
   priceDecimals,
   userId,
   busy,
+  selected,
+  onToggleDetail,
   onChanged,
   onError,
 }: {
@@ -156,6 +163,8 @@ function GridCard({
   priceDecimals: number;
   userId: number;
   busy: string | null;
+  selected: boolean;
+  onToggleDetail: () => void;
   onChanged: () => Promise<void>;
   onError: (message: string | null) => void;
 }) {
@@ -164,6 +173,7 @@ function GridCard({
   const [asset, setAsset] = useState(grid.quote_asset || assets[0] || "");
   const [amount, setAmount] = useState("");
   const [localBusy, setLocalBusy] = useState(false);
+  const transferIdRef = useRef("");
   const effectiveAsset = assets.includes(asset) ? asset : assets[0] ?? "";
   const preview = gridValuesPreview(
     grid.lower_price,
@@ -173,10 +183,11 @@ function GridCard({
     grid.quantity_per_grid,
   );
   const referenceNumber = Number(grid.reference_price ?? "");
-  const referencePos =
-    preview && Number.isFinite(referenceNumber) && referenceNumber > 0
-      ? gridRangePercent(referenceNumber, preview.lower, preview.upper)
-      : null;
+  const reference = Number.isFinite(referenceNumber) && referenceNumber > 0 ? referenceNumber : null;
+
+  useEffect(() => {
+    transferIdRef.current = "";
+  }, [direction, effectiveAsset, amount, grid.strategy_id]);
 
   const runAction = async (action: GridAction) => {
     setLocalBusy(true);
@@ -194,8 +205,18 @@ function GridCard({
   const runTransfer = async () => {
     setLocalBusy(true);
     onError(null);
+    if (!transferIdRef.current) transferIdRef.current = newGridTransferId(grid.strategy_id);
     try {
-      await transferGridFunds(target, userId, grid.strategy_id, direction, effectiveAsset, amount);
+      await transferGridFunds(
+        target,
+        userId,
+        grid.strategy_id,
+        direction,
+        effectiveAsset,
+        amount,
+        transferIdRef.current,
+      );
+      transferIdRef.current = "";
       await onChanged();
       setAmount("");
     } catch (error) {
@@ -213,7 +234,7 @@ function GridCard({
   ];
 
   return (
-    <article className="grid-bot-card" data-strategy-id={grid.strategy_id}>
+    <article className={`grid-bot-card ${selected ? "selected" : ""}`} data-strategy-id={grid.strategy_id}>
       <header className="grid-bot-head">
         <div className="grid-bot-identity">
           <span className="grid-asset-orb small" aria-hidden="true">
@@ -222,68 +243,49 @@ function GridCard({
           <div>
             <h3>{grid.symbol}</h3>
             <p>
-              Spot Grid #{grid.strategy_id} · {grid.spacing} · rev {grid.revision}
+              {botProductLabel("spot")} Grid #{grid.strategy_id} · {grid.spacing} · rev {grid.revision}
             </p>
           </div>
         </div>
-        <span className={statusClass(grid.status)}>
-          <i aria-hidden="true" />
-          {gridStatusLabel(grid.status)}
-        </span>
+        <BotStatusPill status={grid.status} />
       </header>
 
-      <div className="grid-bot-band">
-        <div className="grid-bot-band-labels">
-          <span>{formatAmount(grid.lower_price)}</span>
-          <span>
-            Ref {grid.reference_price ? formatAmount(grid.reference_price) : "—"}
-          </span>
-          <span>{formatAmount(grid.upper_price)}</span>
-        </div>
-        <div className="grid-bot-band-track">
-          {preview
-            ? preview.levels.map((level, index) => (
-                <span
-                  key={`${level}:${index}`}
-                  className="grid-bot-rung"
-                  style={{ bottom: `${gridRangePercent(level, preview.lower, preview.upper)}%` }}
-                />
-              ))
-            : null}
-          {referencePos !== null ? (
-            <span className="grid-bot-ref" style={{ left: `${referencePos}%` }} />
-          ) : null}
-        </div>
-      </div>
+      <BotRangeMeter preview={preview} reference={reference} priceDecimals={priceDecimals} />
 
-      <div className="grid-bot-metrics">
-        <div>
-          <span>Working orders</span>
-          <strong>{grid.working_children}</strong>
-        </div>
-        <div>
-          <span>Grids</span>
-          <strong>{grid.grid_count}</strong>
-        </div>
-        <div>
-          <span>Qty / grid</span>
-          <strong>
-            {formatAmount(grid.quantity_per_grid)} <small>{grid.base_asset}</small>
-          </strong>
-        </div>
-        <div>
-          <span>Interval</span>
-          <strong>
-            {preview ? formatGridPrice(preview.interval, priceDecimals) : "—"}
-          </strong>
-        </div>
-      </div>
+      <BotMetricGrid
+        items={[
+          { label: "Working orders", value: grid.working_children },
+          { label: "Grids", value: grid.grid_count },
+          {
+            label: "Qty / grid",
+            value: formatAmount(grid.quantity_per_grid),
+            small: grid.base_asset,
+          },
+          {
+            label: "Interval",
+            value: preview ? formatGridPrice(preview.interval, priceDecimals) : "—",
+          },
+        ]}
+      />
 
       <div className="grid-bot-chips">
+        <span>
+          Filled {formatAmount(grid.filled_qty ?? "0")} {grid.base_asset}
+        </span>
         {grid.take_profit_price ? <span>TP {formatAmount(grid.take_profit_price)}</span> : null}
         {grid.stop_loss_price ? <span>SL {formatAmount(grid.stop_loss_price)}</span> : null}
         {grid.range_action ? <span>Range exit: {grid.range_action}</span> : null}
+        {grid.dormant_levels && grid.dormant_levels.length > 0 ? (
+          <span title={`Dormant levels: ${grid.dormant_levels.join(", ")}`}>
+            Dormant {grid.dormant_levels.length}
+          </span>
+        ) : null}
         {grid.stop_reason ? <span>Reason: {grid.stop_reason}</span> : null}
+        {grid.pending_action ? (
+          <span className="warn" title={grid.pending_action.reason}>
+            Pending: {grid.pending_action.kind} · {grid.pending_action.reason}
+          </span>
+        ) : null}
         <span>Created {formatLocalDateTime(grid.created_ts_ms)}</span>
       </div>
 
@@ -301,6 +303,14 @@ function GridCard({
             {label}
           </button>
         ))}
+        <button
+          type="button"
+          className="grid-action-btn detail"
+          aria-expanded={selected}
+          onClick={onToggleDetail}
+        >
+          {selected ? "Hide details" : "Details"}
+        </button>
       </div>
 
       <details className="grid-manage">
@@ -375,6 +385,9 @@ function GridCard({
               {direction === "add" ? "Add" : "Take"}
             </button>
           </div>
+          <p className="grid-transfer-note">
+            Transfer ids are reused on retries; history appears in Details → Transfers.
+          </p>
         </div>
       </details>
     </article>
@@ -400,9 +413,37 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [filter, setFilter] = useState<GridFilter>("all");
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [liveNonce, setLiveNonce] = useState(0);
+  const [detailNonce, setDetailNonce] = useState(0);
   const [market, setMarket] = useState<GridMarketSnapshot>(EMPTY_GRID_MARKET);
   const requestSeq = useRef(0);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const userIdRef = useRef(userId);
+  userIdRef.current = userId;
+  const refreshRunner = useRef<SingleFlight<GridRefreshContext> | null>(null);
+  if (!refreshRunner.current) {
+    refreshRunner.current = createSingleFlight<GridRefreshContext>(async (context) => {
+      const current = () =>
+        context.seq === requestSeq.current &&
+        context.target === targetRef.current &&
+        context.userId === userIdRef.current;
+      try {
+        const next = await getGrids(context.target, context.userId);
+        if (current()) {
+          setData(next);
+          setError(null);
+        }
+      } catch (err) {
+        if (current()) setError(errorText(err));
+      } finally {
+        if (current()) setLoading(false);
+      }
+    });
+  }
   const appliedDefaults = useRef<string>("");
+  const liveRefreshTimer = useRef<number | null>(null);
 
   const rules: GridRules | null = useMemo(() => gridRules(data?.target), [data?.target]);
   const validation = useMemo(
@@ -417,35 +458,54 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
   );
   const feedSymbol = selectedDeskTarget ? feedSymbolForTarget(selectedDeskTarget) : target;
 
-  const refresh = useCallback(async () => {
+  const scheduleLiveRefresh = useCallback(() => {
+    if (liveRefreshTimer.current !== null) return;
+    liveRefreshTimer.current = window.setTimeout(() => {
+      liveRefreshTimer.current = null;
+      setLiveNonce((value) => value + 1);
+    }, 350);
+  }, []);
+  useEffect(
+    () => () => {
+      if (liveRefreshTimer.current !== null) window.clearTimeout(liveRefreshTimer.current);
+    },
+    [],
+  );
+  const gridStream = useGridStream(target, userId, ready && Boolean(target), scheduleLiveRefresh);
+
+  // One list request in flight at a time; stream waves and polls that arrive
+  // meanwhile collapse into at most one trailing refresh.
+  const refresh = useCallback(async (reloadDetail = false) => {
     if (!target) return;
     const seq = ++requestSeq.current;
+    if (reloadDetail) setDetailNonce((value) => value + 1);
     setLoading(true);
-    try {
-      const next = await getGrids(target, userId);
-      if (seq === requestSeq.current) {
-        setData(next);
-        setError(null);
-      }
-    } catch (err) {
-      if (seq === requestSeq.current) setError(errorText(err));
-    } finally {
-      if (seq === requestSeq.current) setLoading(false);
-    }
+    await refreshRunner.current?.run({ target, userId, seq });
   }, [target, userId]);
 
   useEffect(() => {
     setData(null);
     setError(null);
+    setLoading(false);
     setForm(EMPTY_GRID_FORM);
     setTouched(false);
     setFilter("all");
+    setSelectedId(null);
     appliedDefaults.current = "";
+  }, [ready, target, userId]);
+
+  // Keep the poll timer separate from the reset above so a live-stream
+  // reconnect does not wipe the ticket form or briefly drop the list.
+  useEffect(() => {
     if (!ready || !target) return;
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 5000);
+    const timer = window.setInterval(() => void refresh(), gridStream.connected ? 15_000 : 5_000);
     return () => window.clearInterval(timer);
-  }, [ready, target, userId, refresh]);
+  }, [ready, target, userId, refresh, gridStream.connected]);
+
+  useEffect(() => {
+    if (liveNonce > 0) void refresh();
+  }, [liveNonce, refresh]);
 
   // Seed the form with the target's book-derived suggestions once per target.
   useEffect(() => {
@@ -501,6 +561,14 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     setForm((current) => ({ ...current, [field]: value }));
   };
 
+  const onChartRangeChange = useCallback((edge: "lower" | "upper", text: string) => {
+    setTouched(true);
+    setForm((current) => ({
+      ...current,
+      [edge === "lower" ? "lowerPrice" : "upperPrice"]: text,
+    }));
+  }, []);
+
   const applyDefaults = () => {
     if (!meta) return;
     setForm(defaultsForTarget(meta));
@@ -514,7 +582,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     setError(null);
     try {
       await createGrid(buildGridCreateBody(target, userId, form));
-      await refresh();
+      await refresh(true);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -527,7 +595,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     setError(null);
     try {
       await setGridPolicy(target, userId, true);
-      await refresh();
+      await refresh(true);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -576,6 +644,16 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     return lines;
   }, [preview, form.takeProfitPrice, form.stopLossPrice]);
 
+  const chartRange = useMemo<GridChartRange | null>(() => {
+    if (!preview || !rules) return null;
+    return {
+      lower: preview.lower,
+      upper: preview.upper,
+      tick: rules.priceTick,
+      decimals: rules.priceDecimals,
+    };
+  }, [preview, rules]);
+
   const policyEnabled = data?.policy.enabled ?? false;
   const selectedLabel = spotTargets.find((entry) => entry.id === target)?.label || target || "—";
   const displaySymbol = meta?.display_symbol ?? selectedLabel;
@@ -604,6 +682,8 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     if (filter === "all") return true;
     return filter === "live" ? gridIsLiveStatus(grid.status) : !gridIsLiveStatus(grid.status);
   });
+  const selectedGrid =
+    selectedId !== null ? grids.find((grid) => grid.strategy_id === selectedId) ?? null : null;
   const profitText =
     preview?.profitPerGridQuote !== null && preview?.profitPerGridQuote !== undefined
       ? `${formatGridPrice(preview.profitPerGridQuote, Math.min(6, Math.max(2, priceDecimals)))} ${quoteAsset}`
@@ -655,11 +735,15 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                 {policyEnabled ? "Policy enabled" : "Policy disabled"}
               </span>
             ) : null}
+            <span className={`grid-chip ${gridStream.connected ? "good" : "warn"}`} title="Existing private desk stream triggers grid refreshes; dedicated GRID_* frames are #69d">
+              <i aria-hidden="true" />
+              {gridStream.connected ? "Live stream" : "Polling fallback"}
+            </span>
             <button
               type="button"
               className="grid-ghost-btn"
               disabled={!target || loading}
-              onClick={() => void refresh()}
+              onClick={() => void refresh(true)}
             >
               {loading ? "Refreshing…" : "Refresh"}
             </button>
@@ -707,7 +791,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                 <div>
                   <div className="grid-pair-name">
                     {displaySymbol}
-                    <span className="grid-pair-badge">Spot</span>
+                    <span className="grid-pair-badge">{botProductLabel("spot")}</span>
                   </div>
                   <div className="grid-pair-sub">
                     {meta ? `${meta.phase} · ledger target ${meta.target}` : "Waiting for target metadata"}
@@ -753,12 +837,16 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                   priceTick={meta?.price_tick}
                   priceDecimals={meta?.price_decimals}
                   lines={chartLines}
+                  range={chartRange}
+                  onRangeChange={onChartRangeChange}
                 />
               ) : (
                 <GridRangeFallback preview={preview} decimals={priceDecimals} quoteAsset={quoteAsset} />
               )}
               <span className="grid-chart-tag">
-                {market.bars.length > 0 ? "5m · 6h view · grid overlay" : "Range preview"}
+                {market.bars.length > 0
+                  ? "5m · 6h view · drag Lower/Upper to adjust range"
+                  : "Range preview"}
               </span>
             </div>
 
@@ -815,21 +903,18 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
             ) : !data ? (
               <p className="grid-empty-copy">{loading ? "Loading grids…" : "No grid data yet."}</p>
             ) : visibleGrids.length === 0 ? (
-              <div className="grid-empty">
-                <span className="grid-empty-icon" aria-hidden="true">
-                  ⠿
-                </span>
-                <strong>
-                  {grids.length === 0
+              <BotEmptyState
+                title={
+                  grids.length === 0
                     ? `No grids for user ${userId} on ${selectedLabel}`
-                    : "No grids in this filter"}
-                </strong>
-                <span>
-                  {grids.length === 0
+                    : "No grids in this filter"
+                }
+                detail={
+                  grids.length === 0
                     ? "Create a grid from the ticket to start a strategy account on this market."
-                    : "Switch the filter to view your other strategies."}
-                </span>
-              </div>
+                    : "Switch the filter to view your other strategies."
+                }
+              />
             ) : (
               <div className="grid-list">
                 {visibleGrids.map((grid) => (
@@ -840,12 +925,33 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                     priceDecimals={priceDecimals}
                     userId={userId}
                     busy={busy}
-                    onChanged={refresh}
+                    selected={selectedId === grid.strategy_id}
+                    onToggleDetail={() =>
+                      setSelectedId((current) =>
+                        current === grid.strategy_id ? null : grid.strategy_id,
+                      )
+                    }
+                    onChanged={() => refresh(true)}
                     onError={setError}
                   />
                 ))}
               </div>
             )}
+            {selectedGrid ? (
+              <GridDetailPanel
+                key={selectedGrid.strategy_id}
+                grid={selectedGrid}
+                target={target}
+                userId={userId}
+                priceDecimals={priceDecimals}
+                baseAsset={baseAsset}
+                quoteAsset={quoteAsset}
+                refreshNonce={detailNonce}
+                onClose={() => setSelectedId(null)}
+                onError={setError}
+                onChanged={() => refresh(true)}
+              />
+            ) : null}
           </section>
         </div>
 

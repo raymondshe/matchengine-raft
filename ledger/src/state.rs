@@ -20,8 +20,11 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::grid::GridPolicy;
+use crate::grid::GridPolicyV12;
 use crate::grid::GridStrategyRecord;
+use crate::grid::GridStrategyRecordV12;
 use crate::grid::GridTransferRecord;
+use crate::projection::ProjectedFill;
 use crate::projection::ProjectedOrder;
 use crate::projection::ProjectionDelta;
 use crate::projection::ProjectionEntry;
@@ -175,6 +178,161 @@ pub struct CanonicalState {
     /// Engine symbol id per grid strategy (snapshot v11). Older snapshots load
     /// with an empty map; legacy grid children then default to symbol id 1.
     pub grid_symbol_ids: Vec<(u64, u32)>,
+    /// Durable grid-transfer idempotency receipts (snapshot v14), keyed by
+    /// `(strategy_id, client_transfer_id_hash)` and carrying the accepted
+    /// revision. Audit rows may be pruned; these receipts may not.
+    pub grid_transfer_receipts: Vec<((u64, u64), u64)>,
+}
+
+/// Canonical state at snapshot v12, before #69b/#69c added the fill
+/// lifecycle fields and admission policy. Only the snapshot decoder uses this
+/// shape because postcard is positional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV12 {
+    accounts: Vec<(AccountKey, Fixed)>,
+    holds: Vec<(HoldId, Hold)>,
+    orders: Vec<(OrderId, OrderIntent)>,
+    outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    seen_external: Vec<(u8, ExternalRef)>,
+    seen_fills: Vec<(FillKey, u64)>,
+    sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    engine_cursors: Vec<((TargetId, u64), EventId)>,
+    seen_settlements: Vec<(SettlementId, u64)>,
+    target_status: Vec<(TargetId, TargetStatus)>,
+    seq: u64,
+    terminal_watermark: u64,
+    client_order_ids: Vec<(OrderId, String)>,
+    grid_strategies: Vec<(u64, GridStrategyRecordV12)>,
+    grid_by_client: Vec<(String, u64)>,
+    grid_transfers: Vec<GridTransferRecord>,
+    grid_policy: GridPolicyV12,
+    strategy_holds: Vec<(HoldId, u64)>,
+    outbox_traffic_class: Vec<((OrderId, OutboxKind), u8)>,
+    next_strategy_id: u64,
+    grid_symbol_ids: Vec<(u64, u32)>,
+}
+
+/// Canonical state at snapshot v13, before durable grid-transfer idempotency
+/// receipts were separated from the bounded audit ring. The v14 decoder adds
+/// an empty receipt map.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV13 {
+    accounts: Vec<(AccountKey, Fixed)>,
+    holds: Vec<(HoldId, Hold)>,
+    orders: Vec<(OrderId, OrderIntent)>,
+    outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    seen_external: Vec<(u8, ExternalRef)>,
+    seen_fills: Vec<(FillKey, u64)>,
+    sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    engine_cursors: Vec<((TargetId, u64), EventId)>,
+    seen_settlements: Vec<(SettlementId, u64)>,
+    target_status: Vec<(TargetId, TargetStatus)>,
+    seq: u64,
+    terminal_watermark: u64,
+    client_order_ids: Vec<(OrderId, String)>,
+    grid_strategies: Vec<(u64, GridStrategyRecord)>,
+    grid_by_client: Vec<(String, u64)>,
+    grid_transfers: Vec<GridTransferRecord>,
+    grid_policy: GridPolicy,
+    strategy_holds: Vec<(HoldId, u64)>,
+    outbox_traffic_class: Vec<((OrderId, OutboxKind), u8)>,
+    next_strategy_id: u64,
+    grid_symbol_ids: Vec<(u64, u32)>,
+}
+
+impl From<CanonicalStateV13> for CanonicalState {
+    fn from(state: CanonicalStateV13) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: state.client_order_ids,
+            grid_strategies: state.grid_strategies,
+            grid_by_client: state.grid_by_client,
+            grid_transfers: state.grid_transfers,
+            grid_policy: state.grid_policy,
+            strategy_holds: state.strategy_holds,
+            outbox_traffic_class: state.outbox_traffic_class,
+            next_strategy_id: state.next_strategy_id,
+            grid_symbol_ids: state.grid_symbol_ids,
+            grid_transfer_receipts: Vec::new(),
+        }
+    }
+}
+
+impl From<CanonicalState> for CanonicalStateV13 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: state.client_order_ids,
+            grid_strategies: state.grid_strategies,
+            grid_by_client: state.grid_by_client,
+            grid_transfers: state.grid_transfers,
+            grid_policy: state.grid_policy,
+            strategy_holds: state.strategy_holds,
+            outbox_traffic_class: state.outbox_traffic_class,
+            next_strategy_id: state.next_strategy_id,
+            grid_symbol_ids: state.grid_symbol_ids,
+        }
+    }
+}
+
+impl From<CanonicalStateV12> for CanonicalState {
+    fn from(state: CanonicalStateV12) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: state.client_order_ids,
+            grid_strategies: state
+                .grid_strategies
+                .into_iter()
+                .map(|(id, record)| (id, record.into()))
+                .collect(),
+            grid_by_client: state.grid_by_client,
+            grid_transfers: state.grid_transfers,
+            grid_policy: state.grid_policy.into(),
+            strategy_holds: state.strategy_holds,
+            outbox_traffic_class: state.outbox_traffic_class,
+            next_strategy_id: state.next_strategy_id,
+            grid_symbol_ids: state.grid_symbol_ids,
+            grid_transfer_receipts: Vec::new(),
+        }
+    }
 }
 
 /// Legacy fill dedupe key from snapshots v4-v11:
@@ -203,10 +361,10 @@ pub(crate) struct CanonicalStateV11 {
     seq: u64,
     terminal_watermark: u64,
     client_order_ids: Vec<(OrderId, String)>,
-    grid_strategies: Vec<(u64, GridStrategyRecord)>,
+    grid_strategies: Vec<(u64, GridStrategyRecordV12)>,
     grid_by_client: Vec<(String, u64)>,
     grid_transfers: Vec<GridTransferRecord>,
-    grid_policy: GridPolicy,
+    grid_policy: GridPolicyV12,
     strategy_holds: Vec<(HoldId, u64)>,
     outbox_traffic_class: Vec<((OrderId, OutboxKind), u8)>,
     next_strategy_id: u64,
@@ -230,14 +388,19 @@ impl From<CanonicalStateV11> for CanonicalState {
             seq: state.seq,
             terminal_watermark: state.terminal_watermark,
             client_order_ids: state.client_order_ids,
-            grid_strategies: state.grid_strategies,
+            grid_strategies: state
+                .grid_strategies
+                .into_iter()
+                .map(|(id, record)| (id, record.into()))
+                .collect(),
             grid_by_client: state.grid_by_client,
             grid_transfers: state.grid_transfers,
-            grid_policy: state.grid_policy,
+            grid_policy: state.grid_policy.into(),
             strategy_holds: state.strategy_holds,
             outbox_traffic_class: state.outbox_traffic_class,
             next_strategy_id: state.next_strategy_id,
             grid_symbol_ids: state.grid_symbol_ids,
+            grid_transfer_receipts: Vec::new(),
         }
     }
 }
@@ -261,10 +424,10 @@ pub(crate) struct CanonicalStateV10 {
     seq: u64,
     terminal_watermark: u64,
     client_order_ids: Vec<(OrderId, String)>,
-    grid_strategies: Vec<(u64, GridStrategyRecord)>,
+    grid_strategies: Vec<(u64, GridStrategyRecordV12)>,
     grid_by_client: Vec<(String, u64)>,
     grid_transfers: Vec<GridTransferRecord>,
-    grid_policy: GridPolicy,
+    grid_policy: GridPolicyV12,
     strategy_holds: Vec<(HoldId, u64)>,
     outbox_traffic_class: Vec<((OrderId, OutboxKind), u8)>,
     next_strategy_id: u64,
@@ -287,14 +450,19 @@ impl From<CanonicalStateV10> for CanonicalState {
             seq: state.seq,
             terminal_watermark: state.terminal_watermark,
             client_order_ids: state.client_order_ids,
-            grid_strategies: state.grid_strategies,
+            grid_strategies: state
+                .grid_strategies
+                .into_iter()
+                .map(|(id, record)| (id, record.into()))
+                .collect(),
             grid_by_client: state.grid_by_client,
             grid_transfers: state.grid_transfers,
-            grid_policy: state.grid_policy,
+            grid_policy: state.grid_policy.into(),
             strategy_holds: state.strategy_holds,
             outbox_traffic_class: state.outbox_traffic_class,
             next_strategy_id: state.next_strategy_id,
             grid_symbol_ids: Vec::new(),
+            grid_transfer_receipts: Vec::new(),
         }
     }
 }
@@ -344,6 +512,7 @@ impl From<CanonicalStateV9> for CanonicalState {
             outbox_traffic_class: Vec::new(),
             next_strategy_id: 1,
             grid_symbol_ids: Vec::new(),
+            grid_transfer_receipts: Vec::new(),
         }
     }
 }
@@ -393,6 +562,7 @@ impl From<CanonicalStateV7> for CanonicalState {
             outbox_traffic_class: Vec::new(),
             next_strategy_id: 1,
             grid_symbol_ids: Vec::new(),
+            grid_transfer_receipts: Vec::new(),
         }
     }
 }
@@ -457,6 +627,7 @@ impl From<CanonicalStateV4> for CanonicalState {
             outbox_traffic_class: Vec::new(),
             next_strategy_id: 1,
             grid_symbol_ids: Vec::new(),
+            grid_transfer_receipts: Vec::new(),
         }
     }
 }
@@ -486,6 +657,7 @@ impl From<CanonicalStateV5> for CanonicalState {
             outbox_traffic_class: Vec::new(),
             next_strategy_id: 1,
             grid_symbol_ids: Vec::new(),
+            grid_transfer_receipts: Vec::new(),
         }
     }
 }
@@ -534,6 +706,7 @@ impl From<CanonicalStateV6> for CanonicalState {
             outbox_traffic_class: Vec::new(),
             next_strategy_id: 1,
             grid_symbol_ids: Vec::new(),
+            grid_transfer_receipts: Vec::new(),
         }
     }
 }
@@ -562,10 +735,48 @@ impl From<CanonicalState> for CanonicalStateV11 {
             seq: state.seq,
             terminal_watermark: state.terminal_watermark,
             client_order_ids: state.client_order_ids,
-            grid_strategies: state.grid_strategies,
+            grid_strategies: state
+                .grid_strategies
+                .into_iter()
+                .map(|(id, record)| (id, record.into()))
+                .collect(),
             grid_by_client: state.grid_by_client,
             grid_transfers: state.grid_transfers,
-            grid_policy: state.grid_policy,
+            grid_policy: state.grid_policy.into(),
+            strategy_holds: state.strategy_holds,
+            outbox_traffic_class: state.outbox_traffic_class,
+            next_strategy_id: state.next_strategy_id,
+            grid_symbol_ids: state.grid_symbol_ids,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV12 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: state.client_order_ids,
+            grid_strategies: state
+                .grid_strategies
+                .into_iter()
+                .map(|(id, record)| (id, record.into()))
+                .collect(),
+            grid_by_client: state.grid_by_client,
+            grid_transfers: state.grid_transfers,
+            grid_policy: state.grid_policy.into(),
             strategy_holds: state.strategy_holds,
             outbox_traffic_class: state.outbox_traffic_class,
             next_strategy_id: state.next_strategy_id,
@@ -686,13 +897,15 @@ pub struct LedgerState {
     /// touched entries are copied here instead of cloning the whole state.
     journal: Option<BatchJournal>,
     /// Replicated grid strategies keyed by ledger-allocated `strategy_id`.
-    grid_strategies: FxHashMap<u64, GridStrategyRecord>,
+    grid_strategies: std::collections::BTreeMap<u64, GridStrategyRecord>,
     /// Idempotency index for `client_strategy_id`.
     grid_by_client: FxHashMap<String, u64>,
     /// Owner -> strategy ids, bounded by replicated policy.
     grid_by_user: FxHashMap<UserId, Vec<u64>>,
     /// Audit log of parent↔strategy transfers.
     grid_transfers: Vec<GridTransferRecord>,
+    /// Durable transfer idempotency receipts, independent of audit retention.
+    grid_transfer_receipts: FxHashMap<(u64, u64), u64>,
     /// Replicated operator policy and kill switch.
     grid_policy: GridPolicy,
     /// `hold_id -> strategy_id` for holds owned by strategy sub-accounts.
@@ -720,6 +933,11 @@ struct ProjectionTouched {
     holds: FxHashSet<HoldId>,
     orders: FxHashSet<OrderId>,
     outbox: FxHashSet<(OrderId, OutboxKind)>,
+    /// Last projected order row captured at retention deletion. The live
+    /// order map no longer has it when the delta is finalized.
+    removed_orders: FxHashMap<OrderId, ProjectedOrder>,
+    /// Fill legs applied by the current command.
+    fills: Vec<ProjectedFill>,
 }
 
 impl ProjectionTouched {
@@ -727,8 +945,17 @@ impl ProjectionTouched {
         Self {
             accounts: delta.accounts.iter().map(|(key, _)| *key).collect(),
             holds: delta.holds.iter().map(|(key, _)| *key).collect(),
-            orders: delta.orders.iter().map(|(key, _)| *key).collect(),
+            orders: delta
+                .orders
+                .iter()
+                .map(|(key, _)| *key)
+                .chain(delta.order_history.iter().map(|(key, _)| *key))
+                .collect(),
             outbox: delta.outbox.iter().map(|(key, _)| *key).collect(),
+            removed_orders: FxHashMap::default(),
+            // A rolled-back placement batch never settles fills; dropping any
+            // captured fill guards a rejected command from leaking history.
+            fills: Vec::new(),
         }
     }
 }
@@ -742,9 +969,12 @@ struct BatchJournal {
     client_order_ids: FxHashMap<OrderId, Option<String>>,
     outbox: FxHashMap<(OrderId, OutboxKind), Option<OutboxRecord>>,
     outbox_leases: FxHashMap<(OrderId, OutboxKind), Option<OutboxLease>>,
+    outbox_traffic_class: FxHashMap<(OrderId, OutboxKind), Option<u8>>,
+    strategy_holds: FxHashMap<HoldId, Option<u64>>,
     sequence_orders: FxHashMap<(TargetId, u64), Option<OrderId>>,
     terminal_orders: FxHashMap<(u64, OrderId), bool>,
     seen_fills: FxHashMap<FillKey, Option<u64>>,
+    grid_strategies: FxHashMap<u64, Option<GridStrategyRecord>>,
 }
 
 impl BatchJournal {
@@ -819,6 +1049,26 @@ impl BatchJournal {
                 }
             }
         }
+        for (key, value) in self.outbox_traffic_class {
+            match value {
+                Some(value) => {
+                    state.outbox_traffic_class.insert(key, value);
+                }
+                None => {
+                    state.outbox_traffic_class.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.strategy_holds {
+            match value {
+                Some(value) => {
+                    state.strategy_holds.insert(key, value);
+                }
+                None => {
+                    state.strategy_holds.remove(&key);
+                }
+            }
+        }
         for (key, value) in self.sequence_orders {
             match value {
                 Some(value) => {
@@ -843,6 +1093,16 @@ impl BatchJournal {
                 }
                 None => {
                     state.seen_fills.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.grid_strategies {
+            match value {
+                Some(value) => {
+                    state.grid_strategies.insert(key, value);
+                }
+                None => {
+                    state.grid_strategies.remove(&key);
                 }
             }
         }
@@ -901,15 +1161,21 @@ impl LedgerState {
 
     /// Complete sorted projection rows at the current sequence.
     pub fn projection_snapshot(&self) -> ProjectionSnapshot {
-        let mut accounts = self
+        let mut snapshot = self.projection_snapshot_unsorted();
+        snapshot.sort();
+        snapshot
+    }
+
+    /// Copies the projection rows without sorting. The caller can release the
+    /// state lock before the O(n log n) sort and encoding.
+    pub fn projection_snapshot_unsorted(&self) -> ProjectionSnapshot {
+        let accounts = self
             .accounts
             .iter()
             .map(|(k, v)| (*k, *v))
             .collect::<Vec<_>>();
-        accounts.sort_unstable_by_key(|(k, _)| *k);
-        let mut holds = self.holds.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>();
-        holds.sort_unstable_by_key(|(k, _)| *k);
-        let mut orders = self
+        let holds = self.holds.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>();
+        let orders = self
             .orders
             .iter()
             .map(|(id, intent)| {
@@ -922,13 +1188,11 @@ impl LedgerState {
                 )
             })
             .collect::<Vec<_>>();
-        orders.sort_unstable_by_key(|(id, _)| *id);
-        let mut outbox = self
+        let outbox = self
             .outbox
             .iter()
             .map(|(k, v)| (*k, *v))
             .collect::<Vec<_>>();
-        outbox.sort_unstable_by_key(|(k, _)| *k);
         ProjectionSnapshot {
             seq: self.seq,
             accounts,
@@ -949,6 +1213,20 @@ impl LedgerState {
             .into_iter()
             .map(|key| (key, self.holds.get(&key).copied()))
             .collect();
+        let mut order_history = Vec::with_capacity(touched.orders.len());
+        for key in &touched.orders {
+            if let Some(intent) = self.orders.get(key).copied() {
+                order_history.push((
+                    *key,
+                    ProjectedOrder {
+                        intent,
+                        client_order_id: self.client_order_ids.get(key).cloned(),
+                    },
+                ));
+            } else if let Some(previous) = touched.removed_orders.get(key).cloned() {
+                order_history.push((*key, previous));
+            }
+        }
         let orders = touched
             .orders
             .into_iter()
@@ -972,9 +1250,56 @@ impl LedgerState {
             holds,
             orders,
             outbox,
+            order_history,
+            fills: touched.fills,
         };
         delta.sort();
         delta
+    }
+
+    fn record_projected_fill(&mut self, fill: ProjectedFill) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.fills.push(fill);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn projected_fill_from_orders(
+        &self,
+        target: TargetId,
+        engine_id: u64,
+        event_id: EventId,
+        order: &OrderIntent,
+        order_sequence: u64,
+        side: OrderSide,
+        is_maker: bool,
+        price: Fixed,
+        volume: Fixed,
+        notional: Fixed,
+        fee: Fixed,
+        fee_asset: AssetId,
+        realized_pnl: Fixed,
+        time_ms: u64,
+    ) -> ProjectedFill {
+        ProjectedFill {
+            target,
+            engine_id,
+            log_index: event_id.log_index,
+            ordinal: event_id.ordinal,
+            order_id: order.id,
+            order_sequence,
+            user: order.user,
+            client_order_id: self.client_order_ids.get(&order.id).cloned(),
+            side,
+            is_maker,
+            price,
+            volume,
+            notional,
+            fee,
+            fee_asset,
+            realized_pnl,
+            time_ms,
+        }
     }
 
     fn record_projection_entry(
@@ -1079,9 +1404,21 @@ impl LedgerState {
         }
         let previous = self.outbox.get(&key).copied();
         let lease = self.outbox_leases.get(&key).copied();
+        let traffic_class = self.outbox_traffic_class.get(&key).copied();
         if let Some(journal) = self.journal.as_mut() {
             journal.outbox.entry(key).or_insert(previous);
             journal.outbox_leases.entry(key).or_insert(lease);
+            journal
+                .outbox_traffic_class
+                .entry(key)
+                .or_insert(traffic_class);
+        }
+    }
+
+    fn journal_strategy_hold(&mut self, key: HoldId) {
+        let previous = self.strategy_holds.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.strategy_holds.entry(key).or_insert(previous);
         }
     }
 
@@ -1103,6 +1440,13 @@ impl LedgerState {
         let previous = self.seen_fills.get(&key).copied();
         if let Some(journal) = self.journal.as_mut() {
             journal.seen_fills.entry(key).or_insert(previous);
+        }
+    }
+
+    fn journal_grid_strategy(&mut self, key: u64) {
+        let previous = self.grid_strategies.get(&key).cloned();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.grid_strategies.entry(key).or_insert(previous);
         }
     }
     pub fn seq(&self) -> u64 {
@@ -1416,6 +1760,47 @@ impl LedgerState {
             .collect()
     }
 
+    /// Selects one deterministic outbox page with traffic classes and
+    /// reserved capacity for risk/manual rows (#69c). Grid ladder traffic is
+    /// capped so it cannot consume the reserved slots.
+    fn select_outbox_page(
+        &self,
+        mut records: Vec<OutboxRecord>,
+        limit: usize,
+    ) -> Vec<OutboxRecord> {
+        let limit = limit.max(1);
+        records.sort_unstable_by_key(|record| {
+            let class = self
+                .outbox_traffic_class
+                .get(&(record.order_id, record.kind))
+                .copied()
+                .unwrap_or(crate::grid::TRAFFIC_MANUAL);
+            (class, record.seq, record.order_id, record.kind)
+        });
+        let reserve = (self.grid_policy.reserved_risk_slots as usize).min(limit.saturating_sub(1));
+        let grid_cap = limit.saturating_sub(reserve);
+        let mut selected = Vec::with_capacity(limit);
+        let mut grid_taken = 0usize;
+        for record in records {
+            if selected.len() >= limit {
+                break;
+            }
+            let class = self
+                .outbox_traffic_class
+                .get(&(record.order_id, record.kind))
+                .copied()
+                .unwrap_or(crate::grid::TRAFFIC_MANUAL);
+            if class == crate::grid::TRAFFIC_GRID_LADDER {
+                if grid_taken >= grid_cap {
+                    continue;
+                }
+                grid_taken += 1;
+            }
+            selected.push(record);
+        }
+        selected
+    }
+
     /// Read-only preview of the records `claim_outbox` would take for this
     /// worker at `now_ms`. `AwaitPending` uses the stricter
     /// [`Self::claimable_outbox_for_wait`] so a dispatcher does not wake on its
@@ -1427,15 +1812,13 @@ impl LedgerState {
         limit: usize,
         targets: &[TargetId],
     ) -> Vec<OutboxRecord> {
-        let mut records = self
+        let records = self
             .outbox
             .values()
             .copied()
             .filter(|record| self.record_claimable(record, worker, now_ms, targets))
             .collect::<Vec<_>>();
-        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
-        records.truncate(limit);
-        records
+        self.select_outbox_page(records, limit)
     }
 
     /// Read-only preview for `AwaitPending`: active leases are exclusive for
@@ -1449,15 +1832,13 @@ impl LedgerState {
         limit: usize,
         targets: &[TargetId],
     ) -> Vec<OutboxRecord> {
-        let mut records = self
+        let records = self
             .outbox
             .values()
             .copied()
             .filter(|record| self.record_claimable_for_wait(record, now_ms, targets))
             .collect::<Vec<_>>();
-        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
-        records.truncate(limit);
-        records
+        self.select_outbox_page(records, limit)
     }
 
     fn record_claimable(
@@ -1565,14 +1946,13 @@ impl LedgerState {
     ) -> Vec<OutboxRecord> {
         self.retire_stale_outbox();
         let expires_at_ms = now_ms.saturating_add(lease_ms);
-        let mut records = self
+        let records = self
             .outbox
             .values()
             .copied()
             .filter(|record| self.record_claimable(record, worker, now_ms, targets))
             .collect::<Vec<_>>();
-        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
-        records.truncate(limit);
+        let records = self.select_outbox_page(records, limit);
         for record in &records {
             self.outbox_leases.insert(
                 (record.order_id, record.kind),
@@ -1692,6 +2072,7 @@ impl LedgerState {
             targets,
         } = command
         {
+            self.retire_fenced_grid_submits();
             let records = self.claim_outbox(*worker, *now_ms, *lease_ms, *limit as usize, targets);
             LedgerResponse {
                 seq,
@@ -1716,7 +2097,12 @@ impl LedgerState {
             }
         };
         if capture {
-            let touched = self.projection_touched.take().unwrap_or_default();
+            let mut touched = self.projection_touched.take().unwrap_or_default();
+            if matches!(response.outcome, LedgerOutcome::Rejected { .. }) {
+                // A rolled-back settlement batch must not leak fill rows even
+                // though its inner fill apply recorded them before undo.
+                touched.fills.clear();
+            }
             self.record_projection_entry(command, &response, touched);
         }
         response
@@ -1974,6 +2360,57 @@ impl LedgerState {
             LedgerCommand::PauseAllGrids { target, fence } => {
                 self.apply_pause_all_grids(*target, *fence, seq)
             }
+            LedgerCommand::SetGridAdmissionPolicy {
+                enabled,
+                max_grids_per_user,
+                max_children_per_grid,
+                max_active_grids,
+                max_grids_per_symbol,
+                max_same_fingerprint,
+                max_trigger_bucket,
+                max_tp_sl_bucket,
+                price_bucket_ticks,
+                max_grid_children_per_user,
+                max_grid_children_per_symbol,
+                reserved_risk_slots,
+                entries_enabled,
+            } => self.apply_set_grid_admission_policy(
+                *enabled,
+                *max_grids_per_user,
+                *max_children_per_grid,
+                *max_active_grids,
+                *max_grids_per_symbol,
+                *max_same_fingerprint,
+                *max_trigger_bucket,
+                *max_tp_sl_bucket,
+                *price_bucket_ticks,
+                *max_grid_children_per_user,
+                *max_grid_children_per_symbol,
+                *reserved_risk_slots,
+                *entries_enabled,
+            ),
+            LedgerCommand::ApplyGridObservationWithEvidence {
+                user,
+                strategy_id,
+                decision_id,
+                epoch,
+                revision,
+                kind,
+                price,
+                source,
+                evidence,
+            } => self.apply_grid_observation_with_evidence(
+                *user,
+                *strategy_id,
+                *decision_id,
+                *epoch,
+                *revision,
+                *kind,
+                *price,
+                *source,
+                Some(evidence.as_str()),
+                seq,
+            ),
             // `apply` expands batches before dispatching here.
             LedgerCommand::Batch { .. } => Ok(LedgerOutcome::Batch { applied: 0 }),
             _ => {
@@ -2157,6 +2594,9 @@ impl LedgerState {
             .orders
             .get(&order_id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if self.is_grid_child(&order) {
+            return Err(LedgerErrorCode::GridManagedOrder);
+        }
         if order.state == OrderState::Cancelled || order.state == OrderState::Expired {
             return Ok(self.intent_outcome(&order));
         }
@@ -2226,6 +2666,9 @@ impl LedgerState {
             .orders
             .get(&order_id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if self.is_grid_child(&order) {
+            return Err(LedgerErrorCode::GridManagedOrder);
+        }
         if order.state.is_terminal() {
             return Err(LedgerErrorCode::OrderTerminal);
         }
@@ -2789,6 +3232,38 @@ impl LedgerState {
         maker_fee_asset: AssetId,
         seq: u64,
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        self.settle_fill_with_sequences(
+            event,
+            taker_order,
+            maker_order,
+            price,
+            volume,
+            notional,
+            taker_fee,
+            taker_fee_asset,
+            maker_fee,
+            maker_fee_asset,
+            None,
+            seq,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_fill_with_sequences(
+        &mut self,
+        event: FillKey,
+        taker_order: OrderId,
+        maker_order: OrderId,
+        price: Fixed,
+        volume: Fixed,
+        notional: Fixed,
+        taker_fee: Fixed,
+        taker_fee_asset: AssetId,
+        maker_fee: Fixed,
+        maker_fee_asset: AssetId,
+        order_sequences: Option<(u64, u64)>,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
         let payload_hash = fill_payload_hash(
             taker_order,
             maker_order,
@@ -2960,15 +3435,17 @@ impl LedgerState {
         self.fund_hold_shortfall(&buyer, buyer.quote_asset, buyer_shortfall)?;
         self.fund_hold_shortfall(&seller, seller.base_asset, seller_shortfall)?;
 
+        let buyer_owner = self.order_owner(buyer);
+        let seller_owner = self.order_owner(seller);
         // Quote leg: buyer held -> seller available + fee account.
         self.post(
-            AccountOwner::User(buyer.user),
+            buyer_owner,
             buyer.quote_asset,
             Bucket::Held,
             neg(buyer_quote_debit),
         )?;
         self.post(
-            AccountOwner::User(seller.user),
+            seller_owner,
             seller.quote_asset,
             Bucket::Available,
             seller_quote_credit,
@@ -2982,13 +3459,13 @@ impl LedgerState {
         )?;
         // Base leg: seller held -> buyer available + fee account.
         self.post(
-            AccountOwner::User(seller.user),
+            seller_owner,
             seller.base_asset,
             Bucket::Held,
             neg(seller_base_debit),
         )?;
         self.post(
-            AccountOwner::User(buyer.user),
+            buyer_owner,
             buyer.base_asset,
             Bucket::Available,
             buyer_base_credit,
@@ -3024,6 +3501,18 @@ impl LedgerState {
             engine_id,
             seq,
         )?;
+        if self.grid_strategy_for_order(&buyer).is_some() {
+            self.grid_apply_child_fill(&buyer, volume, buyer_fee, buyer_fee_asset, event, seq);
+        }
+        if self.grid_strategy_for_order(&seller).is_some() {
+            self.grid_apply_child_fill(&seller, volume, seller_fee, seller_fee_asset, event, seq);
+        }
+        if !buyer.state.is_terminal() && buyer_state.is_terminal() {
+            self.grid_note_child_terminal(&buyer, buyer.state, buyer_state, seq);
+        }
+        if !seller.state.is_terminal() && seller_state.is_terminal() {
+            self.grid_note_child_terminal(&seller, seller.state, seller_state, seq);
+        }
 
         self.journal_seen_fill(event);
         self.seen_fills.insert(event, payload_hash);
@@ -3035,6 +3524,51 @@ impl LedgerState {
             .orders
             .get(&maker_order)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
+        let (taker_sequence, maker_sequence) = order_sequences.unwrap_or_else(|| {
+            (
+                taker.engine_sequence.unwrap_or(0),
+                maker.engine_sequence.unwrap_or(0),
+            )
+        });
+        let time_ms = taker.engine_order.timestamp;
+        let event_id = EventId {
+            log_index: event.2,
+            ordinal: event.3,
+        };
+        let taker_fill = self.projected_fill_from_orders(
+            event.0,
+            event.1,
+            event_id,
+            &taker,
+            taker_sequence,
+            taker.side,
+            false,
+            price,
+            volume,
+            notional,
+            taker_fee,
+            taker_fee_asset,
+            Fixed::ZERO,
+            time_ms,
+        );
+        let maker_fill = self.projected_fill_from_orders(
+            event.0,
+            event.1,
+            event_id,
+            &maker,
+            maker_sequence,
+            maker.side,
+            true,
+            price,
+            volume,
+            notional,
+            maker_fee,
+            maker_fee_asset,
+            Fixed::ZERO,
+            time_ms,
+        );
+        self.record_projected_fill(taker_fill);
+        self.record_projected_fill(maker_fill);
         Ok(settled_outcome(&taker, &maker))
     }
 
@@ -3190,7 +3724,7 @@ impl LedgerState {
                 }
                 let taker_fee_asset = fee_asset(&taker, event.taker_fee_leg);
                 let maker_fee_asset = fee_asset(&maker, event.maker_fee_leg);
-                self.settle_fill(
+                self.settle_fill_with_sequences(
                     (
                         target,
                         engine_id,
@@ -3206,6 +3740,7 @@ impl LedgerState {
                     taker_fee_asset,
                     event.maker_fee,
                     maker_fee_asset,
+                    Some((event.order_sequence, maker_sequence)),
                     seq,
                 )?;
             }
@@ -3709,6 +4244,47 @@ impl LedgerState {
                 let filled = add_fixed(order.filled_volume, posting.volume)?;
                 let state = fill_state(filled, order.volume);
                 self.apply_fill_to_order(order, filled, state, debit, engine_id, seq)?;
+                let updated_order = self.orders.get(&order_id).copied().unwrap_or(order);
+                if self.grid_strategy_for_order(&updated_order).is_some() {
+                    let charged_asset = fee_asset(&updated_order, posting.fee_leg);
+                    let charged_fee = if posting.fee_leg == FeeLeg::Base
+                        && charged_asset == updated_order.base_asset
+                        || posting.fee_leg == FeeLeg::Quote
+                            && charged_asset == updated_order.quote_asset
+                    {
+                        posting.fee
+                    } else {
+                        Fixed::ZERO
+                    };
+                    self.grid_apply_child_fill(
+                        &updated_order,
+                        posting.volume,
+                        charged_fee,
+                        charged_asset,
+                        key,
+                        seq,
+                    );
+                }
+                if !order.state.is_terminal() && state.is_terminal() {
+                    self.grid_note_child_terminal(&order, order.state, state, seq);
+                }
+                let projected = self.projected_fill_from_orders(
+                    target,
+                    engine_id,
+                    posting.event_id,
+                    &updated_order,
+                    posting.order_sequence,
+                    updated_order.side,
+                    matches!(posting.role, PostingRole::Maker),
+                    posting.price,
+                    posting.volume,
+                    posting.notional,
+                    posting.fee,
+                    fee_asset(&updated_order, posting.fee_leg),
+                    Fixed::ZERO,
+                    updated_order.engine_order.timestamp,
+                );
+                self.record_projected_fill(projected);
                 self.journal_seen_fill(key);
                 self.seen_fills.insert(key, posting_fill_hash(posting));
             }
@@ -3967,15 +4543,17 @@ impl LedgerState {
         }
         self.journal_order(order_id);
         self.release_order_hold(order.hold_id)?;
-        let Some(order) = self.orders.get_mut(&order_id) else {
-            return Err(LedgerErrorCode::OrderNotFound);
+        let updated = {
+            let Some(current) = self.orders.get_mut(&order_id) else {
+                return Err(LedgerErrorCode::OrderNotFound);
+            };
+            current.state = state;
+            current.cancel_pending = false;
+            current.pending_amend = None;
+            current.hold_amount = Fixed::ZERO;
+            current.updated_seq = seq;
+            *current
         };
-        order.state = state;
-        order.cancel_pending = false;
-        order.pending_amend = None;
-        order.hold_amount = Fixed::ZERO;
-        order.updated_seq = seq;
-        let updated = *order;
         let outcome = self.intent_outcome(&updated);
         self.note_terminal_order(&updated);
         self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
@@ -3986,6 +4564,7 @@ impl LedgerState {
             self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
         }
         self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
+        self.grid_note_child_terminal(&order, order.state, state, seq);
         Ok(outcome)
     }
 
@@ -4022,6 +4601,17 @@ impl LedgerState {
             self.terminal_orders.iter().take(remove).copied().collect();
         for (seq, order_id) in victims {
             self.terminal_orders.remove(&(seq, order_id));
+            if let Some(intent) = self.orders.get(&order_id).copied()
+                && let Some(touched) = self.projection_touched.as_mut()
+            {
+                touched.removed_orders.insert(
+                    order_id,
+                    ProjectedOrder {
+                        intent,
+                        client_order_id: self.client_order_ids.get(&order_id).cloned(),
+                    },
+                );
+            }
             self.journal_order(order_id);
             let Some(order) = self.orders.remove(&order_id) else {
                 continue;
@@ -4040,6 +4630,7 @@ impl LedgerState {
                 self.journal_outbox((order_id, kind));
                 self.outbox.remove(&(order_id, kind));
                 self.outbox_leases.remove(&(order_id, kind));
+                self.outbox_traffic_class.remove(&(order_id, kind));
             }
             self.journal_client_order_id(order_id);
             self.client_order_ids.remove(&order_id);
@@ -4116,6 +4707,7 @@ impl LedgerState {
         }
         if state != OutboxState::Pending {
             self.outbox_leases.remove(&(order_id, kind));
+            self.outbox_traffic_class.remove(&(order_id, kind));
         }
         if state == OutboxState::Done && self.journal.is_none() {
             self.prune_done_outbox();
@@ -4646,6 +5238,13 @@ impl LedgerState {
             .collect::<Vec<_>>();
         grid_symbol_ids.sort_unstable_by_key(|(id, _)| *id);
 
+        let mut grid_transfer_receipts = self
+            .grid_transfer_receipts
+            .iter()
+            .map(|(key, revision)| (*key, *revision))
+            .collect::<Vec<_>>();
+        grid_transfer_receipts.sort_unstable_by_key(|(key, _)| *key);
+
         CanonicalState {
             accounts,
             holds,
@@ -4669,6 +5268,7 @@ impl LedgerState {
             outbox_traffic_class,
             next_strategy_id: self.next_strategy_id,
             grid_symbol_ids,
+            grid_transfer_receipts,
         }
     }
 
@@ -4716,6 +5316,7 @@ impl LedgerState {
             grid_by_client: canonical.grid_by_client.into_iter().collect(),
             grid_by_user: FxHashMap::default(),
             grid_transfers: canonical.grid_transfers,
+            grid_transfer_receipts: canonical.grid_transfer_receipts.into_iter().collect(),
             grid_policy: canonical.grid_policy,
             strategy_holds: canonical.strategy_holds.into_iter().collect(),
             outbox_traffic_class: canonical.outbox_traffic_class.into_iter().collect(),
@@ -5979,7 +6580,21 @@ mod tests {
         assert_eq!(state.stats().terminal_orders, 4);
         assert_eq!(state.orders().len(), 5);
 
+        state.enable_projection_journal();
+        state.projection_touched = Some(ProjectionTouched::default());
         state.prune_terminal_orders_to(2);
+        let touched = state.projection_touched.take().unwrap();
+        let delta = state.projection_delta(touched);
+        assert!(delta.orders.iter().all(|(_, row)| row.is_none()));
+        let retained_history: Vec<_> = delta
+            .order_history
+            .iter()
+            .map(|(id, order)| (*id, order.intent.state))
+            .collect();
+        assert_eq!(
+            retained_history,
+            vec![(100, OrderState::Cancelled), (101, OrderState::Cancelled)]
+        );
         assert_eq!(state.orders().len(), 3);
         assert_eq!(state.stats().terminal_orders, 2);
         assert!(state.stats().terminal_watermark > 0);

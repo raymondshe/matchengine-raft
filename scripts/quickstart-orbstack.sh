@@ -376,8 +376,9 @@ up() {
     wait_statefulset "$name"
   done
   for name in quickstart-marketdata quickstart-marketdata-history quick-orders quick-options-pricer \
-    quick-spyi-index delivery-btc-workers delivery-eth-workers \
-    quick-spot-ledger-projector quick-spot-ledger-1-projector; do
+    quick-spyi-index quick-xau-index delivery-btc-workers delivery-eth-workers \
+    quick-spot-ledger-projector quick-spot-ledger-1-projector \
+    quick-perp-ledger-projector quick-perp-ledger-1-projector; do
     wait_rollout deployment "$name"
   done
   warm_market_data

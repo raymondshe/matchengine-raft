@@ -528,10 +528,23 @@ grid bot layout: a market hero and target selector, a 5m `/md/klines` chart with
 price band, arithmetic grid levels and TP/SL lines (falling back to a ladder preview when history
 is unavailable), and a numbered create ticket for **Price Range**, **Number of Grids** (with
 slider and arithmetic badge), **Order Size**, optional TP/SL/range exit, indicative profit/grid
-and per-grid notional. **My Grids** filters All/Live/History, visualises each strategy's range and
+and per-grid notional. The chart's **Lower** and **Upper** handles are draggable (pointer or
+arrow keys) and tick-snapped so the chart doubles as interactive price-range controls; **Fit**
+resets the recent 6h zoom. **My Grids** filters All/Live/History, visualises each strategy's range and
 working children, exposes pause/resume/stop/close actions, and expands into balance and live
 add/take transfer controls. The terminal reuses the shared `lightweight-charts` stack, price
 formatting and time-axis helpers used by the spot/perp/options pages.
+
+Selecting **Details** on a strategy opens per-strategy detail with ladder levels, working/terminal
+managed child orders, projected fill history with exact fees/notional and replay PnL, PnL
+(realized/unrealized/total/gross, fees, funding, matched cycles, inventory and average entry) and
+parent↔strategy transfer history. The workspace subscribes to the existing private desk stream for
+live order/asset refresh triggers (dedicated `GRID_*` frames remain #69d), coalesces bursts into a
+REST re-read and falls back to polling when disconnected; transfer retries reuse the same
+`client_transfer_id`. Selected-detail reads are tab-scoped and single-flight: a refresh wave starts
+at most one request and queues one trailing read for the newest context. Shared bot widgets
+(`src/components/bots/BotWidgets.tsx`) provide status pills, range meters, metric grids and empty
+states with product labels for spot, perpetual and delivery bot views.
 
 ![Live OrbStack Spot Grid terminal with GBP/USD range chart, spot-grid create ticket and active grid portfolio](../docs/grid/trading-terminal-grid.png)
 
@@ -545,10 +558,15 @@ gates updates to 1 Hz, but it has no bar timer, so a quiet market produces no ne
 `kline_*` frames. The terminal therefore builds bars from the trade stream
 itself (`src/lib/bars.ts`): every print folds into the `1s` and `1m` windows, and
 a service kline frame overwrites the window it covers, because it carries the
-exact volume/trade count and the closed flag. The chart calls `setData` with the
-whole merged series on each 10 fps flush, so switching symbol or interval cannot
-desynchronise it, and a single fill paints a candle immediately. The service
-replays its retained bars on subscribe, which gives a cold page load its history.
+exact volume/trade count and the closed flag. The feed publishes immutable bar
+snapshots, and the chart classifies each publication as unchanged, tail, append
+or replacement: unchanged snapshots are skipped, a changed tail or appended bar
+uses `series.update` for candles, volume and every enabled overlay, and only a
+symbol/interval/history replacement or unexpected shape falls back to a full
+`setData`. Tail updates recompute only the newest indicator point and verify
+shape before using the incremental path. A single fill paints a candle
+immediately. The service replays its retained bars on subscribe, which gives a
+cold page load its history.
 
 With `--history` on the market-data service, the chart also fetches
 `/md/klines?symbol=…&interval=…&limit=500` on every symbol/interval change and

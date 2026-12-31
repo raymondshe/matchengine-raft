@@ -83,6 +83,7 @@ fn intent_order(price: i128, tif: TimeInForce) -> Order {
         0,
     );
     order.symbol_id = 1;
+    order.owner_id = Some(7);
     order.tif = tif;
     order
 }

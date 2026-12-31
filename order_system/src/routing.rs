@@ -17,6 +17,10 @@ use crate::state::ApiError;
 #[serde(rename_all = "camelCase")]
 pub struct ShardEndpoint {
     pub addr: String,
+    /// Optional projector stream override for history reads. Empty derives
+    /// the stream from the first DNS label of `addr`.
+    #[serde(default)]
+    pub projection_stream: String,
     #[serde(default)]
     pub from_user: u64,
     #[serde(default, deserialize_with = "deserialize_optional_u64_flexible")]

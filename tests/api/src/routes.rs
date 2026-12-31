@@ -482,14 +482,14 @@ mod tests {
         let (errors, manifest) = check_repo_contract(&root).unwrap();
         assert!(errors.is_empty(), "manifest errors: {errors:#?}");
         let summary = coverage_summary(&manifest);
-        assert_eq!(summary.total, 136);
+        assert_eq!(summary.total, 142);
         assert_eq!(summary.unowned, 0);
         assert_eq!(
             summary.total,
             summary.implemented + summary.planned + summary.excluded
         );
         assert_eq!(summary.implemented, 125);
-        assert_eq!(summary.planned, 5);
+        assert_eq!(summary.planned, 11);
         assert_eq!(summary.excluded, 6);
         assert!(
             manifest

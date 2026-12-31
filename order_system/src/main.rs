@@ -13,6 +13,7 @@ mod grid;
 mod grid_api;
 mod grpc_runtime;
 mod health;
+mod history_projection;
 mod ledger_flow;
 mod load_shed;
 mod market_data_api;
@@ -274,6 +275,12 @@ struct Opt {
     /// the dispatcher's engine write is execution.
     #[arg(long, env = "ORDER_WAIT_MS", default_value_t = DEFAULT_ORDER_WAIT_MS)]
     order_wait_ms: u64,
+
+    /// PostgreSQL projection URL used for spot/perp order and trade history.
+    /// When unset the history routes fall back to the retained ledger/engine
+    /// windows. Credentials belong in a mounted Secret, not the target file.
+    #[arg(long, env = "PROJECTION_DATABASE_URL")]
+    projection_database_url: Option<String>,
 }
 
 fn read_targets_file(path: &std::path::Path, flag: &str) -> anyhow::Result<(u64, TargetsFile)> {
@@ -415,6 +422,8 @@ async fn main() -> anyhow::Result<()> {
             quote_decimals: None,
             ledger_shards: Vec::new(),
             perp_ledger_shards: Vec::new(),
+            projection_stream: None,
+            perp_projection_stream: None,
 
             market_hours: None,
         }];
@@ -468,6 +477,8 @@ async fn main() -> anyhow::Result<()> {
                 quote_decimals: None,
                 ledger_shards: Vec::new(),
                 perp_ledger_shards: Vec::new(),
+                projection_stream: None,
+                perp_projection_stream: None,
 
                 market_hours: None,
             });
@@ -522,6 +533,8 @@ async fn main() -> anyhow::Result<()> {
                 quote_decimals: None,
                 ledger_shards: Vec::new(),
                 perp_ledger_shards: Vec::new(),
+                projection_stream: None,
+                perp_projection_stream: None,
 
                 market_hours: None,
             });
@@ -692,11 +705,20 @@ async fn main() -> anyhow::Result<()> {
             None => shared_kv::SharedKv::Unavailable,
         });
     }
-    let app = Arc::new(state::DemoApp::new_with_config(
-        targets,
-        order_entry,
-        Duration::from_millis(opt.order_wait_ms),
+    let history_projection = Arc::new(history_projection::ProjectionHistoryStore::new(
+        opt.projection_database_url.clone(),
     ));
+    if history_projection.is_enabled() {
+        println!("order system: historical queries use PostgreSQL projection");
+    }
+    let app = Arc::new(
+        state::DemoApp::new_with_config(
+            targets,
+            order_entry,
+            Duration::from_millis(opt.order_wait_ms),
+        )
+        .with_history_projection(history_projection),
+    );
     let phase_task = {
         let phase_app = app.clone();
         tokio::spawn(async move {
@@ -977,6 +999,12 @@ async fn main() -> anyhow::Result<()> {
             .service(grid_api::grids)
             .service(grid_api::create_grid)
             .service(grid_api::grid_policy)
+            .service(grid_api::grid_detail)
+            .service(grid_api::grid_levels)
+            .service(grid_api::grid_orders)
+            .service(grid_api::grid_fills)
+            .service(grid_api::grid_pnl)
+            .service(grid_api::grid_transfers)
             .service(grid_api::grid_action)
             .service(grid_api::grid_funds)
             .service(private_assets::private_assets)

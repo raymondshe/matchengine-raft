@@ -73,8 +73,10 @@ OrbStack Linux 实验环境见 [`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md)
 | `--id-offset` | 同时加到 Raft 节点 ID 和数据目录后缀；迁移 shadow 使用不重叠范围 |
 | `--read-policy local_lease\|lease\|read_index` | leader 一致读路径；默认 `local_lease`，`read_index` 强制新 quorum 往返 |
 | `--max-inflight-writes N` | 每节点 `/write` 和 `/write_batch` 准入上限（默认 1024，`0` 关闭） |
+| `--max-inflight-write-orders N` | 每节点在途订单单位预算；每个批量请求按订单数计费（默认 8192，`0` 关闭订单上限） |
 | `--max-wal-append-bytes N` | 把一次 apply 批次切成字节有界 WAL 写入（默认 8 MiB，`0` 关闭） |
 | `--snapshot-interval-ms N` | 快照定时器；`0` 只关闭定时器，不关闭日志条数策略 |
+| `--max-snapshot-bytes N` | 编码后快照的最大字节数，由构建器、gRPC 发送方和接收方共同执行；所有投票者须使用相同值（默认 256 MiB） |
 | `--match-event-log FILE` | 节点本地 JSONL 调试 sink，不复制 |
 | `--market-data-log FILE` | 确定性行情 JSONL sink |
 | `--async-wal` | 异步 WAL：页缓存写入 + 后台 fsync，并通过 `broadcast_submitted_on_append` 与复制重叠；需要 `--features async-wal` 和 `RAFT_WAL_FSYNC_MS=0` |
@@ -85,7 +87,8 @@ OrbStack Linux 实验环境见 [`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md)
   `N > 0` = 每 N ms 周期。
 - `RAFT_CORE_WORKERS` — 正数时 OpenRaft 运行在独立 `raft-worker` runtime（quickstart 分片模板
   设置 `raft.coreWorkers: 2` 以压低尾延迟）。
-- `MATCHENGINE_READ_POLICY`、`MATCHENGINE_MAX_INFLIGHT_WRITES` — 对应 flag 的默认值。
+- `MATCHENGINE_READ_POLICY`、`MATCHENGINE_MAX_INFLIGHT_WRITES`、`MATCHENGINE_MAX_INFLIGHT_WRITE_ORDERS` — 对应 flag 的默认值。
+- `MATCHENGINE_MAX_SNAPSHOT_BYTES` — `--max-snapshot-bytes` 的默认值（256 MiB）。
 - `MATCHENGINE_ASYNC_WAL` — 启用异步 WAL（`--async-wal`）。
 - `MATCHENGINE_HTTP_WRITES=0` — 拒绝 JSON `/write`/`/write_batch` 的订单变更，保留
   `ConfigureSymbol`；gRPC `MatchEngineApi.Write` 仍是内部下单路径。
@@ -97,7 +100,8 @@ Cargo features：`async-wal`、`market-data-aeron`（Aeron 出口）和 `profili
 1. **Raft 存储** ([`src/store/`](./src/store))
    - `log/*.wal` 分段校验 WAL，支持撕裂尾部恢复。
    - `log/state` 原子重写 vote/purge 状态。
-   - 内存状态机由原子 `snapshot/current.snap` 持久化。
+   - 内存状态机由原子 `snapshot/current.snap` 持久化；快照构建、gRPC 发送和安装都在所有投票者上
+     执行 `--max-snapshot-bytes` 上限。
 
 2. **网络层** ([`src/network/`](./src/network))
    - gRPC Raft RPC：append、vote、pre-vote、快照安装和 stream append。
@@ -110,6 +114,8 @@ Cargo features：`async-wal`、`market-data-aeron`（Aeron 出口）和 `profili
      止损市价/限价、移动止损、Peg 和 STP。
    - 确定性 `apply`；撮合路径不读墙上时钟。
    - `OrderBook::execute_order` 是完整生命周期；`place_order` 只返回成交。
+   - 增量活单 sequence 索引让 client-id submission 清理保持有界；移动止损与 Peg 维护只更新
+     受影响的引用；`apply_path --submission` 对 30 万活单幂等订单的分配增长设门槛。
 
 4. **行情出口** ([`src/market_data/`](./src/market_data))
    - `apply` 把撮合事件和深度日志交给有界 `try_send` tap。
@@ -122,6 +128,7 @@ Cargo features：`async-wal`、`market-data-aeron`（Aeron 出口）和 `profili
 cargo test --locked
 cargo test --features async-wal --test cluster async_wal --locked
 cargo test --features market-data-aeron --lib market_data::aeron --locked
+cargo bench --bench apply_path -- --submission --check
 ```
 
 - [API 参考](../docs/zh-CN/API.md)

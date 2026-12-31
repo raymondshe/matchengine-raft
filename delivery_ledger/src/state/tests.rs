@@ -1551,3 +1551,191 @@ fn placement_batch_rolls_back_all_reservations_on_any_rejection() {
     );
     state.validate().unwrap();
 }
+
+#[test]
+fn outbox_leases_are_exclusive_persist_snapshots_and_expire_once() {
+    let mut state = funded_state("1000000");
+    assert!(place(&mut state, 10, 7, OrderSide::Buy, "10000", "1", 10, false).is_ok());
+    assert!(place(&mut state, 20, 8, OrderSide::Sell, "10000", "1", 10, false).is_ok());
+    let claimed = state.claim_outbox(11, 1_000, 500, 10, &[]);
+    assert_eq!(claimed.len(), 2);
+    assert!(claimed.iter().all(|record| {
+        state
+            .outbox_lease(record.order_id, record.kind)
+            .unwrap()
+            .owner
+            == 11
+    }));
+    assert!(
+        state.claim_outbox(12, 1_100, 500, 10, &[]).is_empty(),
+        "another dispatcher cannot take an active lease"
+    );
+    assert_eq!(
+        state.claim_outbox(11, 1_100, 500, 10, &[]).len(),
+        2,
+        "the owning dispatcher renews its lease idempotently"
+    );
+
+    let restored = DeliveryState::from_canonical(state.canonical());
+    assert_eq!(restored.state_hash(), state.state_hash());
+    assert_eq!(
+        restored.outbox_lease(10, OutboxKind::Submit).unwrap().owner,
+        11
+    );
+    assert!(restored.validate().is_ok());
+
+    let reclaimed = state.claim_outbox(12, 1_600, 500, 10, &[]);
+    assert_eq!(reclaimed.len(), 2);
+    assert!(reclaimed.iter().all(|record| {
+        state
+            .outbox_lease(record.order_id, record.kind)
+            .unwrap()
+            .owner
+            == 12
+    }));
+    assert!(
+        state
+            .apply(&DeliveryCommand::RejectDeliveryOrder { order_id: 10 })
+            .is_ok()
+    );
+    assert!(state.outbox_lease(10, OutboxKind::Submit).is_none());
+    state.validate().unwrap();
+}
+
+#[test]
+fn randomized_delivery_fills_and_cancels_preserve_conservation_invariants() {
+    let mut state = funded_state("1000000");
+    let prices = ["9000", "9500", "10000", "10500", "11000"];
+    let mut seed = 0x51ed_270b_1234_9876u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut orders = Vec::new();
+    let mut next_order = 1_000u128;
+    let mut next_sequence = 1u64;
+    let mut next_log = 1u64;
+    let mut fills = 0usize;
+    let mut cancels = 0usize;
+
+    for step in 0..300 {
+        let choice = next() % 10;
+        if choice <= 3 {
+            let order_id = next_order;
+            next_order += 1;
+            let user = if next() % 2 == 0 { 7 } else { 8 };
+            let side = if next() % 2 == 0 {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let price = prices[next() as usize % prices.len()];
+            let volume = (1 + next() % 3).to_string();
+            let response = place(&mut state, order_id, user, side, price, &volume, 10, false);
+            if response.is_ok() {
+                let bound = state.apply(&DeliveryCommand::BindDeliveryOrder {
+                    order_id,
+                    engine_id: 1,
+                    engine_sequence: next_sequence,
+                    cell: 0,
+                });
+                assert!(bound.is_ok(), "step {step} bind failed: {bound:?}");
+                orders.push(order_id);
+                next_sequence += 1;
+            }
+        } else if choice <= 8 {
+            let mut open = orders
+                .iter()
+                .filter_map(|order_id| {
+                    let order = state.orders.get(order_id)?;
+                    (!order.state.is_terminal() && order.open_volume() > Fixed::ZERO)
+                        .then_some(*order_id)
+                })
+                .collect::<Vec<_>>();
+            if open.len() < 2 {
+                continue;
+            }
+            let taker = open.swap_remove(next() as usize % open.len());
+            let Some(maker_index) = open.iter().position(|order_id| {
+                state
+                    .orders
+                    .get(order_id)
+                    .is_some_and(|maker| maker.side != state.orders[&taker].side)
+            }) else {
+                continue;
+            };
+            let maker = open[maker_index];
+            let (taker_order, maker_order) = (state.orders[&taker], state.orders[&maker]);
+            let max_volume = taker_order
+                .open_volume()
+                .min(maker_order.open_volume())
+                .raw()
+                / 1_000_000_000_000_000_000;
+            if max_volume <= 0 {
+                continue;
+            }
+            let volume = 1 + next() % (max_volume as u64).min(3);
+            let event = DeliveryEvent {
+                event_id: EventId {
+                    log_index: next_log,
+                    ordinal: 0,
+                },
+                kind: DeliveryEventKind::Fill,
+                order_sequence: taker_order.engine_sequence.unwrap(),
+                counterparty_sequence: Some(maker_order.engine_sequence.unwrap()),
+                previous_sequence: None,
+                side: taker_order.side,
+                price: maker_order.price,
+                volume: Fixed::from_units(i128::from(volume)),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                maker_fee: Fixed::ZERO,
+            };
+            let response = state.apply(&DeliveryCommand::ApplyDeliveryEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![event]),
+            });
+            assert!(
+                response.is_ok(),
+                "step {step} fill failed: {:?}",
+                response.outcome
+            );
+            next_log += 1;
+            fills += 1;
+        } else {
+            let open = orders
+                .iter()
+                .filter(|order_id| {
+                    state
+                        .orders
+                        .get(order_id)
+                        .is_some_and(|order| !order.state.is_terminal())
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            if let Some(order_id) = open.get(next() as usize % open.len().max(1)).copied() {
+                let response = state.apply(&DeliveryCommand::CancelDeliveryOrder { order_id });
+                if response.is_ok() {
+                    cancels += 1;
+                }
+            }
+        }
+        state.validate().unwrap_or_else(|error| {
+            panic!("step {step} broke a delivery invariant: {error}");
+        });
+        if step % 25 == 0 {
+            let restored = DeliveryState::from_canonical(state.canonical());
+            assert_eq!(restored.state_hash(), state.state_hash());
+            restored.validate().unwrap();
+        }
+    }
+    assert!(!orders.is_empty());
+    assert!(fills > 0);
+    assert!(cancels > 0);
+    let restored = DeliveryState::from_canonical(state.canonical());
+    assert_eq!(restored.state_hash(), state.state_hash());
+    restored.validate().unwrap();
+}

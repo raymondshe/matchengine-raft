@@ -46,6 +46,7 @@ The service is one product on the shared Raft platform:
 | **`perp-funding`** | Funding-rate producer and chunked sweep driver | this README · [liquidation and funding](../docs/perp/LIQUIDATION_AND_FUNDING.md) |
 | **`perp-liquidator`** | Liquidation auction proposer with exact per-instrument/cell/notional budgets | this README · [liquidation and funding](../docs/perp/LIQUIDATION_AND_FUNDING.md) |
 | **`perp-bridge`** | Spot escrow ↔ perp collateral worker with reconciliation and the `bridge_not_backed` gate | this README · [perpetual MVP](../docs/perp/PERPETUAL_MVP.md) |
+| **`perp-projector`** | Async PostgreSQL history projector (`perp_*` tables: orders, fills, transfers) for BFF `/fapi/v1/{allOrders,userTrades,income}` | this README · [`migrations/`](./migrations) |
 | **`perp-cli`** | Read/admin CLI for instruments, accounts, positions, funding, liquidations, risk orders, backstop and membership | this README |
 | **Order entry BFF** | Reserves perp margin via `PlacePerpIntent`, returns a durable pending intent and exposes wallet/positions/risk | [`order_system/`](../order_system/README.md) |
 | **Matching engine** | Executes the perp order as a normal limit/market/reduce-only engine order | [`match_engine/`](../match_engine/README.md) |
@@ -92,6 +93,19 @@ position + margin + entry/realized/unrealized PnL
 - **Bridge:** spot user → escrow → perp collateral (deposit) and the reverse (withdraw), every leg
   idempotent and crash-resumable.
 
+## 🗄️ PostgreSQL history projection
+
+`perp-projector` tails the additive `ProjectionFeed` RPC and writes committed order/fill/transfer
+history into its own `perp_*` tables (`perp_ledger_journal`, `perp_ledger_entries`,
+`perp_projector_checkpoint`, `perp_order_history`, `perp_fills`, `perp_transfers`) with the same
+transactional checkpoint/idempotency contract as the spot projector. History is append-only: a
+snapshot resync upserts retained orders/transfers without deleting fills. Resync reassembles
+4 MiB `ProjectionSnapshot` chunks backed by an encoded-snapshot cache, and row writes are
+pipelined in bounded 32-row groups inside the checkpoint transaction. Run it with
+`PROJECTOR_DATABASE_URL`/`--database-url` and `--ledger-addr`; the BFF uses the resulting
+tables when `PROJECTION_DATABASE_URL` is set. Journal rebuild, lag metrics, reconciliation and
+backup/failover remain TODO #38b–#38e/#39c.
+
 ## ♾️ The perp ledger
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
@@ -100,9 +114,10 @@ position + margin + entry/realized/unrealized PnL
   policy plus a periodic timer (`--snapshot-interval-ms`, default 30 min, 0
   disables; it skips a node with no newly applied entries), and each voter
   accepts a configurable received-snapshot cap (`--max-snapshot-bytes`,
-  default 256 MiB). The builder clones the state once under the apply lock and
-  moves that copy into the blocking encoder; at 1M positions the bench measures
-  ~66 ms clone, ~190 ms canonical encode and a 49.6 MiB body. Terminal orders,
+  default 256 MiB). Snapshot capture takes a copy-on-write reference under the
+  apply lock and encodes it on a blocking task; an apply overlapping the
+  in-flight encode pays the copy-on-write expansion. At 1M positions the bench
+  measures ~190 ms canonical encode and a 49.6 MiB body. Terminal orders,
   conditionals and bridge transfers are capped at 100,000 each; `seen_fills` is
   a 262,144-event ring plus a cursor skip, and pending outbox records are
   indexed per target for claims.

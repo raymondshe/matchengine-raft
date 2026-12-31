@@ -16,6 +16,8 @@ use crate::api::pb::AddLearnerRequest;
 use crate::api::pb::AwaitPendingRequest;
 use crate::api::pb::ChangeMembershipRequest;
 use crate::api::pb::CursorRequest;
+use crate::api::pb::GridCandidatesRequest;
+use crate::api::pb::GridTransfersRequest;
 use crate::api::pb::GridsRequest;
 use crate::api::pb::InitRequest;
 use crate::api::pb::ListOrdersRequest;
@@ -27,6 +29,7 @@ use crate::api::pb::OutboxRequest;
 use crate::api::pb::OutboxResponse;
 use crate::api::pb::PendingAmendsRequest;
 use crate::api::pb::ProjectionFeedRequest;
+use crate::api::pb::ProjectionSnapshotRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::StateDigestRequest;
 use crate::api::pb::SubmitBatchRequest;
@@ -38,6 +41,8 @@ use crate::api::pb::WaitOrdersRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::projection::ProjectionFeedPage;
+use crate::projection::ProjectionSnapshot;
+use crate::projection::ProjectionSnapshotChunk;
 use crate::types::AccountView;
 use crate::types::LedgerCommand;
 use crate::types::LedgerResponse;
@@ -599,6 +604,55 @@ impl LedgerClient {
         decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
+    /// Paged observer candidates for one target. Follows follower redirects
+    /// and advances the client's read-your-writes watermark.
+    pub async fn grid_decision_candidates(
+        &self,
+        target: u64,
+        after_strategy_id: u64,
+        limit: u32,
+    ) -> Result<crate::grid::GridCandidatePage, ClientError> {
+        let request = GridCandidatesRequest {
+            target,
+            after_strategy_id,
+            limit,
+            min_seq: self.last_seq(),
+        };
+        let mut client = self.read_client().await;
+        let response = match client.grid_decision_candidates(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.grid_decision_candidates(request).await?.into_inner()
+            }
+        };
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    /// Chronological parent/strategy transfer audit rows for one grid.
+    pub async fn list_grid_transfers_shared(
+        &self,
+        user: u64,
+        strategy_id: u64,
+    ) -> Result<Vec<crate::grid::GridTransferRecord>, ClientError> {
+        let request = GridTransfersRequest {
+            user,
+            strategy_id,
+            min_seq: self.last_seq(),
+        };
+        let mut client = self.read_client().await;
+        let response = match client.list_grid_transfers(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.list_grid_transfers(request).await?.into_inner()
+            }
+        };
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
     pub async fn order(&mut self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
         self.order_shared(order_id).await
     }
@@ -717,10 +771,59 @@ impl LedgerClient {
                 leader.projection_feed(request).await?.into_inner()
             }
         };
-        let page: ProjectionFeedPage =
+        let mut page: ProjectionFeedPage =
             decode_value(&response.payload).map_err(ClientError::Wire)?;
+        if page.needs_snapshot() {
+            let mut snapshot_seq = 0u64;
+            let mut offset = 0u64;
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = self.projection_snapshot_chunk(snapshot_seq, offset).await?;
+                if snapshot_seq == 0 || snapshot_seq != chunk.seq || offset != chunk.offset {
+                    snapshot_seq = chunk.seq;
+                    bytes.clear();
+                }
+                bytes.extend_from_slice(&chunk.data);
+                if let Some(next) = chunk.next_offset {
+                    offset = next;
+                    continue;
+                }
+                let snapshot: ProjectionSnapshot =
+                    postcard::from_bytes(&bytes).map_err(|error| {
+                        ClientError::Decode(format!("projection snapshot: {error}"))
+                    })?;
+                if snapshot.seq != snapshot_seq {
+                    return Err(ClientError::Decode(
+                        "projection snapshot sequence mismatch".to_string(),
+                    ));
+                }
+                page.snapshot = Some(snapshot);
+                break;
+            }
+        }
         self.note_seq(page.head_seq);
         Ok(page)
+    }
+
+    async fn projection_snapshot_chunk(
+        &self,
+        snapshot_seq: u64,
+        offset: u64,
+    ) -> Result<ProjectionSnapshotChunk, ClientError> {
+        let request = ProjectionSnapshotRequest {
+            snapshot_seq,
+            offset,
+            max_bytes: 4 * 1024 * 1024,
+        };
+        let mut client = self.read_client().await;
+        let response = match client.projection_snapshot(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.projection_snapshot(request).await?.into_inner()
+            }
+        };
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     pub async fn pending_outbox(&mut self, limit: u32) -> Result<Vec<OutboxRecord>, ClientError> {

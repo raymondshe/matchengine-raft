@@ -17,6 +17,9 @@ impl OrderBook {
             stop_index: StopIndex::default(),
             expiries: ExpiryIndex::default(),
             pegs: PegIndex::default(),
+            live_sequences: HashSet::new(),
+            peg_references: None,
+            peg_references_stale: true,
             trailing_scratch: Vec::new(),
             last_trade_price: None,
             depth_journal: Vec::new(),
@@ -48,17 +51,22 @@ impl OrderBook {
     fn observe_trade(&mut self, price: Fixed) {
         let previous = self.last_trade_price;
         self.last_trade_price = Some(price);
+        self.peg_references_stale = true;
         if self.stop_index.has_trailing() {
-            // Reuse the scratch buffer across prints instead of allocating a
-            // fresh sequence list for every trade.
+            // Visit only stops whose high/low-water reference this print
+            // improves. Reuse the scratch buffer across prints instead of
+            // allocating a fresh sequence list for every trade.
             let mut trailing = std::mem::take(&mut self.trailing_scratch);
             trailing.clear();
-            trailing.extend(self.stop_index.trailing_sequences());
+            self.stop_index
+                .collect_trailing_updates(price, &mut trailing);
+            trailing.sort_unstable();
             for sequence in trailing.iter().copied() {
                 let Some(stop) = self.stops.get(&sequence).copied() else {
                     continue;
                 };
                 let old_trigger = indexes::indexed_trigger(&stop);
+                let old_reference = stop.trail_reference;
                 let mut updated = stop;
                 if updated.trail_reference <= Fixed::ZERO {
                     updated.trail_reference = price;
@@ -77,8 +85,16 @@ impl OrderBook {
                     }
                 }
                 updated.stop_price = updated.trailing_trigger().unwrap_or(Fixed::ZERO);
-                self.stop_index
-                    .retrigger(&updated, old_trigger, self.last_trade_price);
+                if updated.trail_reference == old_reference && updated.stop_price == stop.stop_price
+                {
+                    continue;
+                }
+                self.stop_index.retrigger_trailing(
+                    &updated,
+                    old_trigger,
+                    old_reference,
+                    self.last_trade_price,
+                );
                 self.stops.insert(sequence, updated);
             }
             self.trailing_scratch = trailing;
@@ -138,12 +154,45 @@ impl OrderBook {
         self.asks.values().find(|order| !order.is_pegged())
     }
 
-    /// Computes a peg's target price from non-pegged liquidity.
+    /// Captures the prices a peg pass needs, scanning each ladder at most once.
+    fn peg_references(&self) -> PegReferences {
+        PegReferences {
+            non_pegged_bid: self.best_non_pegged_bid().map(|order| order.price),
+            non_pegged_ask: self.best_non_pegged_ask().map(|order| order.price),
+            last_trade: self.last_trade_price,
+        }
+    }
+
+    /// Whether the reference this peg uses moved since the previous pass.
+    fn peg_reference_changed(
+        peg: PegReference,
+        side: OrderSide,
+        previous: Option<&PegReferences>,
+        current: &PegReferences,
+    ) -> bool {
+        let Some(previous) = previous else {
+            return true;
+        };
+        match peg {
+            PegReference::Primary => match side {
+                OrderSide::Buy => previous.non_pegged_bid != current.non_pegged_bid,
+                OrderSide::Sell => previous.non_pegged_ask != current.non_pegged_ask,
+            },
+            PegReference::Midpoint => {
+                previous.non_pegged_bid != current.non_pegged_bid
+                    || previous.non_pegged_ask != current.non_pegged_ask
+            }
+            PegReference::LastTrade => previous.last_trade != current.last_trade,
+        }
+    }
+
+    /// Computes a peg's target price from the pass's captured references.
     fn peg_target(
         &self,
         peg: PegReference,
         offset: Fixed,
         side: OrderSide,
+        references: &PegReferences,
     ) -> Result<Fixed, RejectReason> {
         // Compute only the reference this peg type actually needs: LastTrade
         // needs neither BBO, and Primary needs one side. Both were previously
@@ -151,16 +200,16 @@ impl OrderBook {
         // of the ladder.
         let reference = match peg {
             PegReference::Primary => match side {
-                OrderSide::Buy => self.best_non_pegged_bid().map(|order| order.price),
-                OrderSide::Sell => self.best_non_pegged_ask().map(|order| order.price),
+                OrderSide::Buy => references.non_pegged_bid,
+                OrderSide::Sell => references.non_pegged_ask,
             },
             PegReference::Midpoint => {
-                match (self.best_non_pegged_bid(), self.best_non_pegged_ask()) {
-                    (Some(bid), Some(ask)) => bid.price.midpoint(ask.price),
+                match (references.non_pegged_bid, references.non_pegged_ask) {
+                    (Some(bid), Some(ask)) => bid.midpoint(ask),
                     _ => None,
                 }
             }
-            PegReference::LastTrade => self.last_trade_price,
+            PegReference::LastTrade => references.last_trade,
         };
         let Some(reference) = reference else {
             return Err(RejectReason::PegReferenceUnavailable);
@@ -188,19 +237,53 @@ impl OrderBook {
     pub fn reprice_pegged(&mut self) -> Vec<PegUpdate> {
         // The common book has no pegs. Skip the two full-ladder scans instead
         // of collecting empty key lists on every mutating request.
-        if self.pegs.is_empty() {
+        if self.pegs.is_empty() || !self.peg_references_stale {
             return Vec::new();
         }
+        let current = self.peg_references();
+        let previous = self.peg_references;
         let bid_keys: Vec<BidKey> = self.pegs.bids.iter().copied().collect();
         let ask_keys: Vec<AskKey> = self.pegs.asks.iter().copied().collect();
 
         let mut updates = Vec::new();
         for key in bid_keys {
-            self.reprice_one_peg(OrderSide::Buy, key.price, key.sequence, &mut updates);
+            let Some(order) = self.bids.get(&key).copied() else {
+                continue;
+            };
+            let Some(peg) = order.peg else {
+                continue;
+            };
+            if !Self::peg_reference_changed(peg, OrderSide::Buy, previous.as_ref(), &current) {
+                continue;
+            }
+            self.reprice_one_peg(
+                OrderSide::Buy,
+                key.price,
+                key.sequence,
+                &current,
+                &mut updates,
+            );
         }
         for key in ask_keys {
-            self.reprice_one_peg(OrderSide::Sell, key.price, key.sequence, &mut updates);
+            let Some(order) = self.asks.get(&key).copied() else {
+                continue;
+            };
+            let Some(peg) = order.peg else {
+                continue;
+            };
+            if !Self::peg_reference_changed(peg, OrderSide::Sell, previous.as_ref(), &current) {
+                continue;
+            }
+            self.reprice_one_peg(
+                OrderSide::Sell,
+                key.price,
+                key.sequence,
+                &current,
+                &mut updates,
+            );
         }
+        self.peg_references = Some(current);
+        self.peg_references_stale = false;
         updates
     }
 
@@ -209,6 +292,7 @@ impl OrderBook {
         side: OrderSide,
         price: Fixed,
         sequence: u64,
+        references: &PegReferences,
         updates: &mut Vec<PegUpdate>,
     ) {
         let order = match side {
@@ -222,7 +306,7 @@ impl OrderBook {
             return;
         };
 
-        let target = match self.peg_target(peg, order.peg_offset, side) {
+        let target = match self.peg_target(peg, order.peg_offset, side, references) {
             Ok(target) => target,
             Err(reason) => {
                 match side {
@@ -231,6 +315,7 @@ impl OrderBook {
                 };
                 self.expiries.remove(&order);
                 self.note_peg_removed(&order);
+                self.live_sequences.remove(&order.sequence);
                 self.record_depth_change(side, order.price, -order.volume, -1);
                 updates.push(PegUpdate::Cancelled { order, reason });
                 return;
@@ -255,6 +340,8 @@ impl OrderBook {
         let mut updated = order;
         updated.price = target;
         updated.sequence = market_seq;
+        self.live_sequences.remove(&order.sequence);
+        self.live_sequences.insert(market_seq);
         match side {
             OrderSide::Buy => {
                 self.bids.insert(
@@ -318,6 +405,8 @@ impl OrderBook {
             }
         }
         self.expiries.insert(order, false);
+        self.live_sequences.insert(order.sequence);
+        self.peg_references_stale = true;
         if order.is_pegged() {
             self.pegs.insert(order);
         }
@@ -500,7 +589,8 @@ impl OrderBook {
             return Ok(());
         }
         let peg = order.peg.ok_or(RejectReason::InvalidOrder)?;
-        order.price = self.peg_target(peg, order.peg_offset, order.side)?;
+        let references = self.peg_references();
+        order.price = self.peg_target(peg, order.peg_offset, order.side, &references)?;
         Ok(())
     }
 
@@ -531,6 +621,7 @@ impl OrderBook {
             self.stops.insert(order.sequence, *order);
             self.stop_index.insert(order, self.last_trade_price);
             self.expiries.insert(order, true);
+            self.live_sequences.insert(order.sequence);
             outcome.parked = true;
         }
     }
@@ -612,6 +703,7 @@ impl OrderBook {
             self.stops.remove(&stop.sequence);
             self.stop_index.remove(&stop);
             self.expiries.remove(&stop);
+            self.live_sequences.remove(&stop.sequence);
             return Some(stop);
         }
 
@@ -628,6 +720,8 @@ impl OrderBook {
         if let Some(cancelled) = removed {
             self.expiries.remove(&cancelled);
             self.note_peg_removed(&cancelled);
+            self.live_sequences.remove(&cancelled.sequence);
+            self.peg_references_stale = true;
             self.record_depth_change(cancelled.side, cancelled.price, -cancelled.volume, -1);
         }
         removed
@@ -813,8 +907,9 @@ impl OrderBook {
             stored.peg_offset
         };
         let peg = stored.peg.ok_or(AmendError::UnsupportedType)?;
+        let references = self.peg_references();
         let target = self
-            .peg_target(peg, new_offset, key.side)
+            .peg_target(peg, new_offset, key.side, &references)
             .map_err(peg_amend_error)?;
         let new_open_volume = volume.unwrap_or(stored.open_volume());
         if new_open_volume <= Fixed::ZERO {
@@ -872,6 +967,8 @@ impl OrderBook {
         if reinserted {
             self.expiries.reinsert(&stored, &amendment.order, false);
             self.pegs.reinsert(&stored, &amendment.order);
+            self.live_sequences.remove(&stored.sequence);
+            self.live_sequences.insert(amendment.order.sequence);
             self.record_depth_change(key.side, amendment.previous_price, -previous_visible, -1);
             self.record_depth_change(key.side, amendment.order.price, amendment.order.volume, 1);
         } else if amendment.order.volume != previous_visible {
@@ -882,6 +979,7 @@ impl OrderBook {
                 0,
             );
         }
+        self.peg_references_stale = true;
         amendment
     }
 
@@ -950,6 +1048,8 @@ impl OrderBook {
             }
         }
         self.expiries.insert(order, false);
+        self.live_sequences.insert(order.sequence);
+        self.peg_references_stale = true;
         if order.is_pegged() {
             self.pegs.insert(order);
         }
@@ -982,6 +1082,7 @@ impl OrderBook {
         let record = self.record_depth;
         // Books without expiring orders skip the per-fill index maintenance.
         let track_expiry = self.expiries.has_any();
+        self.peg_references_stale = true;
         match order.side {
             OrderSide::Buy => Self::sweep_side(
                 &mut self.asks,
@@ -993,6 +1094,7 @@ impl OrderBook {
                     journal: &mut self.depth_journal,
                     expiries: &mut self.expiries,
                     pegs: &mut self.pegs,
+                    live: &mut self.live_sequences,
                     track_expiry,
                     stp_cancelled,
                 },
@@ -1007,6 +1109,7 @@ impl OrderBook {
                     journal: &mut self.depth_journal,
                     expiries: &mut self.expiries,
                     pegs: &mut self.pegs,
+                    live: &mut self.live_sequences,
                     track_expiry,
                     stp_cancelled,
                 },
@@ -1135,6 +1238,7 @@ impl OrderBook {
             context.expiries.remove(maker);
         }
         context.pegs.remove(maker);
+        context.live.remove(&maker.sequence);
         record_depth_change(
             context.journal,
             context.record,
@@ -1215,6 +1319,7 @@ impl OrderBook {
                 context.expiries.remove(maker);
             }
             context.pegs.remove(maker);
+            context.live.remove(&maker.sequence);
             record_depth_change(
                 context.journal,
                 context.record,
@@ -1313,6 +1418,7 @@ impl OrderBook {
                 .expect("elected stop is parked");
             self.stop_index.remove(&stop);
             self.expiries.remove(&stop);
+            self.live_sequences.remove(&stop.sequence);
             let trigger_price = last_trade_price;
             let limit = match stop.live {
                 OrderType::Market => None,
@@ -1354,6 +1460,7 @@ impl OrderBook {
         if due.is_empty() {
             return Vec::new();
         }
+        self.peg_references_stale = true;
 
         let mut bids = Vec::new();
         let mut asks = Vec::new();
@@ -1362,6 +1469,7 @@ impl OrderBook {
             if location.parked {
                 if let Some(stop) = self.stops.remove(&sequence) {
                     self.stop_index.remove(&stop);
+                    self.live_sequences.remove(&stop.sequence);
                     stops.push(stop);
                 }
             } else {
@@ -1377,6 +1485,7 @@ impl OrderBook {
                 };
                 if let Some(order) = removed {
                     self.note_peg_removed(&order);
+                    self.live_sequences.remove(&order.sequence);
                     self.record_depth_change(order.side, order.price, -order.volume, -1);
                     if location.side == OrderSide::Buy {
                         bids.push(order);

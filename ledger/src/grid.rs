@@ -4,10 +4,80 @@
 //! `Fixed` representation without introducing a second decimal format.
 
 use matchengine_grid_core::Fixed as CoreFixed;
+use matchengine_raft::order_book::Fixed;
 use serde::{Deserialize, Serialize};
 
 use crate::state::Bucket;
-use crate::types::{AssetId, OrderSide, UserId};
+use crate::types::{AssetId, OrderId, OrderSide, UserId};
+
+/// High namespace bit for deterministic grid child order ids.
+pub const GRID_ORDER_NAMESPACE: u128 = 1u128 << 120;
+pub const GRID_HOLD_NAMESPACE: u128 = 1u128 << 119;
+
+/// Deterministic child order id for `(strategy, level, slice)`.
+pub fn grid_order_id(strategy_id: u64, level: u32, slice: u32) -> OrderId {
+    GRID_ORDER_NAMESPACE | ((strategy_id as u128) << 80) | ((level as u128) << 40) | (slice as u128)
+}
+
+/// Deterministic hold id paired with [`grid_order_id`].
+pub fn grid_hold_id(strategy_id: u64, level: u32, slice: u32) -> u128 {
+    grid_order_id(strategy_id, level, slice) ^ GRID_HOLD_NAMESPACE
+}
+
+/// Decodes a deterministic grid child order id into `(strategy, level, slice)`.
+/// Requires the grid namespace bit and zeroed bits above it so ordinary hashed
+/// manual order ids are not misclassified.
+pub fn decode_grid_order_id(order_id: OrderId) -> Option<(u64, u32, u32)> {
+    if order_id & GRID_ORDER_NAMESPACE == 0 || order_id >> 121 != 0 {
+        return None;
+    }
+    let strategy_id = ((order_id >> 80) & ((1u128 << 40) - 1)) as u64;
+    let level = ((order_id >> 40) & ((1u128 << 40) - 1)) as u32;
+    let slice = (order_id & ((1u128 << 40) - 1)) as u32;
+    Some((strategy_id, level, slice))
+}
+
+/// Confirms an order/hold pair is a deterministic grid child, returning its
+/// `(strategy, level, slice)`.
+pub fn grid_child_identity(order_id: OrderId, hold_id: u128) -> Option<(u64, u32, u32)> {
+    let identity = decode_grid_order_id(order_id)?;
+    (grid_hold_id(identity.0, identity.1, identity.2) == hold_id).then_some(identity)
+}
+
+/// One generated grid level with its activation side (`0 = buy`, `1 = sell`,
+/// `None` when the grid is armed and has no reference yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridLevelLayout {
+    pub index: u32,
+    pub price: i128,
+    pub side: Option<u8>,
+}
+
+/// Rebuilds the exact interior ladder for display/detail reads.
+pub fn grid_level_layout(
+    params: &GridParams,
+    reference: Option<i128>,
+) -> Option<Vec<GridLevelLayout>> {
+    let core_params = core_params(params, &GridRisk::default(), reference, None)?;
+    let rules = core_rules(params);
+    let prices = matchengine_grid_core::levels::build_levels(&core_params, &rules).ok()?;
+    let mut levels = Vec::with_capacity(prices.len());
+    for (index, price) in prices.into_iter().enumerate() {
+        let side = reference.and_then(|reference| {
+            matchengine_grid_core::levels::initial_side(price, fx(reference)).map(|side| match side
+            {
+                matchengine_grid_core::types::Side::Buy => 0,
+                matchengine_grid_core::types::Side::Sell => 1,
+            })
+        });
+        levels.push(GridLevelLayout {
+            index: index as u32,
+            price: price.raw(),
+            side,
+        });
+    }
+    Some(levels)
+}
 
 /// Traffic class recorded on the outbox so dispatchers reserve capacity for
 /// risk and manual orders ahead of routine grid ladder traffic.
@@ -36,6 +106,10 @@ pub const STATUS_FAILED: u8 = 8;
 pub const TRIGGER_ABOVE: u8 = 0;
 pub const TRIGGER_BELOW: u8 = 1;
 
+/// Range-action encoding shared with `grid-core`.
+pub const RANGE_ACTION_PAUSE: u8 = 0;
+pub const RANGE_ACTION_CLOSE: u8 = 1;
+
 /// Observation kind encoding.
 pub const OBS_START_TRIGGER: u8 = 0;
 pub const OBS_TAKE_PROFIT: u8 = 1;
@@ -45,6 +119,28 @@ pub const OBS_RANGE_EXIT: u8 = 3;
 /// Transfer direction encoding.
 pub const TRANSFER_ADD: u8 = 0;
 pub const TRANSFER_TAKE: u8 = 1;
+
+/// Pending-action kind encoding (matches `grid-core::PendingKind`).
+pub const PENDING_REPLENISHMENT: u8 = 0;
+pub const PENDING_ACTIVATION: u8 = 1;
+pub const PENDING_CLOSE: u8 = 2;
+pub const PENDING_CHILD_MISSING: u8 = 3;
+
+/// Durable evidence of a replenishment/activation/close step that could not be
+/// completed. The strategy is fenced in the same entry; the action is never
+/// silently dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridPendingAction {
+    pub key: u64,
+    pub kind: u8,
+    pub reason: u8,
+    pub revision: u64,
+    pub level: Option<u32>,
+    pub side: Option<u8>,
+    pub qty: i128,
+    pub price: i128,
+    pub fill_seq: u64,
+}
 
 /// Immutable strategy parameters plus the normalized product rules snapshot
 /// used by `grid-core` at activation.
@@ -98,6 +194,17 @@ pub struct GridPolicy {
     pub max_grids_per_user: u32,
     pub max_children_per_grid: u32,
     pub max_active_grids: u32,
+    /// Replicated admission controls (#69c). New fields are appended so the
+    /// snapshot v12 -> v13 migration can supply defaults for legacy cells.
+    pub max_grids_per_symbol: u32,
+    pub max_same_fingerprint: u32,
+    pub max_trigger_bucket: u32,
+    pub max_tp_sl_bucket: u32,
+    pub price_bucket_ticks: u32,
+    pub max_grid_children_per_user: u32,
+    pub max_grid_children_per_symbol: u32,
+    pub reserved_risk_slots: u32,
+    pub entries_enabled: bool,
 }
 
 impl Default for GridPolicy {
@@ -107,6 +214,47 @@ impl Default for GridPolicy {
             max_grids_per_user: 10,
             max_children_per_grid: 200,
             max_active_grids: 10_000,
+            max_grids_per_symbol: 200,
+            max_same_fingerprint: 32,
+            max_trigger_bucket: 64,
+            max_tp_sl_bucket: 64,
+            price_bucket_ticks: 100,
+            max_grid_children_per_user: 2_000,
+            max_grid_children_per_symbol: 1_000,
+            reserved_risk_slots: 8,
+            entries_enabled: true,
+        }
+    }
+}
+
+/// Snapshot v12 grid policy shape used only by the v12 decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GridPolicyV12 {
+    pub enabled: bool,
+    pub max_grids_per_user: u32,
+    pub max_children_per_grid: u32,
+    pub max_active_grids: u32,
+}
+
+impl From<GridPolicyV12> for GridPolicy {
+    fn from(value: GridPolicyV12) -> Self {
+        Self {
+            enabled: value.enabled,
+            max_grids_per_user: value.max_grids_per_user,
+            max_children_per_grid: value.max_children_per_grid,
+            max_active_grids: value.max_active_grids,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<GridPolicy> for GridPolicyV12 {
+    fn from(value: GridPolicy) -> Self {
+        Self {
+            enabled: value.enabled,
+            max_grids_per_user: value.max_grids_per_user,
+            max_children_per_grid: value.max_children_per_grid,
+            max_active_grids: value.max_active_grids,
         }
     }
 }
@@ -136,6 +284,152 @@ pub struct GridStrategyRecord {
     pub created_ts_ms: u64,
     pub updated_seq: u64,
     pub terminal_seq: Option<u64>,
+    /// Strategy inventory/position tracked by the fill hook (#69b).
+    pub filled_qty: i128,
+    pub cancelled_qty: i128,
+    /// Levels left dormant after a post-only rejection; skipped on resume.
+    pub dormant_levels: Vec<u32>,
+    /// Durable pending action when a fill/replenishment could not complete.
+    pub pending_action: Option<GridPendingAction>,
+    /// Last accepted observation decision id (duplicate replay is idempotent).
+    pub last_decision_id: Option<u64>,
+    /// Deterministic config/risk fingerprint for concentration caps (#69c).
+    pub config_fingerprint: u64,
+}
+
+/// Snapshot v12 grid record shape (before #69b/#69c fields). Used only by the
+/// snapshot decoder; conversion fills new fields with safe defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GridStrategyRecordV12 {
+    pub strategy_id: u64,
+    pub owner_user_id: UserId,
+    pub target: crate::types::TargetId,
+    pub client_strategy_id: String,
+    pub semantics_version: u32,
+    pub status: u8,
+    pub fence_target: u8,
+    pub halt_reason: Option<u8>,
+    pub stop_reason: Option<u8>,
+    pub revision: u64,
+    pub params: GridParams,
+    pub risk: GridRisk,
+    pub trigger: Option<GridTrigger>,
+    pub reference: Option<i128>,
+    pub decision_watermark: u64,
+    pub last_fill_seq: u64,
+    pub working_children: u32,
+    pub next_slice: u32,
+    pub created_ts_ms: u64,
+    pub updated_seq: u64,
+    pub terminal_seq: Option<u64>,
+}
+
+impl From<GridStrategyRecordV12> for GridStrategyRecord {
+    fn from(value: GridStrategyRecordV12) -> Self {
+        let filled_qty = if matches!(value.params.product, 0 | 3) {
+            let sell_levels = value
+                .reference
+                .and_then(|reference| grid_level_layout(&value.params, Some(reference)))
+                .map(|levels| {
+                    levels
+                        .into_iter()
+                        .filter(|level| level.side == Some(1))
+                        .count() as i128
+                })
+                .unwrap_or(0);
+            value
+                .params
+                .initial_position
+                .saturating_add(value.params.quantity_per_grid.saturating_mul(sell_levels))
+        } else {
+            value.params.initial_position
+        };
+        let fingerprint = config_fingerprint(&value.params, &value.risk);
+        Self {
+            strategy_id: value.strategy_id,
+            owner_user_id: value.owner_user_id,
+            target: value.target,
+            client_strategy_id: value.client_strategy_id,
+            semantics_version: value.semantics_version,
+            status: value.status,
+            fence_target: value.fence_target,
+            halt_reason: value.halt_reason,
+            stop_reason: value.stop_reason,
+            revision: value.revision,
+            params: value.params,
+            risk: value.risk,
+            trigger: value.trigger,
+            reference: value.reference,
+            decision_watermark: value.decision_watermark,
+            last_fill_seq: value.last_fill_seq,
+            working_children: value.working_children,
+            next_slice: value.next_slice,
+            created_ts_ms: value.created_ts_ms,
+            updated_seq: value.updated_seq,
+            terminal_seq: value.terminal_seq,
+            filled_qty,
+            cancelled_qty: 0,
+            dormant_levels: Vec::new(),
+            pending_action: None,
+            last_decision_id: None,
+            config_fingerprint: fingerprint,
+        }
+    }
+}
+
+impl From<GridStrategyRecord> for GridStrategyRecordV12 {
+    fn from(value: GridStrategyRecord) -> Self {
+        Self {
+            strategy_id: value.strategy_id,
+            owner_user_id: value.owner_user_id,
+            target: value.target,
+            client_strategy_id: value.client_strategy_id,
+            semantics_version: value.semantics_version,
+            status: value.status,
+            fence_target: value.fence_target,
+            halt_reason: value.halt_reason,
+            stop_reason: value.stop_reason,
+            revision: value.revision,
+            params: value.params,
+            risk: value.risk,
+            trigger: value.trigger,
+            reference: value.reference,
+            decision_watermark: value.decision_watermark,
+            last_fill_seq: value.last_fill_seq,
+            working_children: value.working_children,
+            next_slice: value.next_slice,
+            created_ts_ms: value.created_ts_ms,
+            updated_seq: value.updated_seq,
+            terminal_seq: value.terminal_seq,
+        }
+    }
+}
+
+/// Deterministic fingerprint of immutable parameters and mutable risk fields.
+pub fn config_fingerprint(params: &GridParams, risk: &GridRisk) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"grid-config-v1");
+    hasher.update(&[params.product, params.mode, params.spacing]);
+    hasher.update(&params.lower_price.to_le_bytes());
+    hasher.update(&params.upper_price.to_le_bytes());
+    hasher.update(&params.grid_count.to_le_bytes());
+    hasher.update(&params.quantity_per_grid.to_le_bytes());
+    hasher.update(&params.leverage.to_le_bytes());
+    hasher.update(&params.initial_position.to_le_bytes());
+    hasher.update(&params.base_asset.to_le_bytes());
+    hasher.update(&params.quote_asset.to_le_bytes());
+    hasher.update(&params.margin_asset.to_le_bytes());
+    hasher.update(&params.price_tick.to_le_bytes());
+    hasher.update(&params.qty_step.to_le_bytes());
+    hasher.update(&params.fee_buffer_bps.to_le_bytes());
+    hasher.update(&params.initial_margin_rate_bps.to_le_bytes());
+    hasher.update(&params.min_health_buffer.to_le_bytes());
+    hasher.update(&risk.take_profit.unwrap_or(0).to_le_bytes());
+    hasher.update(&risk.stop_loss.unwrap_or(0).to_le_bytes());
+    hasher.update(&risk.range_action.unwrap_or(0).to_le_bytes());
+    hasher.update(&risk.exit_slippage_bps.to_le_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
 /// Fund summary for one asset inside a strategy sub-account, computed from the
@@ -170,6 +464,12 @@ pub struct GridView {
     pub last_fill_seq: u64,
     pub working_children: u32,
     pub next_slice: u32,
+    pub filled_qty: i128,
+    pub cancelled_qty: i128,
+    pub dormant_levels: Vec<u32>,
+    pub pending_action: Option<GridPendingAction>,
+    pub last_decision_id: Option<u64>,
+    pub config_fingerprint: u64,
     pub created_ts_ms: u64,
     pub updated_seq: u64,
     pub terminal_seq: Option<u64>,
@@ -181,6 +481,47 @@ pub struct GridView {
 pub struct GridListView {
     pub policy: GridPolicy,
     pub grids: Vec<GridView>,
+}
+
+/// Paged observer candidate row for one target. Includes only committed state
+/// needed to evaluate start-trigger, TP/SL and range predicates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridDecisionCandidate {
+    pub strategy_id: u64,
+    pub owner_user_id: UserId,
+    pub target: crate::types::TargetId,
+    pub symbol_id: u32,
+    pub status: u8,
+    pub revision: u64,
+    pub params: GridParams,
+    pub risk: GridRisk,
+    pub trigger: Option<GridTrigger>,
+    pub reference: Option<i128>,
+    pub decision_watermark: u64,
+    pub last_decision_id: Option<u64>,
+    pub pending_action: Option<GridPendingAction>,
+}
+
+/// One deterministic observation decision ready for `ApplyGridObservationWithEvidence`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridObservationDecision {
+    pub user: UserId,
+    pub strategy_id: u64,
+    pub decision_id: u64,
+    pub epoch: u64,
+    pub revision: u64,
+    pub kind: u8,
+    pub price: Fixed,
+    pub source: u8,
+    pub evidence: String,
+}
+
+/// Cursor-paged candidate response ordered by strategy id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridCandidatePage {
+    pub policy: GridPolicy,
+    pub candidates: Vec<GridDecisionCandidate>,
+    pub next_after_strategy_id: Option<u64>,
 }
 
 /// Audit record for a parent↔strategy internal transfer.
@@ -637,5 +978,141 @@ mod tests {
             Some((7, 3))
         );
         assert_eq!(strategy_owner(&crate::state::AccountOwner::User(7)), None);
+    }
+    #[test]
+    fn grid_child_ids_round_trip_and_reject_manual_namespaces() {
+        let order_id = grid_order_id(9, 4, 7);
+        assert_eq!(decode_grid_order_id(order_id), Some((9, 4, 7)));
+        assert_eq!(
+            grid_child_identity(order_id, grid_hold_id(9, 4, 7)),
+            Some((9, 4, 7))
+        );
+        assert_eq!(grid_child_identity(order_id, order_id), None);
+        // A random hashed manual id with top bits set is not a grid child.
+        let manual = (1u128 << 127) | GRID_ORDER_NAMESPACE | order_id;
+        assert_eq!(decode_grid_order_id(manual), None);
+    }
+
+    #[test]
+    fn grid_level_layout_rebuilds_sides_and_supports_armed_grids() {
+        use matchengine_grid_core::SCALE;
+        let params = GridParams {
+            product: 0,
+            mode: 0,
+            lower_price: SCALE * 129_800 / 100_000,
+            upper_price: SCALE * 130_200 / 100_000,
+            grid_count: 8,
+            spacing: 0,
+            quantity_per_grid: SCALE * 769 / 100,
+            leverage: 1,
+            initial_position: 0,
+            base_asset: 1,
+            quote_asset: 2,
+            margin_asset: 2,
+            price_tick: SCALE / 100_000,
+            qty_step: SCALE / 100,
+            transfer_step: SCALE / 100,
+            min_qty: SCALE / 100,
+            max_grid_count: 200,
+            allow_short: false,
+            allow_cross_zero: false,
+            max_leverage: 1,
+            fee_buffer_bps: 2,
+            initial_margin_rate_bps: 0,
+            min_health_buffer: 0,
+        };
+        let levels = grid_level_layout(&params, Some(SCALE * 130_000 / 100_000)).unwrap();
+        assert_eq!(levels.len(), 8);
+        assert!(levels.iter().any(|level| level.side == Some(0)));
+        assert!(levels.iter().any(|level| level.side == Some(1)));
+        let armed = grid_level_layout(&params, None).unwrap();
+        assert_eq!(armed.len(), 8);
+        assert!(armed.iter().all(|level| level.side.is_none()));
+    }
+    #[test]
+    fn v12_record_conversion_rebuilds_spot_initial_inventory() {
+        let base = GridParams {
+            product: 0,
+            mode: 0,
+            lower_price: matchengine_grid_core::SCALE * 129_800 / 100_000,
+            upper_price: matchengine_grid_core::SCALE * 130_200 / 100_000,
+            grid_count: 8,
+            spacing: 0,
+            quantity_per_grid: matchengine_grid_core::SCALE * 769 / 100,
+            leverage: 1,
+            initial_position: 0,
+            base_asset: 1,
+            quote_asset: 2,
+            margin_asset: 2,
+            price_tick: matchengine_grid_core::SCALE / 100_000,
+            qty_step: matchengine_grid_core::SCALE / 100,
+            transfer_step: matchengine_grid_core::SCALE / 100,
+            min_qty: matchengine_grid_core::SCALE / 100,
+            max_grid_count: 200,
+            allow_short: false,
+            allow_cross_zero: false,
+            max_leverage: 1,
+            fee_buffer_bps: 2,
+            initial_margin_rate_bps: 0,
+            min_health_buffer: 0,
+        };
+        let record = GridStrategyRecordV12 {
+            strategy_id: 1,
+            owner_user_id: 7,
+            target: 1,
+            client_strategy_id: "g1".to_string(),
+            semantics_version: 1,
+            status: STATUS_ACTIVE,
+            fence_target: FENCE_NONE,
+            halt_reason: None,
+            stop_reason: Some(reason_code(StopReason::Triggered)),
+            revision: 1,
+            params: base.clone(),
+            risk: GridRisk::default(),
+            trigger: None,
+            reference: Some(matchengine_grid_core::SCALE * 130_000 / 100_000),
+            decision_watermark: 0,
+            last_fill_seq: 0,
+            working_children: 8,
+            next_slice: 9,
+            created_ts_ms: 0,
+            updated_seq: 0,
+            terminal_seq: None,
+        };
+        let converted: GridStrategyRecord = record.into();
+        assert_eq!(
+            converted.filled_qty,
+            base.quantity_per_grid * 4,
+            "four sell levels seed spot inventory"
+        );
+        let mut armed = base;
+        armed.product = 0;
+        let armed_record = GridStrategyRecordV12 {
+            strategy_id: 2,
+            owner_user_id: 7,
+            target: 1,
+            client_strategy_id: "g2".to_string(),
+            semantics_version: 1,
+            status: STATUS_ARMED,
+            fence_target: FENCE_NONE,
+            halt_reason: None,
+            stop_reason: None,
+            revision: 1,
+            params: armed,
+            risk: GridRisk::default(),
+            trigger: Some(GridTrigger {
+                price: matchengine_grid_core::SCALE * 130_000 / 100_000,
+                direction: TRIGGER_ABOVE,
+            }),
+            reference: None,
+            decision_watermark: 0,
+            last_fill_seq: 0,
+            working_children: 0,
+            next_slice: 1,
+            created_ts_ms: 0,
+            updated_seq: 0,
+            terminal_seq: None,
+        };
+        assert_eq!(GridStrategyRecord::from(armed_record).filled_qty, 0);
     }
 }

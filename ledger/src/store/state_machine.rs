@@ -30,6 +30,7 @@ use tokio::sync::watch;
 use crate::LedgerTypeConfig;
 use crate::projection::ProjectionEntry;
 use crate::projection::ProjectionFeedPage;
+use crate::projection::ProjectionSnapshotChunk;
 use crate::state::CanonicalState;
 use crate::state::CanonicalStateV4;
 use crate::state::CanonicalStateV5;
@@ -38,6 +39,8 @@ use crate::state::CanonicalStateV7;
 use crate::state::CanonicalStateV9;
 use crate::state::CanonicalStateV10;
 use crate::state::CanonicalStateV11;
+use crate::state::CanonicalStateV12;
+use crate::state::CanonicalStateV13;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
@@ -56,9 +59,14 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
 /// per-strategy engine symbol id map. v12 scopes `seen_fills` by target id
 /// (the v11 key omitted the target and collided across spot targets that share
 /// an engine id); loading a v11 snapshot drops its unscoped dedupe entries.
-/// v4..v11 bodies use their explicit canonical shapes because postcard has no
-/// field defaults; the migrations set newer fields empty.
-const SNAPSHOT_VERSION: u32 = 12;
+/// v13 adds #69b/#69c fill lifecycle state, pending actions, dormant levels,
+/// observation decision metadata and admission controls. v14 adds durable
+/// grid-transfer idempotency receipts independent of bounded audit rows.
+/// Older v4..v13 snapshots use their explicit canonical shapes because
+/// postcard has no field defaults; migrations set newer fields empty/defaulted.
+const SNAPSHOT_VERSION: u32 = 14;
+const SNAPSHOT_VERSION_V13: u32 = 13;
+const SNAPSHOT_VERSION_V12: u32 = 12;
 const SNAPSHOT_VERSION_V11: u32 = 11;
 const SNAPSHOT_VERSION_V10: u32 = 10;
 const SNAPSHOT_VERSION_V9: u32 = 9;
@@ -85,6 +93,8 @@ const PROJECTION_JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// carry large client order ids or many row deltas. A single entry larger
 /// than the budget is still returned alone so progress cannot deadlock.
 const PROJECTION_PAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Wire chunk size for a full projection snapshot resync.
+const PROJECTION_SNAPSHOT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 struct ProjectionJournal {
     floor_seq: u64,
@@ -152,11 +162,20 @@ impl ProjectionJournal {
 }
 
 struct Inner {
-    state: LedgerState,
+    /// Shared with the snapshot builder. Apply mutates through `Arc::make_mut`,
+    /// so capturing a snapshot is O(1) and the next apply pays copy-on-write
+    /// instead of the snapshot sharing the apply mutex for a deep copy.
+    state: Arc<LedgerState>,
     last_applied_log: Option<LogIdOf<LedgerTypeConfig>>,
     last_membership: StoredMembershipOf<LedgerTypeConfig>,
     current_snapshot: Option<StoredSnapshot>,
     projection_journal: ProjectionJournal,
+    projection_snapshot_cache: Option<ProjectionSnapshotCache>,
+}
+
+struct ProjectionSnapshotCache {
+    seq: u64,
+    bytes: Arc<[u8]>,
 }
 
 /// Replicated ledger state machine. Cloning shares the same state and is used
@@ -176,6 +195,20 @@ pub struct LedgerStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV13<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV13,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV12<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV12,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,18 +293,19 @@ impl LedgerStateMachine {
         Ok(Self {
             dir,
             inner: Arc::new(Mutex::new(Inner {
-                state,
+                state: Arc::new(state),
                 last_applied_log,
                 last_membership,
                 current_snapshot,
                 projection_journal: ProjectionJournal::new(seq),
+                projection_snapshot_cache: None,
             })),
             state_watch,
         })
     }
 
     pub async fn state(&self) -> LedgerState {
-        self.inner.lock().await.state.clone()
+        self.inner.lock().await.state.as_ref().clone()
     }
 
     /// Canonical logical state digest for backup/restore drills.
@@ -362,6 +396,72 @@ impl LedgerStateMachine {
             entries,
             snapshot: None,
         }
+    }
+
+    /// Returns committed entries when the checkpoint is inside the journal.
+    /// When it is outside the window, `entries` is empty and the caller uses
+    /// `projection_snapshot_chunk`; this keeps the resync off the 64 MiB
+    /// unary-message limit.
+    pub async fn projection_feed_tail(&self, after_seq: u64, limit: usize) -> ProjectionFeedPage {
+        let inner = self.inner.lock().await;
+        let head_seq = inner.state.seq();
+        let floor_seq = inner.projection_journal.floor_seq;
+        let entries = if after_seq > head_seq || after_seq < floor_seq {
+            Vec::new()
+        } else {
+            inner.projection_journal.after(
+                after_seq,
+                limit.clamp(1, 4096),
+                PROJECTION_PAGE_MAX_BYTES,
+            )
+        };
+        ProjectionFeedPage {
+            after_seq,
+            head_seq,
+            floor_seq,
+            entries,
+            snapshot: None,
+        }
+    }
+
+    /// Returns one byte range of a consistent postcard-encoded projection
+    /// snapshot. The encoded image is cached so a resolver does not copy and
+    /// sort the whole ledger once per chunk. Sorting and encoding happen after
+    /// the state lock is released.
+    pub async fn projection_snapshot_chunk(
+        &self,
+        snapshot_seq: u64,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<ProjectionSnapshotChunk, String> {
+        let max_bytes = max_bytes.clamp(1, PROJECTION_SNAPSHOT_CHUNK_BYTES);
+        let inner = self.inner.lock().await;
+        let floor_seq = inner.projection_journal.floor_seq;
+        if let Some(cache) = inner.projection_snapshot_cache.as_ref()
+            && cache.seq >= floor_seq
+            && snapshot_seq != 0
+            && cache.seq == snapshot_seq
+            && offset < cache.bytes.len() as u64
+        {
+            return projection_chunk(cache.seq, &cache.bytes, offset, max_bytes);
+        }
+        let state = Arc::clone(&inner.state);
+        drop(inner);
+        let (seq, bytes) = tokio::task::spawn_blocking(move || {
+            let snapshot = state.projection_snapshot();
+            let seq = snapshot.seq;
+            postcard::to_allocvec(&snapshot)
+                .map(|bytes| (seq, Arc::<[u8]>::from(bytes)))
+                .map_err(|error| format!("encode projection snapshot: {error}"))
+        })
+        .await
+        .map_err(|error| format!("projection snapshot task: {error}"))??;
+        let mut inner = self.inner.lock().await;
+        inner.projection_snapshot_cache = Some(ProjectionSnapshotCache {
+            seq,
+            bytes: Arc::clone(&bytes),
+        });
+        projection_chunk(seq, &bytes, 0, max_bytes)
     }
 
     /// Reads one account without cloning the full ledger state.
@@ -468,6 +568,34 @@ impl LedgerStateMachine {
     pub async fn grid_list_with_seq(&self, user: u64) -> (crate::grid::GridListView, u64) {
         let inner = self.inner.lock().await;
         (inner.state.grid_views(user), inner.state.seq())
+    }
+
+    pub async fn grid_candidates_with_seq(
+        &self,
+        target: u64,
+        after_strategy_id: u64,
+        limit: usize,
+    ) -> (crate::grid::GridCandidatePage, u64) {
+        let inner = self.inner.lock().await;
+        (
+            inner
+                .state
+                .grid_candidates_page(target, after_strategy_id, limit),
+            inner.state.seq(),
+        )
+    }
+
+    /// Chronological strategy transfers plus the applied sequence watermark.
+    pub async fn grid_transfers_with_seq(
+        &self,
+        user: u64,
+        strategy_id: u64,
+    ) -> (Vec<crate::grid::GridTransferRecord>, u64) {
+        let inner = self.inner.lock().await;
+        (
+            inner.state.grid_transfers_for(user, strategy_id),
+            inner.state.seq(),
+        )
     }
 
     /// Dispatched-amend views awaiting ordered-event confirmation, with the
@@ -587,8 +715,9 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
                         // Do not run the O(n) structural validation here: the
                         // command-level checks enforce the touched invariants,
                         // and full validation runs on snapshot/startup/tests.
-                        let response = inner.state.apply(command);
-                        for projected in inner.state.take_projection_entries() {
+                        let state = Arc::make_mut(&mut inner.state);
+                        let response = state.apply(command);
+                        for projected in state.take_projection_entries() {
                             inner.projection_journal.push(projected);
                         }
                         response
@@ -641,7 +770,7 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
         .map_err(|error| io::Error::other(format!("snapshot task failed: {error}")))??;
 
         let mut inner = self.inner.lock().await;
-        inner.state = state;
+        inner.state = Arc::new(state);
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         inner.current_snapshot = Some(StoredSnapshot {
@@ -650,6 +779,7 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
         });
         let seq = inner.state.seq();
         inner.projection_journal.reset(seq);
+        inner.projection_snapshot_cache = None;
         drop(inner);
         self.state_watch.send_if_modified(|current| {
             let changed = seq > *current;
@@ -688,6 +818,30 @@ fn encode_snapshot(
         state: state.canonical(),
     })
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn projection_chunk(
+    seq: u64,
+    bytes: &[u8],
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ProjectionSnapshotChunk, String> {
+    let total = bytes.len() as u64;
+    if offset >= total {
+        return Err(format!(
+            "projection snapshot offset {offset} is past the {} byte image",
+            total
+        ));
+    }
+    let start = offset as usize;
+    let end = start.saturating_add(max_bytes).min(bytes.len());
+    Ok(ProjectionSnapshotChunk {
+        seq,
+        offset,
+        next_offset: (end < bytes.len()).then_some(end as u64),
+        total_len: total,
+        data: bytes[start..end].to_vec(),
+    })
 }
 
 fn decode_snapshot<C: RaftTypeConfig>(bytes: &[u8]) -> io::Result<LedgerState> {
@@ -744,6 +898,8 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .expect("slice length checked"),
     );
     if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V13
+        && version != SNAPSHOT_VERSION_V12
         && version != SNAPSHOT_VERSION_V11
         && version != SNAPSHOT_VERSION_V10
         && version != SNAPSHOT_VERSION_V9
@@ -773,7 +929,21 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
         ));
     }
 
-    let (meta, state) = if version == SNAPSHOT_VERSION_V11 {
+    let (meta, state) = if version == SNAPSHOT_VERSION_V13 {
+        let payload: SnapshotFileV13<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V12 {
+        let payload: SnapshotFileV12<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V11 {
         let payload: SnapshotFileV11<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (
@@ -823,8 +993,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             LedgerState::from_canonical(payload.state.into()),
         )
     } else {
-        // Current v12 adds the target-scoped fill key; v9/v8 decode via
-        // CanonicalStateV9.
+        // Current v13 adds grid fill/admission state; v12 decodes above.
         let payload: SnapshotFile<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (payload.meta, LedgerState::from_canonical(payload.state))
@@ -859,8 +1028,9 @@ impl LedgerStateMachine {
         commands
             .iter()
             .map(|command| {
-                let response = inner.state.apply(command);
-                let _ = inner.state.take_projection_entries();
+                let state = Arc::make_mut(&mut inner.state);
+                let response = state.apply(command);
+                let _ = state.take_projection_entries();
                 response
             })
             .collect()
@@ -904,7 +1074,7 @@ mod tests {
             canonical.seen_fills = (1..=fills).map(|i| ((1, 1, i, 0), i)).collect();
             let state = LedgerState::from_canonical(canonical);
             let expected = state.state_hash().unwrap();
-            machine.inner.lock().await.state = state;
+            machine.inner.lock().await.state = Arc::new(state);
 
             let snapshot = machine.build_snapshot().await.unwrap();
             let bytes = snapshot.snapshot.len();
@@ -1134,6 +1304,67 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_v12_snapshot_and_defaults_grid_fill_and_admission_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-snapshot-v12-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = LedgerState::default();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(100),
+                    external_ref: 1,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::SetGridPolicy {
+                    enabled: true,
+                    max_grids_per_user: 3,
+                    max_children_per_grid: 8,
+                    max_active_grids: 20,
+                })
+                .is_ok()
+        );
+        let old_state: CanonicalStateV12 = state.canonical().into();
+        let body = postcard::to_allocvec(&SnapshotFileV12::<LedgerTypeConfig> {
+            meta: SnapshotMetaOf::<LedgerTypeConfig> {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
+            },
+            state: old_state,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V12.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+
+        let (_, loaded, _) = read_snapshot::<LedgerTypeConfig>(&dir).unwrap().unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.seq(), 2);
+        let view = loaded.grid_views(7);
+        assert!(view.policy.enabled);
+        assert_eq!(view.policy.max_grids_per_user, 3);
+        assert_eq!(view.policy.max_children_per_grid, 8);
+        assert_eq!(view.policy.max_active_grids, 20);
+        assert_eq!(view.policy.max_grids_per_symbol, 200);
+        assert!(view.policy.entries_enabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reads_a_v6_snapshot_body_with_the_v7_decoder() {
         let dir = std::env::temp_dir().join(format!(
             "matchengine-ledger-snapshot-v6-{}-{}",
@@ -1215,14 +1446,15 @@ mod tests {
         let mut machine = LedgerStateMachine::open(&dir).unwrap();
         {
             let mut inner = machine.inner.lock().await;
-            let response = inner.state.apply(&LedgerCommand::Deposit {
+            let state = Arc::make_mut(&mut inner.state);
+            let response = state.apply(&LedgerCommand::Deposit {
                 user: 7,
                 asset: 2,
                 amount: Fixed::from_units(100),
                 external_ref: 1,
             });
             assert!(response.is_ok());
-            for entry in inner.state.take_projection_entries() {
+            for entry in state.take_projection_entries() {
                 inner.projection_journal.push(entry);
             }
         }
@@ -1254,14 +1486,15 @@ mod tests {
 
         {
             let mut inner = reopened.inner.lock().await;
-            let response = inner.state.apply(&LedgerCommand::Deposit {
+            let state = Arc::make_mut(&mut inner.state);
+            let response = state.apply(&LedgerCommand::Deposit {
                 user: 8,
                 asset: 2,
                 amount: Fixed::from_units(20),
                 external_ref: 2,
             });
             assert!(response.is_ok());
-            for entry in inner.state.take_projection_entries() {
+            for entry in state.take_projection_entries() {
                 inner.projection_journal.push(entry);
             }
         }
@@ -1269,6 +1502,152 @@ mod tests {
         assert_eq!(tail.entries.len(), 1);
         assert_eq!(tail.entries[0].seq, 2);
         assert!(tail.snapshot.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn projection_resync_reassembles_chunked_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-projection-chunks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut machine = LedgerStateMachine::open(&dir).unwrap();
+        {
+            let mut inner = machine.inner.lock().await;
+            let state = Arc::make_mut(&mut inner.state);
+            assert!(
+                state
+                    .apply(&LedgerCommand::Deposit {
+                        user: 7,
+                        asset: 2,
+                        amount: Fixed::from_units(100),
+                        external_ref: 1,
+                    })
+                    .is_ok()
+            );
+            for entry in state.take_projection_entries() {
+                inner.projection_journal.push(entry);
+            }
+        }
+        let _ = machine.build_snapshot().await.unwrap();
+        let reopened = LedgerStateMachine::open(&dir).unwrap();
+        let page = reopened.projection_feed_tail(0, 10).await;
+        assert!(page.needs_snapshot(), "restart puts checkpoint below floor");
+        let mut seq = 0;
+        let mut offset = 0;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = reopened
+                .projection_snapshot_chunk(seq, offset, 8)
+                .await
+                .unwrap();
+            if seq == 0 || offset != chunk.offset {
+                seq = chunk.seq;
+                bytes.clear();
+            }
+            bytes.extend_from_slice(&chunk.data);
+            match chunk.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let snapshot: crate::projection::ProjectionSnapshot = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(snapshot.seq, 1);
+        assert_eq!(snapshot.accounts.len(), 2);
+        let restarted = reopened
+            .projection_snapshot_chunk(seq, u64::MAX, 8)
+            .await
+            .unwrap();
+        assert_eq!(restarted.offset, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_capture_is_isolated_from_later_cow_apply() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-cow-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut machine = LedgerStateMachine::open(&dir).unwrap();
+        {
+            let mut inner = machine.inner.lock().await;
+            let state = Arc::make_mut(&mut inner.state);
+            assert!(
+                state
+                    .apply(&LedgerCommand::Deposit {
+                        user: 7,
+                        asset: 2,
+                        amount: Fixed::from_units(100),
+                        external_ref: 1,
+                    })
+                    .is_ok()
+            );
+            let _ = state.take_projection_entries();
+        }
+        let captured = machine.build_snapshot().await.unwrap();
+        let before = decode_snapshot::<LedgerTypeConfig>(&captured.snapshot).unwrap();
+        {
+            let mut inner = machine.inner.lock().await;
+            let state = Arc::make_mut(&mut inner.state);
+            assert!(
+                state
+                    .apply(&LedgerCommand::Deposit {
+                        user: 8,
+                        asset: 2,
+                        amount: Fixed::from_units(25),
+                        external_ref: 2,
+                    })
+                    .is_ok()
+            );
+            let _ = state.take_projection_entries();
+        }
+        assert_eq!(before.seq(), 1);
+        assert_eq!(before.available(7, 2), Fixed::from_units(100));
+        assert_eq!(before.available(8, 2), Fixed::ZERO);
+        let current = machine.state().await;
+        assert_eq!(current.seq(), 2);
+        assert_eq!(current.available(8, 2), Fixed::from_units(25));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_a_v13_snapshot_and_defaults_transfer_receipts() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-snapshot-v13-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = LedgerState::default();
+        let old_state: CanonicalStateV13 = state.canonical().into();
+        let body = postcard::to_allocvec(&SnapshotFileV13::<LedgerTypeConfig> {
+            meta: SnapshotMetaOf::<LedgerTypeConfig> {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
+            },
+            state: old_state,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V13.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+        let (_, loaded, _) = read_snapshot::<LedgerTypeConfig>(&dir).unwrap().unwrap();
+        loaded.validate().unwrap();
+        assert!(loaded.canonical().grid_transfer_receipts.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

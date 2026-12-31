@@ -284,6 +284,72 @@ async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
     .await;
     assert_eq!(outbox_count, snapshot.outbox.len() as i64);
 
+    // Durable history rows are written in the same transaction. One fill
+    // produced two user legs and the rolled-back batch left no ghost history.
+    let history_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM spot_order_history WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(history_count, snapshot.orders.len() as i64);
+    let fill_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM spot_fills WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(fill_count, 2);
+    let history_row = client
+        .query_one(
+            "SELECT client_order_id, state, engine_timestamp, order_kind, post_only,\n\
+                    time_in_force, display_volume::text, last_seq\n\
+             FROM spot_order_history\n\
+             WHERE stream = $1 AND order_id = CAST($2::text AS numeric(39,0))",
+            &[&stream, &"10".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        history_row.get::<_, Option<String>>(0).as_deref(),
+        Some("buy-10")
+    );
+    assert_eq!(history_row.get::<_, String>(1), "partially_filled");
+    assert_eq!(history_row.get::<_, i64>(2), 0);
+    assert_eq!(history_row.get::<_, i16>(3), 0);
+    assert!(!history_row.get::<_, bool>(4));
+    assert_eq!(history_row.get::<_, String>(5), "GTC");
+    assert_eq!(history_row.get::<_, String>(6), "0.000000000000000000");
+    assert!(history_row.get::<_, i64>(7) > 0);
+    let taker = client
+        .query_one(
+            "SELECT order_id::text, order_sequence::text, client_order_id, is_maker,\n\
+                    fee::text, fee_asset, trade_id::text\n\
+             FROM spot_fills\n\
+             WHERE stream = $1 AND is_maker = false",
+            &[&stream],
+        )
+        .await
+        .unwrap();
+    assert_eq!(taker.get::<_, String>(0), "10");
+    assert_eq!(taker.get::<_, String>(1), "10");
+    assert_eq!(taker.get::<_, Option<String>>(2).as_deref(), Some("buy-10"));
+    assert_eq!(taker.get::<_, String>(4), "0.100000000000000000");
+    assert_eq!(taker.get::<_, i64>(5), 2);
+    assert_eq!(taker.get::<_, String>(6), "1000");
+    let maker = client
+        .query_one(
+            "SELECT order_id::text, is_maker, fee::text, fee_asset\n\
+             FROM spot_fills\n\
+             WHERE stream = $1 AND is_maker = true",
+            &[&stream],
+        )
+        .await
+        .unwrap();
+    assert_eq!(maker.get::<_, String>(0), "20");
+    assert_eq!(maker.get::<_, String>(2), "0.050000000000000000");
+    assert_eq!(maker.get::<_, i64>(3), 1);
+
     // Exact 18-scale decimal and client-order-id round trip.
     let exact = client
         .query_one(
@@ -544,5 +610,25 @@ async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
         )
         .await,
         entries_before
+    );
+    // History is append-only and survives snapshot replacement while the
+    // current-state tables were replaced.
+    assert_eq!(
+        scalar_i64(
+            &client,
+            "SELECT count(*)::bigint FROM spot_order_history WHERE stream = $1",
+            &stream,
+        )
+        .await,
+        history_count
+    );
+    assert_eq!(
+        scalar_i64(
+            &client,
+            "SELECT count(*)::bigint FROM spot_fills WHERE stream = $1",
+            &stream,
+        )
+        .await,
+        fill_count
     );
 }

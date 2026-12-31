@@ -77,6 +77,10 @@ use pb::OrdersResponse;
 use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
 use pb::OutboxResponse;
+use pb::ProjectionFeedRequest;
+use pb::ProjectionFeedResponse;
+use pb::ProjectionSnapshotRequest;
+use pb::ProjectionSnapshotResponse;
 use pb::ReadRequest;
 use pb::ReadResponse;
 use pb::SequenceRequest;
@@ -1036,6 +1040,47 @@ impl LedgerApi for LedgerApiService {
         Ok(Response::new(ReadResponse {
             payload: payload.into(),
             seq: self.state_machine.seq().await,
+        }))
+    }
+
+    async fn projection_feed(
+        &self,
+        request: Request<ProjectionFeedRequest>,
+    ) -> Result<Response<ProjectionFeedResponse>, Status> {
+        let request = request.get_ref();
+        let limit = if request.limit == 0 {
+            512
+        } else {
+            (request.limit as usize).clamp(1, 4096)
+        };
+        let page = self
+            .state_machine
+            .projection_feed_tail(request.after_seq, limit)
+            .await;
+        let buffer = encode_value_pooled(&page, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ProjectionFeedResponse { payload: buffer }))
+    }
+
+    async fn projection_snapshot(
+        &self,
+        request: Request<ProjectionSnapshotRequest>,
+    ) -> Result<Response<ProjectionSnapshotResponse>, Status> {
+        let request = request.get_ref();
+        let max_bytes = if request.max_bytes == 0 {
+            4 * 1024 * 1024
+        } else {
+            request.max_bytes as usize
+        };
+        let chunk = self
+            .state_machine
+            .projection_snapshot_chunk(request.snapshot_seq, request.offset, max_bytes)
+            .await
+            .map_err(Status::internal)?;
+        let buffer = encode_value_pooled(&chunk, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ProjectionSnapshotResponse {
+            payload: buffer,
         }))
     }
 

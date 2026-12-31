@@ -14,7 +14,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { BAR_INTERVALS_MS, BarStore, type Bar, type BarInterval } from "../lib/bars";
+import {
+  BAR_INTERVALS_MS,
+  BarStore,
+  publishBars,
+  type Bar,
+  type BarInterval,
+  type BarSubscriber,
+} from "../lib/bars";
 import {
   DepthBook,
   isBookTickerFrame,
@@ -158,7 +165,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   // layered on top; see `lib/bars.ts` for why the tape is the primary source.
   const barsRef = useRef(new BarStore());
   const historyReadyRef = useRef(false);
-  const barHandlers = useRef(new Set<{ interval: BarInterval; handler: (bars: Bar[]) => void }>());
+  const barHandlers = useRef(new Set<BarSubscriber>());
   // Extra symbols multiplexed onto the same socket (the options contract).
   const extraHandlers = useRef(new Map<string, Set<FeedFrameHandler>>());
   const extraWanted = useRef(new Map<string, Set<string>>());
@@ -493,7 +500,9 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       setBookNote(noteRef.current);
       setTrades([...tradesRef.current]);
       setFrameCount(frameCounter.current);
-      for (const entry of barHandlers.current) entry.handler(barsRef.current.series(entry.interval));
+      // Dirty-version check lives in `publishBars`: an idle interval keeps the
+      // same snapshot reference, so nobody repaints or rebuilds indicators.
+      publishBars(barsRef.current, barHandlers.current);
       if (statusRef.current !== statusFrame) setStatusFrame(statusRef.current);
       if (markRef.current !== null) setMarkPrice(markRef.current);
     }, FLUSH_MS);
@@ -566,9 +575,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         historyReadyRef.current = bars.length > 0;
         setHistoryCount(bars.length);
         setHistoryError(null);
-        for (const entry of barHandlers.current) {
-          entry.handler(barsRef.current.series(entry.interval));
-        }
+        publishBars(barsRef.current, barHandlers.current);
       } catch (error) {
         if (!controller.signal.aborted) {
           setHistoryError(error instanceof Error ? error.message : "history unavailable");
@@ -710,7 +717,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     barHandlers.current.add(entry);
     // Seed immediately so a remount (interval toggle, StrictMode) paints the
     // windows already derived from the tape instead of waiting for a flush.
-    handler(barsRef.current.series(interval));
+    publishBars(barsRef.current, [entry]);
     return () => {
       barHandlers.current.delete(entry);
     };

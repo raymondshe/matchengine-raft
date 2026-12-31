@@ -40,9 +40,10 @@ every internal engine/ledger API over gRPC. It follows engine leadership through
   batch binds) poll `GetOrder` adaptively at 250 µs, 500 µs, 1 ms, 2 ms, 5 ms, then 10 ms, and
   spot amend returns once the ingestor's `Amended` apply clears `pending_amend` with no fixed
   post-confirm settle sleep.
-  The desk keeps one shared full-book snapshot per target (1 s TTL, coalesced across callers) and
-  filters it by `owner_id` locally, so adding clients does not multiply engine order-book reads.
-  Freeze/settlement and linear-perpetual margin estimates live in
+  The desk reads bounded engine pages instead of copying the full book: `/api/v1/book` uses the
+  side and stop `orderbook_*` pages plus `orderbook_counts`, grid price discovery uses the top depth
+  level, and private-event owner fallback reads a single order by sequence. Freeze/settlement and
+  linear-perpetual margin estimates live in
   `order_system/src/freeze.rs`.
 
 **Multi-product by default.** The BFF is multi-ledger: a spot target uses
@@ -267,6 +268,15 @@ browser UI.
 - `--order-entry`: `auto` (default; ledger when `--ledger-addr` is set), `ledger` (force the
   single-writer dispatcher path) or `inline` (migration fallback that writes the engine from the
   BFF).
+- `--projection-database-url` (`PROJECTION_DATABASE_URL`): PostgreSQL projection read model used by
+  `/api/v3/allOrders`, `/api/v3/myTrades`, `/fapi/v1/allOrders`, `/fapi/v1/userTrades` and
+  `/fapi/v1/income`. When unset those routes keep the retained ledger/engine-window fallback. The
+  stream is derived from the shard endpoint's first DNS label (or `projectionStream` on a target /
+  ledger shard); credentials belong in a Kubernetes Secret. Reads use a bounded four-connection
+  pool with client and `statement_timeout` deadlines, filter/time/order/cursor/limit predicates are
+  pushed into PostgreSQL keyset pages, grid reads are narrowed to one strategy's deterministic
+  child order-id range, and perp `realizedPnl` comes from the projected fill row instead of
+  replaying the account's lifetime fills.
 - `--order-wait-ms`: optional wait for the dispatcher to bind a mutation (default `0`). `0` returns
   as soon as the ledger intent is durable; a positive value waits up to that deadline for the
   engine sequence and `202`s on timeout. A placement can override it per request with the optional
@@ -534,8 +544,10 @@ older `PlaceIntent -> engine write -> bind` path. The default `auto` uses the le
 failure rules are in [`docs/ENGINE_WRITE_OWNERSHIP.md`](../docs/ENGINE_WRITE_OWNERSHIP.md).
 
 The standalone spot dispatcher and the inline migration fallback are available; the replicated
-claim/lease is persisted in snapshot v7. A separate clearing policy service and the PostgreSQL
-projector are not implemented yet. **One BFF process can serve all four ledgers:** spot targets use
+claim/lease is persisted in snapshot v7. The spot ledger ships `ledger/src/bin/projector.rs`
+(transactional batches + checkpoint + append-only order/fill history); the perp ledger ships
+`perp_ledger/src/bin/perp-projector.rs` with its own `perp_*` history tables and `ProjectionFeed`
+RPC. A separate clearing policy service is still not implemented. **One BFF process can serve all four ledgers:** spot targets use
 `ledgerAddr`, perpetual targets use `perpLedgerAddr`, options targets use `optionsLedgerAddr`, and
 delivery targets use `deliveryLedgerAddr`/`deliveryMarkAddr`. Perp and delivery placement are
 ledger-only: the BFF returns the durable pending intent, `perp-dispatcher`/`delivery-dispatcher`
@@ -586,8 +598,8 @@ depend on a Binance client. The demo is unsigned (`X-MBX-APIKEY`, `timestamp`, `
 | GET | `/api/v3/aggTrades` | Aggregate fills per taker order/price (`a,p,q,f,l,T,m,M`). |
 | GET | `/api/v3/klines` | Proxies market-data `/klines` history with `symbol` rewritten to the feed symbol. |
 | GET | `/api/v3/ticker/24hr`, `/api/v3/ticker/bookTicker` | Engine-window ticker and top-of-book snapshots (single `symbol` or all spot targets). |
-| GET | `/api/v3/allOrders` | User order history across all lifecycle states (`orderId?` exact, `fromId?` created-seq floor, `startTime?`/`endTime?`, `limit` 1..=1000, `cursor`/`before` exclusive created-seq) with durable `clientOrderId`/`intentId` and `X-Next-Cursor`/`X-Has-More`. |
-| GET | `/api/v3/myTrades` | User fill history from the retained engine event window (`orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`/`endTime?`, `limit`, `cursor`/`before` exclusive trade-id) with real `tradeId`/`orderId`/`clientOrderId`, fees, timestamps, buyer/maker flags and cursor headers. |
+| GET | `/api/v3/allOrders` | User order history across all lifecycle states (`orderId?` exact, `fromId?` created-seq floor, `startTime?`/`endTime?`, `limit` 1..=1000, `cursor`/`before` exclusive created-seq) with durable `clientOrderId`/`intentId` and `X-Next-Cursor`/`X-Has-More`; reads `spot_order_history` when the projection URL is configured, otherwise the retained ledger intents. |
+| GET | `/api/v3/myTrades` | User fill history (`orderId?` exact, `fromId?` inclusive trade-id floor, `startTime?`/`endTime?`, `limit`, `cursor`/`before` exclusive trade-id) with real `tradeId`/`orderId`/`clientOrderId`, fees, timestamps, buyer/maker flags and cursor headers; reads `spot_fills` when the projection URL is configured, otherwise the retained engine event window. |
 
 Public perpetual market-data routes use the same conventions with `symbol` resolution across
 `btcusdt`, `btcusdt-perp` and the canonical `BTCUSDT-PERP`/`BTCUSDT` forms:
@@ -599,19 +611,20 @@ Public perpetual market-data routes use the same conventions with `symbol` resol
 | GET | `/fapi/v1/ticker/24hr`, `/fapi/v1/ticker/bookTicker` | Perp ticker and top-of-book snapshots. |
 | GET | `/fapi/v1/premiumIndex`, `/fapi/v1/fundingRate`, `/fapi/v1/openInterest` | Mark/index/funding/OI from the configured mark service, the market-data `/fapi/v1/premiumIndex` fallback, or the replicated risk checkpoint. `fundingRate` returns the latest observation with `fundingTime`/`fundingRate`/`markPrice`; `openInterest` returns `{symbol,openInterest,time}`. |
 | GET | `/fapi/v1/openOrders` | Optional perp/delivery `symbol`; user-scoped open orders/stops with additive `desk` metadata and `X-Desk-State-Version` cursor header. |
-| GET | `/fapi/v1/allOrders` | Perp user order history across the retained ledger intents with the same pagination/filter rules as `/api/v3/allOrders`. |
-| GET | `/fapi/v1/userTrades` | Perp user fills from the retained engine event window (`orderId`/`fromId`/time/`cursor`/`limit`) with real trade ids, fees, timestamps and per-fill `realizedPnl` replayed over the user's retained fills. |
-| GET | `/fapi/v1/income` | `REALIZED_PNL`/signed `COMMISSION` rows from user fills plus completed `TRANSFER` rows from the perp collateral bridge (`incomeType`, `symbol`, time, `limit`, opaque cursor headers). |
+| GET | `/fapi/v1/allOrders` | Perp user order history with the same pagination/filter rules as `/api/v3/allOrders`; reads `perp_order_history` when the projection URL is configured, otherwise the retained ledger intents. |
+| GET | `/fapi/v1/userTrades` | Perp user fills (`orderId`/`fromId`/time/`cursor`/`limit`) with real trade ids, fees, timestamps and per-fill `realizedPnl` from the projected fill row (or replayed over retained engine fills without a projection URL). |
+| GET | `/fapi/v1/income` | `REALIZED_PNL`/signed `COMMISSION` rows from user fills plus completed `TRANSFER` rows from the perp collateral bridge/projection (`incomeType`, `symbol`, time, `limit`, opaque cursor headers). |
 | GET | `/fapi/v1/positionRisk` | Read-only isolated-position risk for `symbol`/`userId`: `positionAmt`, `entryPrice`, `markPrice`, `unRealizedProfit`, `liquidationPrice`, `isolatedMargin`, `marginAsset`, plus additive `maintenanceMargin`, `equity`, `health` and `adlRank` from the replicated perp risk view. |
 
 The depth/trades/ticker routes are also the REST snapshot fallback after a public WebSocket
 `resync`: clear the local book, fetch `/api/v3/depth` or `/fapi/v1/depth`, then apply
 `depthUpdate` frames with the `lastUpdateId`/`U`/`u` rules. Options exposes the same fallback on
 `/eapi/v1/depth` and `/eapi/v1/trades`; `/eapi/v1/historicalTrades` adds oldest-first fills with
-`fromId`/`limit` filtering. Spot and perp trade-history reads use the BFF's per-target cached
-full retained engine fill window (`trade_fill_events`/`history_order_refs`) instead of
-truncating at the last 5,000 log indices, so retained older fills stay visible with stable
-timestamps alongside cursor pagination.
+`fromId`/`limit` filtering. With `PROJECTION_DATABASE_URL` unset, spot and perp trade-history
+reads use the BFF's per-target cached retained engine fill window
+(`trade_fill_events`/`history_order_refs`) instead of truncating at the last 5,000 log indices,
+so retained older fills stay visible with stable timestamps alongside cursor pagination. With
+the projection URL set, `spot_fills`/`perp_fills` serve the keyset-paginated history reads above.
 
 For ledger-enforced targets, the routes use the same ledger-only path as `/api/v1/*`; the
 dispatcher submits to the engine. `orderId` is the engine sequence, and `newClientOrderId` is the
@@ -699,6 +712,10 @@ out of retention. For the socket's `user_id`, normalized Binance `executionRepor
 `ORDER_TRADE_UPDATE` + `ACCOUNT_UPDATE` (perp) frames are sent before the raw page; the
 `ACCOUNT_UPDATE` frame carries additive `mark`, `instrument_risk` and `account_risk` fields, and
 a perp `AssetsState` carries the shared spot ledger balances in `spot_balances` for the bridge.
+A page's distinct owner identities are resolved with bounded concurrency under one whole-page
+deadline, and an empty target is evicted after a 30 s reconnect grace. Concurrent grid
+detail/orders/fills/pnl/transfers reads coalesce their in-flight ledger/projection reads, and
+orders/fills are scoped to the strategy's deterministic child order ids.
 The terminal's initial user snapshot (assets, own open orders/stops with desk economics and the
 perp/delivery account block) rides the connect `SNAPSHOT`; it patches open orders, account,
 positions and risk from these frames and uses the scoped openOrders/`/api/v1/perp/account` REST

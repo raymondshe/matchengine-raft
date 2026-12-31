@@ -284,6 +284,19 @@ impl LedgerEnforcement {
         Ok((view, client.last_seq()))
     }
 
+    /// Chronological parent/strategy transfer audit rows for one grid.
+    pub async fn list_grid_transfers(
+        &self,
+        user: u64,
+        strategy_id: u64,
+    ) -> Result<Vec<matchengine_ledger::grid::GridTransferRecord>, ApiError> {
+        let client = self.clients.for_user(user)?;
+        client
+            .list_grid_transfers_shared(user, strategy_id)
+            .await
+            .map_err(ledger_client_error)
+    }
+
     /// Applies a cell-wide replicated grid policy command to every shard route.
     pub async fn grid_policy_all(&self, command: LedgerCommand) -> Result<(), ApiError> {
         for index in 0..self.clients.routes().len() {
@@ -695,6 +708,42 @@ impl LedgerEnforcement {
         let ids: Vec<u128> = compact
             .into_iter()
             .filter(|order| order.user == user)
+            .map(|order| order.id)
+            .collect();
+        let mut views = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(256) {
+            let batch = client.orders(chunk).await.map_err(ledger_client_error)?;
+            views.extend(batch.into_iter().flatten());
+        }
+        views.sort_by(|left, right| {
+            left.order
+                .created_seq
+                .cmp(&right.order.created_seq)
+                .then_with(|| left.order.id.cmp(&right.order.id))
+        });
+        Ok(views)
+    }
+
+    /// Full retained spot intent views for one grid strategy. The compact
+    /// reconciliation list is filtered to the strategy's deterministic child
+    /// order-id range before full views are fetched, so unrelated orders do
+    /// not leave the ledger for a grid detail refresh.
+    pub async fn orders_for_strategy(
+        &self,
+        user: u64,
+        strategy_id: u64,
+    ) -> Result<Vec<OrderView>, ApiError> {
+        let Some((lower, upper)) = crate::grid::grid_order_id_bounds(strategy_id) else {
+            return Ok(Vec::new());
+        };
+        let client = self.clients.for_user(user)?;
+        let (compact, _) = client
+            .list_orders(self.target, true, 100_000, client.last_seq())
+            .await
+            .map_err(ledger_client_error)?;
+        let ids: Vec<u128> = compact
+            .into_iter()
+            .filter(|order| order.user == user && (lower..upper).contains(&order.id))
             .map(|order| order.id)
             .collect();
         let mut views = Vec::with_capacity(ids.len());
@@ -1301,6 +1350,10 @@ fn grid_error(code: LedgerErrorCode) -> ApiError {
             StatusCode::TOO_MANY_REQUESTS,
             "grid_crowding_limit",
             "grid concentration or traffic admission limit reached",
+        ),
+        LedgerErrorCode::GridManagedOrder => ApiError::conflict(
+            "grid_managed_order",
+            "grid child orders are managed through the grid pause/stop/close endpoints",
         ),
         LedgerErrorCode::InsufficientFunds => ApiError::conflict(
             "grid_insufficient_funds",

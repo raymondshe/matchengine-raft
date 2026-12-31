@@ -153,6 +153,29 @@ fixtures) are pinned explicitly in tests and `tests/api/manifests/routes.json` r
 The CI `api-tests` job runs formatting, clippy, unit tests and the route contract check; the live
 matrix runs against the OrbStack lab (`./tests/api/run-all.sh` + JSON/JUnit reports) on release.
 
+## Semantic and recovery assurance (Track B, #68b)
+
+Track B complements the public REST suite with internal semantic and recovery evidence, mapped
+case-by-case in [`API_FUNCTIONAL_TEST_PLAN.md`](./API_FUNCTIONAL_TEST_PLAN.md) §10:
+
+- engine golden replay (`match_engine/tests/replay/`), reference-model property/differential tests
+  (`match_engine/src/order_book/property_tests.rs`) and the 20-case RAFT fault matrix
+  (`match_engine/tests/cluster/test_*`, `docs/RAFT_EDGE_CASE_TEST_MATRIX.md`);
+- randomized ledger conservation/invariant tests for spot, perp, options and delivery
+  (`ledger/src/state.rs`, `perp_ledger/src/state/tests.rs`, `options_ledger/src/state.rs`,
+  `delivery_ledger/src/state/tests.rs`);
+- replicated outbox-claim/lease idempotency and snapshot/restart coverage across the ledgers,
+  including `delivery_ledger/tests/semantic_recovery.rs`;
+- settlement-source fault tests for options (`options_ledger/tests/workers.rs`) and delivery
+  (`delivery_ledger/tests/semantic_recovery.rs`): HTTP/source failures, malformed or stale
+  quotes, outlier quorum filtering, unhealthy windows, fail-closed behavior, static fallback only
+  when the mark source is unusable, and idempotent adoption of a replicated settlement.
+
+Run the fast matrix with `cargo test` per crate (or `--locked` where CI uses it); the engine
+goldens run through `./match_engine/tests/replay/run-all.sh` and the isolated RAFT evidence through
+`python3 scripts/raft-edge-acceptance.py`. These tests prove internal bounds and recovery
+behavior; they do not replace the public REST suite or certify production consensus safety.
+
 ## Consensus edge-case roadmap
 
 The table above is the inventory of what exists. The design and acceptance

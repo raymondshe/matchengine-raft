@@ -19,7 +19,7 @@ independently. The options ledger is not this spot schema (see the
 **Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
 batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and
 settlement, three-voter failover, follower reads, per-target ingestor Lease/HPA, reconciliation,
-the asynchronous PostgreSQL projector and the shared backup/restore drill (wire **v9**, snapshot **v12**).
+the asynchronous PostgreSQL projector, the shared backup/restore drill, and the spot grid fill/admission controls (wire **v10**, snapshot **v14**).
 
 ## 🗺️ Spot service map
 
@@ -267,8 +267,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `GetTargetStatus` is a local read of the replicated close-only gate; the order-system BFF uses it
   to project `close_only`/`unavailable` into its phase surfaces instead of advertising `trading`
   while new places are rejected. `ProjectionFeed` is the additive committed-projection tape:
-  applied commands carry their row deltas, and a checkpoint outside the bounded in-memory journal
-  receives a full snapshot.
+  applied commands carry their row deltas. When a checkpoint is outside the bounded in-memory
+  journal, the feed reports the window bounds and returns no entries; the client reassembles a
+  consistent encoded snapshot through the separate `ProjectionSnapshot` RPC in resumable 4 MiB
+  sequence/offset chunks.
 - gRPC Raft transport: bidirectional `AppendStream` with role-specific replication/heartbeat/snapshot
   channels, unary AppendEntries/Vote/PreVote, chunked InstallSnapshot and a bounded server drain on
   shutdown.
@@ -454,6 +456,24 @@ The crash/eviction acceptance matrix (submission/event eviction, ledger restart 
 close-only/quarantine, dispatcher crash between engine write and bind, and archive resync) is in
 [`docs/spot/LEDGER_RECOVERY_MATRIX.md`](../docs/spot/LEDGER_RECOVERY_MATRIX.md).
 
+## 🧮 Grid fill and admission compatibility (wire v10 / snapshot v14)
+
+Wire **v10** and snapshot **v14** complete the spot grid MVP path: fills settle on the
+strategy account owner, replenish the adjacent opposite child (with lot/fee rounding,
+post-only-dormant levels, durable `pending_action` + fence on rejection, and partial-fill
+slices), and expose replicated admission controls (fingerprint/trigger/TP-SL buckets,
+per-user/per-symbol child budgets, traffic-class claim reservation and the entry kill switch).
+`GridDecisionCandidates`, `ListGridTransfers` and `ApplyGridObservationWithEvidence` add the
+stateless `grid-observer` and strategy transfer-history contracts. Snapshot v14
+keeps transfer idempotency receipts independent of the bounded audit ring and
+prunes empty terminal grids under a per-user retention cap. Fill apply derives
+per-level working-child counts in one pass, observer candidates use an ordered
+range scan, and the observer submits decisions in bounded Raft batches. Snapshot v12 records
+load with new grid fields defaulted; all spot
+ledger voters and coupled workers (`order-system`, `dispatcher`/router, `projector`) must be
+upgraded together because the wire envelope is v10. Wire v9/snapshot v12 remain the historical
+fill-key release below.
+
 ## ↔️ Fill-key compatibility (wire v9 / snapshot v12)
 
 `FillKey` is `(target, engine_id, log_index, ordinal)`. The v8 wire payload and
@@ -466,22 +486,26 @@ entries on load while preserving orders, balances, outbox and engine cursors.
 Rebuild and roll the spot ledger voters together with every client of the spot
 ledger wire (`order-system` BFF, `perp`/`options`/`delivery` bridges,
 `ingestor`/spot router and `projector` workers); do not leave a v8 client
-talking to a v9 voter. The quickstart manifest declares wire **v9** / snapshot
-**v12** for both spot ledger shards.
+talking to a v9 voter. The quickstart manifest declared wire **v9** / snapshot
+**v12** for both spot ledger shards at that release; the current manifest declares
+wire **v10** / snapshot **v14** for the grid release above.
 
 ## 🗄️ PostgreSQL projection
 
 `ledger/migrations/0001_initial.sql` defines the #38a read model: `ledger_journal`,
 `ledger_entries`, `account_balances`, `holds`, `ledger_orders`, `order_intents`,
 `dispatch_outbox`, `projector_checkpoint`, downstream `outbox` and `reconciliation_breaks`.
-All amounts use exact `NUMERIC(39,18)` and decimal strings; u128 ids use `NUMERIC(39,0)`.
+`ledger/migrations/0002_history.sql` adds append-only `spot_order_history` and `spot_fills`
+tables for the BFF order/trade history routes (`PROJECTION_DATABASE_URL`). All amounts use exact
+`NUMERIC(39,18)` and decimal strings; u128 ids use `NUMERIC(39,0)`.
 
 The ledger state machine records one projection entry per applied sequence with its row delta
 (upserts and tombstones). A placement batch is all-or-nothing: if any sub-command is rejected,
 the rollback rewrites the entries emitted by that batch to carry the restored post-rollback row
 values, so the projector never writes phantom orders, holds or outbox rows. `projector` (built
 from this crate) tails `ProjectionFeed` after the checkpoint and writes the journal rows, all
-deltas and the new checkpoint in one transaction. Feed pages are entry- and byte-bounded
+deltas and the new checkpoint in one transaction, pipelining row writes in bounded 32-row groups.
+Feed pages are entry- and byte-bounded
 (32 MiB soft budget, one oversized entry still makes progress) so a legal page stays under the
 64 MiB ledger gRPC message limit. Transactions take a per-stream advisory lock and re-read the
 checkpoint, so retries, duplicate feed pages and concurrent replicas cannot project a committed
@@ -489,12 +513,15 @@ batch twice; journal idempotency is keyed by `(stream, ledger_seq, entry_no)` an
 payload for an already-journaled sequence is rejected without advancing the checkpoint.
 
 If a projector starts behind the ledger's bounded in-memory journal (or after a ledger restart),
-the feed returns a full snapshot and the projector replaces that stream's current-state tables
+it fetches the cached encoded snapshot through resumable 4 MiB chunks and replaces that stream's
+current-state tables
 (`account_balances`, `holds`, `ledger_orders`, `order_intents`, `dispatch_outbox`) in one
-transaction with the checkpoint. `ledger_journal` and `ledger_entries` remain the append-only
-record of entries the projector actually received; a snapshot resync does not backfill skipped
-sequences, so those tables can have a sequence gap up to the snapshot sequence until the #38b
-journal rebuild slice lands.
+transaction with the checkpoint. `spot_order_history` and `spot_fills` are history tables: a
+snapshot resync merges its retained orders without deleting historical rows, and retention
+tombstones delete only the current-state `ledger_orders` row. `ledger_journal` and `ledger_entries`
+remain the append-only record of entries the projector actually received; a snapshot resync does
+not backfill skipped sequences, so those tables (and pre-existing history) can have a gap up to
+the snapshot sequence until the #38b journal rebuild slice lands.
 
 `ledger/tests/projector_postgres.rs` exercises the schema and transaction path against a live
 PostgreSQL when `PROJECTOR_TEST_POSTGRES_URL` is set (no-op otherwise), including rollback
@@ -514,9 +541,10 @@ cargo run --bin projector -- \
   --stream quick-spot-ledger
 ```
 
-The quickstart overlay deploys a lab PostgreSQL and one projector per spot ledger shard
-(`deploy/quickstart/postgres.yaml`). Rebuild from the journal, lag/health metrics, engine/custody
-reconciliation, backup/restore and DB-failover drills remain TODO #38b–#38e/#39c.
+The quickstart overlay deploys a lab PostgreSQL and one projector per spot ledger shard plus per
+perp ledger shard (`deploy/quickstart/postgres.yaml`; perp uses its own `perp_*` tables and
+`perp-projector`). Rebuild from the journal, lag/health metrics, engine/custody reconciliation,
+backup/restore and DB-failover drills remain TODO #38b–#38e/#39c.
 
 ## 💾 Scaling and durable storage
 
@@ -559,9 +587,11 @@ recovery procedure (reset the cell if the log cannot be replayed within the memo
 
 Include cumulative unique fills in the snapshot budget. Pruning terminal orders
 keeps their fill deduplication records so replay cannot settle them twice.
-The snapshot builder clones the ledger once under the state lock, then moves
-that copy to a blocking task. Sorting the canonical records and encoding the
-snapshot require additional memory even when the live order count is flat.
+Snapshot capture takes a copy-on-write reference to the ledger under the state
+lock, then sorts and encodes it on a blocking task. An apply that overlaps an
+in-flight snapshot pays the copy-on-write expansion for the state it touches,
+so budget one additional state image; sorting and encoding require additional
+memory even when the live order count is flat.
 
 The node binary fsyncs the WAL on every append by default (`--wal-sync true`).
 `--wal-fsync-ms N` (rendered from `LedgerService.spec.walFsyncMs`) keeps the

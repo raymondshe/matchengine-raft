@@ -533,6 +533,11 @@ where
         meta: &SnapshotMetaOf<C>,
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
+        let snapshot_len = match &snapshot {
+            SnapshotData::Memory(data) => data.len(),
+            SnapshotData::Staged(staged) => usize::try_from(staged.len()).unwrap_or(usize::MAX),
+        };
+        ensure_snapshot_size(snapshot_len, self.max_snapshot_bytes)?;
         let dir = self.dir.clone();
         let write_meta = meta.clone();
         // Decode and validate on the blocking pool, before touching the durable copy.
@@ -617,6 +622,26 @@ pub(super) fn remove_stale_staging_files(dir: &Path) {
 
 pub(super) fn encode_content(content: &StateMachineData) -> io::Result<Vec<u8>> {
     postcard::to_allocvec(content).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Rejects a snapshot body larger than the configured transport bound.
+///
+/// The same limit is enforced by the builder, the sender and the receiver, so
+/// a leader never installs or purges logs for a snapshot its peers must
+/// discard.
+pub(super) fn ensure_snapshot_size(len: usize, max_bytes: usize) -> io::Result<()> {
+    if len > max_bytes {
+        tracing::error!(
+            snapshot_size = len,
+            max_snapshot_bytes = max_bytes,
+            "refusing snapshot larger than the configured size limit"
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot of {len} bytes exceeds limit of {max_bytes} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn decode_content(data: &[u8]) -> io::Result<StateMachineData> {

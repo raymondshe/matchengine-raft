@@ -647,6 +647,36 @@ pub enum LedgerCommand {
     },
     /// Operator/product fence for all grids on one target.
     PauseAllGrids { target: TargetId, fence: bool },
+    /// Replicated grid admission controls (#69c): concentration caps,
+    /// per-symbol/order-count budgets, traffic-class reservation and entry
+    /// kill switch. Appended after `PauseAllGrids` for postcard stability.
+    SetGridAdmissionPolicy {
+        enabled: bool,
+        max_grids_per_user: u32,
+        max_children_per_grid: u32,
+        max_active_grids: u32,
+        max_grids_per_symbol: u32,
+        max_same_fingerprint: u32,
+        max_trigger_bucket: u32,
+        max_tp_sl_bucket: u32,
+        price_bucket_ticks: u32,
+        max_grid_children_per_user: u32,
+        max_grid_children_per_symbol: u32,
+        reserved_risk_slots: u32,
+        entries_enabled: bool,
+    },
+    /// Observation decision with a bounded human/audit evidence string.
+    ApplyGridObservationWithEvidence {
+        user: UserId,
+        strategy_id: u64,
+        decision_id: u64,
+        epoch: u64,
+        revision: u64,
+        kind: u8,
+        price: Fixed,
+        source: u8,
+        evidence: String,
+    },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -696,6 +726,7 @@ pub enum LedgerErrorCode {
     GridInvalid,
     GridState,
     GridCrowding,
+    GridManagedOrder,
 }
 
 impl LedgerErrorCode {
@@ -733,6 +764,7 @@ impl LedgerErrorCode {
             Self::GridInvalid => "grid_invalid",
             Self::GridState => "grid_state",
             Self::GridCrowding => "grid_crowding",
+            Self::GridManagedOrder => "grid_managed_order",
         }
     }
 }
@@ -830,6 +862,8 @@ impl LedgerResponse {
                 | LedgerOutcome::TargetStatus { .. }
                 | LedgerOutcome::OutboxClaimed
                 | LedgerOutcome::Batch { .. }
+                | LedgerOutcome::Empty
+                | LedgerOutcome::Grid { .. }
         )
     }
 }
@@ -1005,6 +1039,18 @@ impl std::fmt::Display for LedgerCommand {
             Self::PauseAllGrids { target, fence } => {
                 write!(f, "pause_all_grids(target={target},fence={fence})")
             }
+            Self::SetGridAdmissionPolicy { enabled, .. } => {
+                write!(f, "set_grid_admission_policy(enabled={enabled})")
+            }
+            Self::ApplyGridObservationWithEvidence {
+                strategy_id,
+                decision_id,
+                epoch,
+                ..
+            } => write!(
+                f,
+                "grid_observation(strategy={strategy_id},decision={decision_id},epoch={epoch})"
+            ),
         }
     }
 }

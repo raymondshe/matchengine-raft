@@ -7,12 +7,15 @@ impl OrderBook {
     pub fn rebuild_derived_indexes(&mut self) {
         self.stop_index.clear();
         self.expiries.clear();
+        self.live_sequences.clear();
         let last = self.last_trade_price;
         for stop in self.stops.values() {
             self.stop_index.insert(stop, last);
+            self.live_sequences.insert(stop.sequence);
         }
         for order in self.bids.values().chain(self.asks.values()) {
             self.expiries.insert(order, false);
+            self.live_sequences.insert(order.sequence);
         }
         for stop in self.stops.values() {
             self.expiries.insert(stop, true);
@@ -21,6 +24,16 @@ impl OrderBook {
         for order in self.bids.values().chain(self.asks.values()) {
             self.pegs.insert(order);
         }
+        self.peg_references = None;
+        self.peg_references_stale = true;
+    }
+
+    /// Whether an order with this sequence is currently resting or parked.
+    ///
+    /// Backed by an incrementally maintained index, so idempotency cleanup can
+    /// test a submission's liveness without scanning the book.
+    pub(crate) fn has_live_sequence(&self, sequence: u64) -> bool {
+        self.live_sequences.contains(&sequence)
     }
 
     /// Enables the transient depth journal (a market-data tap was installed).
@@ -48,6 +61,17 @@ impl OrderBook {
             &self.stops,
         );
         self.pegs.assert_matches(&self.bids, &self.asks);
+        let expected_sequences: HashSet<u64> = self
+            .bids
+            .values()
+            .chain(self.asks.values())
+            .chain(self.stops.values())
+            .map(|order| order.sequence)
+            .collect();
+        assert_eq!(
+            self.live_sequences, expected_sequences,
+            "live sequence index diverged"
+        );
     }
 
     /// Whether any order could be evicted by the automatic GTD purge.

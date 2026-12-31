@@ -298,7 +298,7 @@ fn nats_manifests_run_a_three_pod_jetstream_cluster() {
 }
 
 #[test]
-fn quickstart_postgres_and_projectors_cover_both_spot_shards() {
+fn quickstart_postgres_and_projectors_cover_spot_and_perp_shards() {
     let docs = yaml_documents(include_str!("../deploy/quickstart/postgres.yaml"));
     assert!(
         docs.iter()
@@ -327,16 +327,38 @@ fn quickstart_postgres_and_projectors_cover_both_spot_shards() {
         policy["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]["matching.io/projector"],
         "true"
     );
-    for (name, ledger, stream) in [
+    assert_eq!(
+        policy["spec"]["ingress"][0]["from"][1]["podSelector"]["matchLabels"]["app.kubernetes.io/name"],
+        "match-order-system"
+    );
+    for (name, ledger, stream, label, command) in [
         (
             "quick-spot-ledger-projector",
             "quick-spot-ledger.match-quickstart.svc.cluster.local:7100",
             "quick-spot-ledger",
+            "match-ledger",
+            "/usr/local/bin/projector",
         ),
         (
             "quick-spot-ledger-1-projector",
             "quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110",
             "quick-spot-ledger-1",
+            "match-ledger",
+            "/usr/local/bin/projector",
+        ),
+        (
+            "quick-perp-ledger-projector",
+            "quick-perp-ledger.match-quickstart.svc.cluster.local:7200",
+            "quick-perp-ledger",
+            "match-perp-ledger",
+            "/usr/local/bin/perp-projector",
+        ),
+        (
+            "quick-perp-ledger-1-projector",
+            "quick-perp-ledger-1.match-quickstart.svc.cluster.local:7210",
+            "quick-perp-ledger-1",
+            "match-perp-ledger",
+            "/usr/local/bin/perp-projector",
         ),
     ] {
         let deployment = docs
@@ -345,13 +367,10 @@ fn quickstart_postgres_and_projectors_cover_both_spot_shards() {
             .unwrap_or_else(|| panic!("missing projector {name}"));
         let template = &deployment["spec"]["template"];
         let labels = &template["metadata"]["labels"];
-        assert_eq!(labels["app.kubernetes.io/name"], "match-ledger");
+        assert_eq!(labels["app.kubernetes.io/name"], label);
         assert_eq!(labels["matching.io/projector"], "true");
         assert_ne!(labels["app.kubernetes.io/instance"], "quick-spot-ledger");
-        assert_eq!(
-            template["spec"]["containers"][0]["command"][0],
-            "/usr/local/bin/projector"
-        );
+        assert_eq!(template["spec"]["containers"][0]["command"][0], command);
         let args = template["spec"]["containers"][0]["args"]
             .as_array()
             .unwrap()
@@ -374,14 +393,51 @@ fn quickstart_postgres_and_projectors_cover_both_spot_shards() {
             .ledger_services
             .get(name)
             .unwrap_or_else(|| panic!("missing spot ledger {name}"));
-        assert_eq!(service.spec.release.wire_version, 9, "{name}");
-        assert_eq!(service.spec.release.snapshot_version, 12, "{name}");
+        assert_eq!(service.spec.release.wire_version, 10, "{name}");
+        assert_eq!(service.spec.release.snapshot_version, 14, "{name}");
     }
     let kustomization = include_str!("../deploy/quickstart/kustomization.yaml");
     assert!(kustomization.contains("- postgres.yaml"));
     let script = include_str!("../../scripts/quickstart-orbstack.sh");
     assert!(script.contains("wait_rollout deployment quickstart-postgres"));
     assert!(script.contains("quick-spot-ledger-projector"));
+    assert!(script.contains("quick-perp-ledger-projector"));
+
+    // The quickstart BFF reads projected history from the secret URL and the
+    // perp ledger policy admits projector pods to the API port.
+    let system = catalog.order_systems.get("quick-orders").unwrap();
+    assert_eq!(
+        system.spec.projection_database_secret,
+        "quickstart-postgres"
+    );
+    let objects = render_order_system(&catalog, "quick-orders", None).unwrap();
+    let deployment = objects
+        .iter()
+        .find(|object| object["kind"] == "Deployment")
+        .expect("rendered quick-orders Deployment");
+    assert!(
+        deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|env| env["name"] == "PROJECTION_DATABASE_URL"
+                && env["valueFrom"]["secretKeyRef"]["name"] == "quickstart-postgres"
+                && env["valueFrom"]["secretKeyRef"]["key"] == "url")
+    );
+    let perp_objects = render_perp_ledger_service(&catalog, "quick-perp-ledger", None).unwrap();
+    let policy = perp_objects
+        .iter()
+        .find(|object| object["kind"] == "NetworkPolicy")
+        .expect("rendered perp ledger NetworkPolicy");
+    assert!(
+        policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"][0]["podSelector"]["matchLabels"]["matching.io/projector"] == "true"
+            })
+    );
 }
 
 #[test]
@@ -1622,6 +1678,129 @@ fn quickstart_spyi_market_price_source_is_wired() {
             "seed policy missing port {port}: {extra}"
         );
     }
+}
+
+#[test]
+fn quickstart_xau_market_price_source_is_wired() {
+    let catalog = catalog();
+    for service in ["quickstart-marketdata", "quickstart-marketdata-history"] {
+        let objects = render_market_data_service(&catalog, service, None).unwrap();
+        let config_map = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap"
+                    && object["metadata"]["name"] == format!("{service}-config")
+            })
+            .unwrap_or_else(|| panic!("{service} config map"));
+        let config: Value =
+            serde_json::from_str(config_map["data"]["marketdata.json"].as_str().unwrap()).unwrap();
+        let source = config["markSources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mark| mark["symbol"] == "xauusd")
+            .unwrap_or_else(|| panic!("{service} has no xauusd mark source: {config}"));
+        assert_eq!(source["instrument"], 26);
+        assert_eq!(
+            source["url"],
+            "http://quick-xau-index.match-quickstart.svc.cluster.local:24831"
+        );
+        assert_eq!(source["pollMs"], 1000);
+        assert!(source.get("natsSubject").is_none());
+
+        let deployment = objects
+            .iter()
+            .find(|object| object["kind"] == "Deployment" && object["metadata"]["name"] == service)
+            .expect("market-data deployment");
+        let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "--mark-url"
+                    && pair[1]
+                        == "xauusd:26:http://quick-xau-index.match-quickstart.svc.cluster.local:24831"
+            }),
+            "{service} missing XAU mark URL argument: {args:?}"
+        );
+    }
+
+    let docs = yaml_documents(include_str!("../deploy/quickstart/platform.yaml"));
+    let config_map = docs
+        .iter()
+        .find(|doc| doc["kind"] == "ConfigMap" && doc["metadata"]["name"] == "quick-xau-index")
+        .expect("quick-xau-index ConfigMap");
+    let feed = config_map["data"]["feed.py"].as_str().unwrap();
+    for marker in [
+        "api.gold-api.com/price/XAU",
+        "quote.cnbc.com",
+        "symbols=XAU=",
+        "/v1/mark/",
+        "healthy=false",
+        "subprocess.Popen",
+        "--fetch-worker",
+        "/healthz",
+        "XAU_FALLBACK_PRICE",
+    ] {
+        assert!(feed.contains(marker), "XAU feed missing {marker}");
+    }
+    assert!(
+        feed.contains("\"mark\": price") && feed.contains("\"index\": price"),
+        "the XAU mark source must emit the mark/index mark-source contract"
+    );
+    assert!(
+        !feed.contains("math.sin") && !feed.contains("random."),
+        "the XAU feed must not synthesize a price"
+    );
+
+    let deployment = docs
+        .iter()
+        .find(|doc| doc["kind"] == "Deployment" && doc["metadata"]["name"] == "quick-xau-index")
+        .expect("quick-xau-index Deployment");
+    let pod = &deployment["spec"]["template"]["spec"];
+    let container = &pod["containers"][0];
+    assert_eq!(container["image"], "python:3.12-alpine");
+    assert_eq!(container["ports"][0]["containerPort"], 24831);
+    assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/ready");
+    assert_eq!(container["livenessProbe"]["httpGet"]["path"], "/healthz");
+    assert!(
+        container["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|env| env["name"] == "XAU_FALLBACK_PRICE" && env["value"] == "3565"),
+        "{container}"
+    );
+    assert!(
+        pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|volume| volume["configMap"]["name"] == "quick-xau-index")
+    );
+
+    let service = docs
+        .iter()
+        .find(|doc| doc["kind"] == "Service" && doc["metadata"]["name"] == "quick-xau-index")
+        .expect("quick-xau-index Service");
+    assert_eq!(service["spec"]["ports"][0]["port"], 24831);
+    assert_eq!(
+        service["spec"]["selector"]["app.kubernetes.io/name"],
+        "match-xau-index"
+    );
+
+    let script = include_str!("../../scripts/quickstart-orbstack.sh");
+    assert!(
+        script.contains("quick-xau-index"),
+        "quickstart rollout must wait for the XAU mark source"
+    );
+    let policies = include_str!("../deploy/quickstart/network-policies.yaml");
+    assert!(policies.contains("name: quickstart-marketdata-xau-mark"));
+    assert!(policies.contains("app.kubernetes.io/name: match-xau-index"));
+    assert!(policies.contains("port: 24831"));
 }
 
 #[test]

@@ -188,11 +188,15 @@ limit. `projector` writes each page plus its checkpoint in a PostgreSQL transact
 per-stream advisory lock, re-reads the checkpoint to skip duplicates, rejects conflicting replay
 payloads by payload hash, and replaces the stream's current-state tables from a full snapshot when
 a checkpoint falls behind the ledger's bounded journal (journal/entry history deliberately stays
-append-only with a possible gap up to the snapshot sequence until #38b rebuild). The quickstart
-overlay runs one lab PostgreSQL and one projector per spot shard. Phase 1 uses a separate
-projector worker per cell (no ledger state write-back); lag/health metrics, journal rebuild,
-reconciliation and DB failover remain #38b–#38e/#39c. The ledger's read surface remains
-authoritative in-state until those slices land.
+append-only with a possible gap up to the snapshot sequence until #38b rebuild). Migration
+`0002_history.sql` adds append-only `spot_order_history` and `spot_fills`; the projector captures
+per-sequence order-history and fill-leg deltas (including order retention before deletion) so the
+BFF `/api/v3/allOrders` and `/api/v3/myTrades` read PostgreSQL when `PROJECTION_DATABASE_URL` is
+configured (the retained ledger/engine windows remain the fallback). The perp ledger mirrors this
+with its own `perp_projector` and `perp_*` tables for `/fapi/v1/{allOrders,userTrades,income}`.
+The quickstart overlay runs one lab PostgreSQL and one projector per spot and perp shard. Phase 1
+uses a separate projector worker per cell (no ledger state write-back); lag/health metrics,
+journal rebuild/backfill, reconciliation and DB failover remain #38b–#38e/#39c.
 
 ## 7. Configuration and deployment decisions (current flags in `ledger/README.md`)
 

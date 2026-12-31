@@ -919,3 +919,24 @@ async fn backup_and_restore_preserve_the_perp_state_digest() {
     let _ = std::fs::remove_dir_all(&bundle);
     let _ = std::fs::remove_dir_all(&restored_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_feed_rpc_tails_entries_and_returns_snapshot_ahead() {
+    let harness = open().await;
+    let client =
+        PerpLedgerClient::connect_lazy_uri(&format!("http://{}", harness.api.addr)).unwrap();
+    let response = client.submit(&PerpCommand::Noop).await.unwrap();
+    assert_eq!(response.seq, 1);
+    let page = client.projection_feed(0, 10).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].seq, 1);
+    assert!(page.snapshot.is_none());
+    let up_to_date = client.projection_feed(1, 10).await.unwrap();
+    assert!(up_to_date.is_up_to_date());
+    let ahead = client.projection_feed(99, 10).await.unwrap();
+    assert_eq!(ahead.snapshot.as_ref().unwrap().seq, 1);
+    harness.api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    drop(harness.state_machine);
+    let _ = std::fs::remove_dir_all(&harness.dir);
+}

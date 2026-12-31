@@ -7,6 +7,7 @@ use matchengine_raft::DEFAULT_SNAPSHOT_INTERVAL;
 use matchengine_raft::StorageConfig;
 use matchengine_raft::build_match_engine_node;
 use matchengine_raft::market_data::MarketDataConfig;
+use matchengine_raft::network::MAX_SNAPSHOT_BYTES;
 use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_EVENT_WAITS;
 use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_WRITE_ORDERS;
 use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_WRITES;
@@ -106,6 +107,17 @@ pub struct Opt {
         default_value_t = matchengine_raft::store::config::DEFAULT_MAX_WAL_APPEND_BYTES
     )]
     pub max_wal_append_bytes: usize,
+
+    /// Maximum encoded bytes in one snapshot body.
+    ///
+    /// Enforced by the snapshot builder, the gRPC sender and the gRPC receiver.
+    /// Use the same value on every voter.
+    #[clap(
+        long,
+        env = "MATCHENGINE_MAX_SNAPSHOT_BYTES",
+        default_value_t = MAX_SNAPSHOT_BYTES
+    )]
+    pub max_snapshot_bytes: usize,
 
     /// Periodic snapshot interval in milliseconds (0 disables the timer).
     ///
@@ -251,6 +263,7 @@ async fn main() -> std::io::Result<()> {
         .with_snapshot_interval(Duration::from_millis(options.snapshot_interval_ms))
         .with_wal_fsync(wal_fsync)
         .with_max_wal_append_bytes(options.max_wal_append_bytes)
+        .with_max_snapshot_bytes(options.max_snapshot_bytes)
         .with_min_voters(min_voters)
         .with_read_policy(options.read_policy)
         .with_max_inflight_writes(options.max_inflight_writes)

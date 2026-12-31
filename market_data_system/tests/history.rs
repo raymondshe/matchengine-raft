@@ -2672,6 +2672,69 @@ async fn native_ranges_align_to_windows_and_honour_include_open() {
 }
 
 #[tokio::test]
+async fn native_seconds_ranges_are_bounded_to_the_requested_page() {
+    let base = 1_735_689_600_000;
+    let mut rows = Vec::new();
+    for offset in 0..30u64 {
+        let mut row = BarRow::new((base + offset) * 1_000);
+        row.apply_trade(&history_trade(offset + 1, base + offset, "1", "1"));
+        row.seq = offset + 1;
+        row.sealed = true;
+        rows.push((SEC_MS, row));
+    }
+    let mock = MockHistory::start(&rows).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 30_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 30,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = ready_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    let before = mock.snapshot().statements.len();
+    let range = format!(
+        "/bars?symbol=eurusd&interval=1s&startTime={base}&endTime={}&limit=5",
+        base + 29_000
+    );
+    let response = get_response(&addr, &range).await.unwrap();
+    assert_eq!(200, response.status);
+    let body = response.body.as_array().unwrap();
+    assert_eq!(5, body.len());
+    assert_eq!(base * 1_000, body[0]["t_us"]);
+    assert_eq!((base + 4_000) * 1_000, body[4]["t_us"]);
+
+    // The wide seconds range must not reach storage as a scan of every
+    // retained row: the page-width end bound and SQL LIMIT are both present.
+    let statements = mock.snapshot().statements;
+    let bounded = statements[before..]
+        .iter()
+        .find(|statement| {
+            statement.starts_with("SELECT ts, CAST(open AS VARCHAR)")
+                && statement.contains("FROM bars_1s_eurusd WHERE ts >= ")
+                && statement.contains("ORDER BY ts LIMIT ")
+        })
+        .expect("bounded native bar page query");
+    let page_end = (base + 5_000) * 1_000;
+    assert!(
+        bounded.contains(&format!("ts >= {} AND ts < {page_end}", base * 1_000)),
+        "{bounded}"
+    );
+    assert!(bounded.ends_with("ORDER BY ts LIMIT 5"), "{bounded}");
+    assert!(
+        !bounded.contains(&format!("ts < {}", (base + 30_000) * 1_000)),
+        "{bounded}"
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn read_only_status_reports_durable_open_gaps() {
     let base = 1_735_689_600_000;
     let mut row = BarRow::new(base * 1_000);

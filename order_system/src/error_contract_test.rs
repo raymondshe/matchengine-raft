@@ -63,6 +63,8 @@ fn target(id: &str, product: Product, engine: &str) -> TargetSpec {
         quote_decimals: None,
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        projection_stream: None,
+        perp_projection_stream: None,
         market_hours: None,
     }
 }

@@ -73,6 +73,7 @@ COPY ledger/benches ./ledger/benches
 
 COPY perp_ledger/Cargo.toml perp_ledger/Cargo.lock perp_ledger/build.rs ./perp_ledger/
 COPY perp_ledger/proto ./perp_ledger/proto
+COPY perp_ledger/migrations ./perp_ledger/migrations
 COPY perp_ledger/src ./perp_ledger/src
 COPY perp_ledger/benches ./perp_ledger/benches
 
@@ -137,15 +138,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     if want ledger; then \
       cargo build --release --locked --manifest-path ledger/Cargo.toml \
         --bin ledger --bin ingestor --bin dispatcher --bin ledger-cli --bin ledger-probe \
-        --bin projector; \
-      add_bins ledger ingestor dispatcher ledger-cli ledger-probe projector; \
+        --bin projector --bin grid-observer; \
+      add_bins ledger ingestor dispatcher ledger-cli ledger-probe projector grid-observer; \
     fi; \
     if want perp_ledger; then \
       cargo build --release --locked --manifest-path perp_ledger/Cargo.toml \
         --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor --bin perp-bridge \
-        --bin perp-cli --bin perp-mark --bin perp-funding --bin perp-liquidator; \
+        --bin perp-cli --bin perp-mark --bin perp-funding --bin perp-liquidator \
+        --bin perp-projector; \
       add_bins perp-ledger perp-dispatcher perp-ingestor perp-bridge \
-        perp-cli perp-mark perp-funding perp-liquidator; \
+        perp-cli perp-mark perp-funding perp-liquidator perp-projector; \
     fi; \
     if want options_ledger; then \
       cargo build --release --locked --manifest-path options_ledger/Cargo.toml \
@@ -279,6 +281,7 @@ COPY --from=rust_builder /out/dispatcher /usr/local/bin/dispatcher
 COPY --from=rust_builder /out/ledger-cli /usr/local/bin/ledger-cli
 COPY --from=rust_builder /out/ledger-probe /usr/local/bin/ledger-probe
 COPY --from=rust_builder /out/projector /usr/local/bin/projector
+COPY --from=rust_builder /out/grid-observer /usr/local/bin/grid-observer
 COPY --from=rust_builder /out/raft-backup /usr/local/bin/raft-backup
 ENV HOME=/tmp
 USER 10001:10001
@@ -296,6 +299,7 @@ COPY --from=rust_builder /out/perp-cli /usr/local/bin/perp-cli
 COPY --from=rust_builder /out/perp-mark /usr/local/bin/perp-mark
 COPY --from=rust_builder /out/perp-funding /usr/local/bin/perp-funding
 COPY --from=rust_builder /out/perp-liquidator /usr/local/bin/perp-liquidator
+COPY --from=rust_builder /out/perp-projector /usr/local/bin/perp-projector
 COPY --from=rust_builder /out/raft-backup /usr/local/bin/raft-backup
 ENV HOME=/tmp
 USER 10001:10001

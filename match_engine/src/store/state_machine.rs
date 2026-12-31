@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,6 +53,7 @@ use crate::match_result::MatchEvent;
 use crate::match_result::MatchEventKind;
 use crate::match_result::MatchResultSink;
 use crate::match_result::NoopSink;
+use crate::network::MAX_SNAPSHOT_BYTES;
 use crate::order_book::Fixed;
 use crate::order_book::MatchResult;
 use crate::order_book::Order;
@@ -70,6 +72,7 @@ mod apply;
 use self::apply::blocking;
 use self::apply::decode_content;
 use self::apply::encode_content;
+use self::apply::ensure_snapshot_size;
 pub use self::apply::read_snapshot_bytes;
 pub use self::apply::read_snapshot_file;
 use self::apply::remove_stale_staging_files;
@@ -242,6 +245,17 @@ pub const DEFAULT_MAX_EVENTS: usize = 262_144;
 /// while the event window is feed-only. Keeping it fixed avoids making state
 /// transitions depend on a node-local CLI flag.
 pub const MAX_SUBMISSIONS: usize = 262_144;
+
+/// Number of submission records one lazy cleanup pass examines.
+///
+/// Cleanup runs after a new idempotent placement only when the queue is
+/// meaningfully over budget. It walks at most this many records, so a queue
+/// held above budget by live orders and retained events costs bounded work per
+/// placement instead of rescanning the whole queue every time.
+pub const SUBMISSION_TRIM_BATCH: usize = 64;
+
+/// Ordered key for one submission record: `(log_index, order_sequence)`.
+type SubmissionKey = (u64, u64);
 
 /// Snapshot representation of [`MatchEvent`].
 ///
@@ -429,8 +443,18 @@ pub struct StateMachineStoreInner<C: RaftTypeConfig> {
     /// Client-order-id dedupe lookup.
     submissions: BTreeMap<Arc<str>, Arc<SubmissionRecord>>,
 
-    /// Submission lookup order, used to evict the oldest ids first.
-    submission_order: VecDeque<Arc<SubmissionRecord>>,
+    /// Submission lookup order, used to evict the oldest ids first. Keyed by
+    /// the original entry so a bounded cleanup pass can resume where it left
+    /// off without rescanning records that are still pinned.
+    submission_order: BTreeMap<SubmissionKey, Arc<SubmissionRecord>>,
+
+    /// Next record a lazy submission cleanup pass should examine.
+    submission_scan_cursor: Option<SubmissionKey>,
+
+    /// Number of submission records examined by cleanup; test-only so a
+    /// regression test can assert per-placement work stays bounded.
+    #[cfg(test)]
+    submission_trim_examined: u64,
 
     /// Client-order-id records evicted from the map.
     submissions_evicted: u64,
@@ -459,7 +483,10 @@ impl<C: RaftTypeConfig> Default for StateMachineStoreInner<C> {
             events: VecDeque::new(),
             events_evicted: 0,
             submissions: BTreeMap::new(),
-            submission_order: VecDeque::new(),
+            submission_order: BTreeMap::new(),
+            submission_scan_cursor: None,
+            #[cfg(test)]
+            submission_trim_examined: 0,
             submissions_evicted: 0,
             max_events: DEFAULT_MAX_EVENTS,
             max_submissions: MAX_SUBMISSIONS,
@@ -504,15 +531,17 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
         self.events_evicted = content.events_evicted;
         self.submissions.clear();
         self.submission_order.clear();
+        self.submission_scan_cursor = None;
         for record in content.submissions {
             let record = Arc::new(record);
+            let key = (record.log_index, record.order_sequence);
             self.submissions
                 .insert(Arc::clone(&record.client_order_id), Arc::clone(&record));
-            self.submission_order.push_back(record);
+            self.submission_order.insert(key, record);
         }
         self.submissions_evicted = content.submissions_evicted;
         self.trim_events();
-        self.trim_submissions();
+        self.trim_submissions_all();
         Ok(())
     }
 
@@ -570,10 +599,17 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
             first_ordinal: Some(first_ordinal),
         });
         self.submissions.insert(key, Arc::clone(&record));
-        self.submission_order.push_back(record);
+        self.submission_order
+            .insert((log_index, order_sequence), record);
         self.trim_submissions();
     }
 
+    /// Bounded lazy cleanup after a new idempotent placement.
+    ///
+    /// Records for live orders and records whose entry is still in the retained
+    /// event window cannot be evicted. The scan resumes at a cursor and visits
+    /// at most [`SUBMISSION_TRIM_BATCH`] records per call, so a queue held over
+    /// budget by pinned records never turns every placement into a full scan.
     fn trim_submissions(&mut self) {
         // A record for an order that is still in the book or parked stops is
         // the only durable link between the client idempotency key and the
@@ -585,26 +621,71 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
         if self.submission_order.len() <= self.max_submissions.saturating_add(slack) {
             return;
         }
-        let live: std::collections::HashSet<u64> = self
-            .orderbook
-            .bids
-            .values()
-            .chain(self.orderbook.asks.values())
-            .chain(self.orderbook.stops.values())
-            .map(|order| order.sequence)
-            .collect();
-        // Keep terminal records while their entry is still in the retained
-        // event window: that is exactly the window in which a recovery worker
-        // can still replay the terminal event into the ledger.
-        let oldest_event_log = self.events.front().map(|event| event.event_id.log_index);
+        self.trim_submissions_batch(SUBMISSION_TRIM_BATCH);
+    }
+
+    /// Runs lazy cleanup passes until no record can be evicted.
+    ///
+    /// Used on startup, snapshot install and an explicit retention change,
+    /// where the caller is outside the per-placement hot path.
+    fn trim_submissions_all(&mut self) {
+        let slack = self.max_submissions / 8;
+        if self.submission_order.len() <= self.max_submissions.saturating_add(slack) {
+            return;
+        }
+        // One extra pass covers a cursor that started in the middle of the
+        // queue; newly inserted records only appear at the end.
+        let passes = self.submission_order.len().div_ceil(SUBMISSION_TRIM_BATCH) + 1;
+        for _ in 0..passes {
+            if self.submission_order.len() <= self.max_submissions {
+                break;
+            }
+            if self.trim_submissions_batch(SUBMISSION_TRIM_BATCH) == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Examines at most `limit` submission records starting at the cursor.
+    fn trim_submissions_batch(&mut self, limit: usize) -> usize {
         let mut drop_dead = self
             .submission_order
             .len()
             .saturating_sub(self.max_submissions);
-        let mut retained = VecDeque::with_capacity(self.submission_order.len());
-        while let Some(old) = self.submission_order.pop_front() {
+        if drop_dead == 0 || limit == 0 {
+            return 0;
+        }
+        // Keep terminal records while their entry is still in the retained
+        // event window: that is exactly the window in which a recovery worker
+        // can still replay the terminal event into the ledger.
+        let oldest_event_log = self.events.front().map(|event| event.event_id.log_index);
+        let cursor = self.submission_scan_cursor.unwrap_or((0, 0));
+        let candidates: Vec<SubmissionKey> = self
+            .submission_order
+            .range(cursor..)
+            .chain(self.submission_order.range(..cursor))
+            .take(limit)
+            .map(|(key, _)| *key)
+            .collect();
+        if candidates.is_empty() {
+            self.submission_scan_cursor = None;
+            return 0;
+        }
+
+        let mut examined = 0;
+        let mut last_processed = None;
+        for key in candidates {
+            #[cfg(test)]
+            {
+                self.submission_trim_examined = self.submission_trim_examined.saturating_add(1);
+            }
+            examined += 1;
+            let Some(old) = self.submission_order.get(&key).cloned() else {
+                last_processed = Some(key);
+                continue;
+            };
             let event_retained = oldest_event_log.is_some_and(|oldest| old.log_index >= oldest);
-            if drop_dead > 0 && !event_retained && !live.contains(&old.order_sequence) {
+            if !event_retained && !self.orderbook.has_live_sequence(old.order_sequence) {
                 let still_current =
                     self.submissions
                         .get(&old.client_order_id)
@@ -615,13 +696,23 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
                 if still_current {
                     self.submissions.remove(&old.client_order_id);
                 }
+                self.submission_order.remove(&key);
                 self.submissions_evicted += 1;
                 drop_dead -= 1;
-            } else {
-                retained.push_back(old);
+            }
+            last_processed = Some(key);
+            if drop_dead == 0 {
+                break;
             }
         }
-        self.submission_order = retained;
+
+        self.submission_scan_cursor = last_processed.and_then(|last| {
+            self.submission_order
+                .range((Bound::Excluded(last), Bound::Unbounded))
+                .next()
+                .map(|(key, _)| *key)
+        });
+        examined
     }
 
     /// Events retained for the entry that produced `record`, capped at the
@@ -842,7 +933,7 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
             events_evicted: self.events_evicted,
             submissions: self
                 .submission_order
-                .iter()
+                .values()
                 .map(|record| record.as_ref().clone())
                 .collect(),
             submissions_evicted: self.submissions_evicted,
@@ -880,6 +971,11 @@ pub struct StateMachineStore<C: RaftTypeConfig> {
     symbol_id_mirror: Arc<AtomicU32>,
     /// Optional per-hop latency histograms for apply attribution.
     latency: Option<Arc<LatencyMetrics>>,
+
+    /// Maximum encoded snapshot body this node builds, sends or installs.
+    /// Mirrors the gRPC snapshot transport cap so a leader never creates a
+    /// snapshot its followers would reject.
+    max_snapshot_bytes: usize,
 }
 
 /// Metadata captured under the state-machine lock for one market-data frame.
@@ -994,6 +1090,7 @@ impl<C: RaftTypeConfig> Clone for StateMachineStore<C> {
             events_changed: self.events_changed.clone(),
             symbol_id_mirror: self.symbol_id_mirror.clone(),
             latency: self.latency.clone(),
+            max_snapshot_bytes: self.max_snapshot_bytes,
         }
     }
 }
@@ -1093,6 +1190,7 @@ impl<C: RaftTypeConfig> StateMachineStore<C> {
             events_changed,
             symbol_id_mirror,
             latency: None,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
         })
     }
 
@@ -1109,7 +1207,7 @@ impl<C: RaftTypeConfig> StateMachineStore<C> {
         {
             let mut inner = store.inner.lock().await;
             inner.max_submissions = max_submissions;
-            inner.trim_submissions();
+            inner.trim_submissions_all();
         }
         Ok(store)
     }
@@ -1122,6 +1220,13 @@ impl<C: RaftTypeConfig> StateMachineStore<C> {
     /// Attaches per-hop latency histograms to this state machine and its clones.
     pub fn with_latency(mut self, latency: Arc<LatencyMetrics>) -> Self {
         self.latency = Some(latency);
+        self
+    }
+
+    /// Sets the maximum encoded snapshot size this store will build, ship or
+    /// install. Defaults to the gRPC snapshot transport bound.
+    pub fn with_max_snapshot_bytes(mut self, max_snapshot_bytes: usize) -> Self {
+        self.max_snapshot_bytes = max_snapshot_bytes;
         self
     }
 
@@ -1375,8 +1480,10 @@ where
         };
         let dir = self.dir.clone();
         let write_meta = meta.clone();
+        let max_snapshot_bytes = self.max_snapshot_bytes;
         blocking(move || {
             let data = encode_content(&content)?;
+            ensure_snapshot_size(data.len(), max_snapshot_bytes)?;
             write_snapshot_file::<C>(&dir, &write_meta, &data)
         })
         .await?;
@@ -1407,8 +1514,10 @@ where
         };
         let dir = self.dir.clone();
         let write_meta = meta.clone();
+        let max_snapshot_bytes = self.max_snapshot_bytes;
         let data = blocking(move || {
             let data = encode_content(&content)?;
+            ensure_snapshot_size(data.len(), max_snapshot_bytes)?;
             write_snapshot_file::<C>(&dir, &write_meta, &data)?;
             Ok::<_, io::Error>(Arc::<[u8]>::from(data))
         })

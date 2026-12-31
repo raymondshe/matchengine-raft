@@ -21,6 +21,7 @@ use futures::StreamExt;
 use matchengine_ledger_kit::grpc_client::GrpcClientProfile;
 use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::api::EventsStatus;
+use matchengine_raft::network::api::OrderPage;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
 use matchengine_raft::network::grpc::app::decode_engine_write_result;
@@ -51,6 +52,7 @@ use crate::types::OrderView;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
+use crate::types::PendingAmend;
 use crate::types::engine_amend_key;
 use crate::types::engine_cancel_key;
 
@@ -58,6 +60,11 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_LEASE_MS: u64 = 30_000;
 const RETENTION_REMARK: Duration = Duration::from_secs(30);
 const WORKER_LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// Owner-indexed amend recovery walks bounded pages instead of fetching the
+/// complete book. A complete walk is required before a unique match is
+/// trusted; after this many pages the dispatcher waits for a later pass.
+const AMEND_LOOKUP_PAGE: usize = 200;
+const AMEND_LOOKUP_MAX_PAGES: usize = 16;
 const WORKER_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// Matches the engine's `MatchEngineRequest::Batch` edge cap.
 const MAX_ENGINE_BATCH: usize = 128;
@@ -436,11 +443,42 @@ impl TargetClient {
             DispatchError::Unknown(format!("decode engine order {sequence}: {error}"))
         })
     }
+}
 
-    async fn engine_orders(&mut self, key: &str) -> Result<Vec<Order>, DispatchError> {
-        let value = self.read_linearizable_value(key).await?;
+/// Engine owner-indexed page reads used by amend recovery. The trait lets the
+/// pagination and uniqueness rules be tested without a live engine.
+trait OwnerOrderPages {
+    async fn owner_order_page(
+        &mut self,
+        owner: u64,
+        before: u64,
+        limit: usize,
+        stops: bool,
+    ) -> Result<OrderPage, DispatchError>;
+}
+
+impl OwnerOrderPages for TargetClient {
+    async fn owner_order_page(
+        &mut self,
+        owner: u64,
+        before: u64,
+        limit: usize,
+        stops: bool,
+    ) -> Result<OrderPage, DispatchError> {
+        let prefix = if stops {
+            "orderbook_stops_by_owner"
+        } else {
+            "orderbook_orders_by_owner"
+        };
+        let key = format!("{prefix}:{owner}:{before}:{limit}");
+        let value = self.read_linearizable_value(&key).await?;
         if value.is_empty() || value == "null" {
-            return Ok(Vec::new());
+            return Ok(OrderPage {
+                orders: Vec::new(),
+                next_before: None,
+                has_more: false,
+                total: 0,
+            });
         }
         serde_json::from_str(&value)
             .map_err(|error| DispatchError::Unknown(format!("decode engine {key}: {error}")))
@@ -511,9 +549,48 @@ enum AmendReconcileOutcome {
     Rejected,
 }
 
+/// Walks one owner-indexed engine order set page by page and records matches
+/// for `predicate`. Returns whether the walk reached the end of the set. A
+/// unique match is only trusted after a complete walk; once a second match is
+/// seen the answer is ambiguous and the walk stops early.
+async fn scan_owner_pages<P: OwnerOrderPages>(
+    source: &mut P,
+    owner: u64,
+    stops: bool,
+    predicate: &impl Fn(&Order) -> bool,
+    matches: &mut Vec<Order>,
+) -> Result<bool, DispatchError> {
+    let mut before = u64::MAX;
+    for _ in 0..AMEND_LOOKUP_MAX_PAGES {
+        let page = source
+            .owner_order_page(owner, before, AMEND_LOOKUP_PAGE, stops)
+            .await?;
+        for order in page.orders {
+            if predicate(&order) {
+                matches.push(order);
+                if matches.len() > 1 {
+                    return Ok(false);
+                }
+            }
+        }
+        if !page.has_more {
+            return Ok(true);
+        }
+        match page.next_before {
+            Some(next) if next < before => before = next,
+            _ => return Ok(false),
+        }
+    }
+    // The bounded walk did not reach the end of the owner's order set. The
+    // caller waits for a later reconciliation pass rather than guessing from
+    // a prefix that could contain a duplicate.
+    Ok(false)
+}
+
 /// Finds the live engine order for an intent. The bound sequence is checked
-/// first; when an amend moved the order to a fresh sequence, the book is
-/// scanned for the owner/side and either the old or the pending terms.
+/// first; when an amend moved the order to a fresh sequence, bounded
+/// owner-indexed book/stop pages are searched for the owner/side and either
+/// the old or the pending terms.
 async fn locate_live_order(
     target: &mut TargetClient,
     intent: &OrderIntent,
@@ -526,25 +603,33 @@ async fn locate_live_order(
     let Some(pending) = intent.pending_amend else {
         return Ok(None);
     };
-    let mut orders = target.engine_orders("orderbook_orders").await?;
-    orders.extend(target.engine_orders("orderbook_stops").await?);
-    let owner = intent.engine_order.owner_id;
-    let side = intent.engine_order.side;
-    let old_price = intent.price;
-    let old_open = intent.open_volume();
-    let mut matches: Vec<Order> = orders
-        .into_iter()
-        .filter(|order| {
-            order.owner_id == owner
-                && order.side == side
-                && ((order.price == pending.new_price && order.open_volume() == pending.new_volume)
-                    || (order.price == old_price && order.open_volume() == old_open))
-        })
-        .collect();
+    let Some(owner) = intent.engine_order.owner_id else {
+        return Ok(None);
+    };
+    let predicate = |order: &Order| amend_order_matches(intent, &pending, order);
+    let mut matches = Vec::new();
+    if !scan_owner_pages(target, owner, false, &predicate, &mut matches).await? {
+        return Ok(None);
+    }
+    if !scan_owner_pages(target, owner, true, &predicate, &mut matches).await? {
+        return Ok(None);
+    }
     if matches.len() == 1 {
         return Ok(matches.pop());
     }
     Ok(None)
+}
+
+/// Whether a live engine order can be the intent's amended order: same owner
+/// and side, showing either the pending terms or the pre-amend terms.
+fn amend_order_matches(intent: &OrderIntent, pending: &PendingAmend, order: &Order) -> bool {
+    let Some(owner) = intent.engine_order.owner_id else {
+        return false;
+    };
+    order.owner_id == Some(owner)
+        && order.side == intent.engine_order.side
+        && ((order.price == pending.new_price && order.open_volume() == pending.new_volume)
+            || (order.price == intent.price && order.open_volume() == intent.open_volume()))
 }
 
 pub struct Dispatcher {
@@ -2275,5 +2360,239 @@ mod tests {
         // A price change re-inserts the order under a new sequence.
         let moved = result_with(vec![amended_event(10, 11)], 11);
         assert_eq!(Some(11), amended_sequence(&moved.response, 10));
+    }
+
+    fn owner_order(sequence: u64, owner: u64, price: i128, volume: i128) -> Order {
+        let mut order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(price),
+            Fixed::from_units(volume),
+            0,
+        );
+        order.sequence = sequence;
+        order.owner_id = Some(owner);
+        order
+    }
+
+    fn owner_page(orders: Vec<Order>, has_more: bool, next_before: Option<u64>) -> OrderPage {
+        OrderPage {
+            total: orders.len() as u64,
+            orders,
+            has_more,
+            next_before,
+        }
+    }
+
+    fn pending_amend_intent() -> OrderIntent {
+        let mut engine_order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(2),
+            0,
+        );
+        engine_order.sequence = 10;
+        engine_order.owner_id = Some(7);
+        OrderIntent {
+            id: 42,
+            client_key: 41,
+            user: 7,
+            target: 1,
+            side: crate::types::OrderSide::Buy,
+            base_asset: 11,
+            quote_asset: 12,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            filled_volume: Fixed::ZERO,
+            placement_price: Fixed::from_units(100),
+            placement_volume: Fixed::from_units(2),
+            placement_hold_amount: Fixed::ZERO,
+            hold_id: 43,
+            hold_asset: 12,
+            hold_amount: Fixed::ZERO,
+            state: OrderState::Open,
+            cancel_pending: false,
+            engine_id: Some(1),
+            engine_sequence: Some(10),
+            pending_amend: Some(PendingAmend {
+                new_price: Fixed::from_units(101),
+                new_volume: Fixed::from_units(1),
+                target_hold: Fixed::ZERO,
+                previous_price: Fixed::from_units(100),
+                previous_volume: Fixed::from_units(2),
+                previous_hold: Fixed::ZERO,
+                delta_hold: Fixed::ZERO,
+                release_pending: Fixed::ZERO,
+            }),
+            engine_order,
+            created_seq: 1,
+            updated_seq: 2,
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeOwnerPages {
+        book: std::collections::VecDeque<OrderPage>,
+        stops: std::collections::VecDeque<OrderPage>,
+        requests: Vec<(bool, u64, u64, usize)>,
+    }
+
+    impl OwnerOrderPages for FakeOwnerPages {
+        async fn owner_order_page(
+            &mut self,
+            owner: u64,
+            before: u64,
+            limit: usize,
+            stops: bool,
+        ) -> Result<OrderPage, DispatchError> {
+            self.requests.push((stops, owner, before, limit));
+            let page = if stops {
+                self.stops.pop_front()
+            } else {
+                self.book.pop_front()
+            };
+            Ok(page.unwrap_or_else(|| owner_page(Vec::new(), false, None)))
+        }
+    }
+
+    #[test]
+    fn amend_match_accepts_old_or_pending_terms_only_for_the_owner() {
+        let intent = pending_amend_intent();
+        let pending = intent.pending_amend.unwrap();
+        assert!(amend_order_matches(
+            &intent,
+            &pending,
+            &owner_order(10, 7, 100, 2)
+        ));
+        assert!(amend_order_matches(
+            &intent,
+            &pending,
+            &owner_order(11, 7, 101, 1)
+        ));
+        // Other owners, sides and terms are not candidates.
+        assert!(!amend_order_matches(
+            &intent,
+            &pending,
+            &owner_order(12, 8, 101, 1)
+        ));
+        let mut opposite = owner_order(13, 7, 101, 1);
+        opposite.side = OrderSide::Sell;
+        assert!(!amend_order_matches(&intent, &pending, &opposite));
+        assert!(!amend_order_matches(
+            &intent,
+            &pending,
+            &owner_order(14, 7, 105, 1)
+        ));
+        let mut ownerless = pending_amend_intent();
+        ownerless.engine_order.owner_id = None;
+        let mut no_owner_order = owner_order(15, 7, 100, 2);
+        no_owner_order.owner_id = None;
+        assert!(!amend_order_matches(&ownerless, &pending, &no_owner_order));
+    }
+
+    #[tokio::test]
+    async fn owner_page_scan_walks_pages_and_owner_stops_to_a_unique_match() {
+        let intent = pending_amend_intent();
+        let pending = intent.pending_amend.unwrap();
+        let predicate = |order: &Order| amend_order_matches(&intent, &pending, order);
+        let mut fake = FakeOwnerPages {
+            book: vec![
+                owner_page(
+                    vec![owner_order(9, 7, 105, 2), owner_order(8, 7, 104, 1)],
+                    true,
+                    Some(8),
+                ),
+                owner_page(vec![owner_order(4, 7, 106, 1)], false, Some(4)),
+            ]
+            .into(),
+            stops: vec![owner_page(vec![owner_order(3, 7, 101, 1)], false, Some(3))].into(),
+            ..FakeOwnerPages::default()
+        };
+        let mut matches = Vec::new();
+        assert!(
+            scan_owner_pages(&mut fake, 7, false, &predicate, &mut matches)
+                .await
+                .unwrap()
+        );
+        assert!(matches.is_empty());
+        // The unique candidate lives in the parked-stop owner pages.
+        assert!(
+            scan_owner_pages(&mut fake, 7, true, &predicate, &mut matches)
+                .await
+                .unwrap()
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].sequence, 3);
+        let book_requests: Vec<_> = fake
+            .requests
+            .iter()
+            .filter(|(stops, _, _, _)| !stops)
+            .collect();
+        assert_eq!(
+            book_requests,
+            vec![
+                &(false, 7, u64::MAX, AMEND_LOOKUP_PAGE),
+                &(false, 7, 8, AMEND_LOOKUP_PAGE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_page_scan_reports_incomplete_and_ambiguous_walks() {
+        let intent = pending_amend_intent();
+        let pending = intent.pending_amend.unwrap();
+        let predicate = |order: &Order| amend_order_matches(&intent, &pending, order);
+        let mut ambiguous = FakeOwnerPages {
+            book: vec![owner_page(
+                vec![owner_order(10, 7, 100, 2), owner_order(11, 7, 101, 1)],
+                false,
+                None,
+            )]
+            .into(),
+            ..FakeOwnerPages::default()
+        };
+        let mut matches = Vec::new();
+        assert!(
+            !scan_owner_pages(&mut ambiguous, 7, false, &predicate, &mut matches)
+                .await
+                .unwrap()
+        );
+        assert_eq!(matches.len(), 2);
+
+        // A walk that never reaches the end within the page budget must not
+        // accept a prefix as unique.
+        let mut pages = std::collections::VecDeque::new();
+        for page in 0..AMEND_LOOKUP_MAX_PAGES {
+            pages.push_back(owner_page(
+                vec![owner_order(1_000 - page as u64, 7, 105, 1)],
+                true,
+                Some(1_000 - page as u64 - 1),
+            ));
+        }
+        let mut incomplete = FakeOwnerPages {
+            book: pages,
+            ..FakeOwnerPages::default()
+        };
+        let mut matches = Vec::new();
+        assert!(
+            !scan_owner_pages(&mut incomplete, 7, false, &predicate, &mut matches)
+                .await
+                .unwrap()
+        );
+        assert!(matches.is_empty());
+        assert_eq!(incomplete.requests.len(), AMEND_LOOKUP_MAX_PAGES);
+
+        // A server returning a non-advancing cursor is treated as incomplete
+        // rather than looping forever.
+        let mut stalled = FakeOwnerPages {
+            book: vec![owner_page(Vec::new(), true, Some(u64::MAX))].into(),
+            ..FakeOwnerPages::default()
+        };
+        let mut matches = Vec::new();
+        assert!(
+            !scan_owner_pages(&mut stalled, 7, false, &predicate, &mut matches)
+                .await
+                .unwrap()
+        );
+        assert_eq!(stalled.requests.len(), 1);
     }
 }

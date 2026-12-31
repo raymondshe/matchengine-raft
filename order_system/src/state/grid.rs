@@ -8,20 +8,37 @@
 use super::*;
 use crate::grid::GridActionRequest;
 use crate::grid::GridCreateRequest;
+use crate::grid::GridDetailJson;
+use crate::grid::GridFillPage;
 use crate::grid::GridJson;
+use crate::grid::GridLevelJson;
 use crate::grid::GridListJson;
+use crate::grid::GridOrderPage;
+use crate::grid::GridPnlJson;
 use crate::grid::GridPolicyJson;
 use crate::grid::GridPolicyRequest;
 use crate::grid::GridSymbolView;
 use crate::grid::GridTargetJson;
+use crate::grid::GridTransferPage;
 use crate::grid::GridTransferRequest;
 use crate::grid::create_range_action;
+use crate::grid::filter_grid_fills;
+use crate::grid::grid_fills_json;
 use crate::grid::grid_json;
+use crate::grid::grid_levels_json;
 use crate::grid::grid_list_json;
+use crate::grid::grid_orders_json;
+use crate::grid::grid_pnl_json;
+use crate::grid::grid_transfers_json;
+use crate::grid::paginate_grid_orders;
+use crate::grid::paginate_grid_transfers;
 use crate::grid::resolve_grid_asset;
+use crate::grid::sort_grid_fills_chronological;
+use crate::history_projection::ProjectedFillRow;
 use actix_web::http::StatusCode;
 use matchengine_ledger::grid::GridParams as LedgerGridParams;
 use matchengine_ledger::grid::GridRisk as LedgerGridRisk;
+use matchengine_ledger::grid::GridView;
 use matchengine_ledger::types::LedgerOutcome;
 use matchengine_ledger::types::asset_id;
 use std::time::SystemTime;
@@ -104,25 +121,9 @@ async fn grid_suggestions(backend: &EngineBackend, info: &GridSymbolInfo) -> Gri
         reference: None,
         quantity: None,
     };
-    let Ok((orders, _stops)) = backend.full_book().await else {
+    let Some((best_bid, best_ask)) = backend.best_bid_ask().await else {
         return none;
     };
-    let mut best_bid: Option<Fixed> = None;
-    let mut best_ask: Option<Fixed> = None;
-    for order in orders.iter() {
-        match order.side {
-            OrderSide::Buy => {
-                if best_bid.is_none_or(|price| order.price > price) {
-                    best_bid = Some(order.price);
-                }
-            }
-            OrderSide::Sell => {
-                if best_ask.is_none_or(|price| order.price < price) {
-                    best_ask = Some(order.price);
-                }
-            }
-        }
-    }
     let mid = match (best_bid, best_ask) {
         (Some(bid), Some(ask)) => Some(Fixed::from_raw((bid.raw() + ask.raw()) / 2)),
         (Some(bid), None) => Some(bid),
@@ -163,6 +164,16 @@ async fn grid_suggestions(backend: &EngineBackend, info: &GridSymbolInfo) -> Gri
     }
 }
 
+async fn grid_mid_price(backend: &EngineBackend) -> Option<Fixed> {
+    let (best_bid, best_ask) = backend.best_bid_ask().await?;
+    match (best_bid, best_ask) {
+        (Some(bid), Some(ask)) => Some(Fixed::from_raw((bid.raw() + ask.raw()) / 2)),
+        (Some(bid), None) => Some(bid),
+        (None, Some(ask)) => Some(ask),
+        (None, None) => None,
+    }
+}
+
 impl EngineBackend {
     /// The spot ledger handle used by spot grid commands.
     fn grid_ledger(&self) -> Result<&LedgerEnforcement, ApiError> {
@@ -176,6 +187,64 @@ impl EngineBackend {
 }
 
 impl DemoApp {
+    /// Shared per-user grid list + policy read for read endpoints. Concurrent
+    /// detail/orders/fills/pnl/transfers requests from one refresh wave join
+    /// the same in-flight ledger read.
+    async fn grid_list_shared(
+        &self,
+        backend: &std::sync::Arc<EngineBackend>,
+        user_id: u64,
+    ) -> Result<std::sync::Arc<(matchengine_ledger::grid::GridListView, u64)>, ApiError> {
+        let key = (backend.id.clone(), user_id);
+        crate::poll::coalesce_keyed(&self.grid_list_reads, key, {
+            let backend = backend.clone();
+            move || async move {
+                let ledger = backend.grid_ledger()?;
+                ledger.grid_list(user_id).await.map(std::sync::Arc::new)
+            }
+        })
+        .await
+    }
+
+    /// Strategy-scoped order views shared by the detail and order-page reads.
+    async fn grid_strategy_order_views(
+        &self,
+        backend: &std::sync::Arc<EngineBackend>,
+        strategy_id: u64,
+        user_id: u64,
+    ) -> Result<std::sync::Arc<Vec<OrderView>>, ApiError> {
+        let key = (backend.id.clone(), user_id, strategy_id);
+        crate::poll::coalesce_keyed(&self.grid_order_reads, key, {
+            let backend = backend.clone();
+            move || async move {
+                let ledger = backend.grid_ledger()?;
+                Ok(std::sync::Arc::new(
+                    ledger.orders_for_strategy(user_id, strategy_id).await?,
+                ))
+            }
+        })
+        .await
+    }
+
+    async fn grid_transfer_rows(
+        &self,
+        backend: &std::sync::Arc<EngineBackend>,
+        user_id: u64,
+        strategy_id: u64,
+    ) -> Result<std::sync::Arc<Vec<matchengine_ledger::grid::GridTransferRecord>>, ApiError> {
+        let key = (backend.id.clone(), user_id, strategy_id);
+        crate::poll::coalesce_keyed(&self.grid_transfer_reads, key, {
+            let backend = backend.clone();
+            move || async move {
+                let ledger = backend.grid_ledger()?;
+                Ok(std::sync::Arc::new(
+                    ledger.list_grid_transfers(user_id, strategy_id).await?,
+                ))
+            }
+        })
+        .await
+    }
+
     async fn grid_find(
         &self,
         info: &GridSymbolInfo,
@@ -197,13 +266,256 @@ impl DemoApp {
             })
     }
 
+    async fn grid_lookup(
+        &self,
+        target: &str,
+        user_id: u64,
+        strategy_id: u64,
+    ) -> Result<(std::sync::Arc<EngineBackend>, GridSymbolInfo, GridView), ApiError> {
+        let backend = self.backend(target)?;
+        backend.grid_ledger()?;
+        let info = grid_symbol_info(&backend).await?;
+        let shared = self.grid_list_shared(&backend, user_id).await?;
+        let grid = shared
+            .0
+            .grids
+            .iter()
+            .find(|grid| {
+                grid.strategy_id == strategy_id
+                    && grid.owner_user_id == user_id
+                    && grid.params.product == 0
+                    && grid.params.base_asset == info.view.base_asset_id
+                    && grid.params.quote_asset == info.view.quote_asset_id
+            })
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "grid_not_found",
+                    format!("grid strategy {strategy_id} was not found for user {user_id}"),
+                )
+            })?
+            .clone();
+        Ok((backend, info, grid))
+    }
+
+    async fn grid_strategy_orders(
+        &self,
+        backend: &std::sync::Arc<EngineBackend>,
+        strategy_id: u64,
+        user_id: u64,
+    ) -> Result<Vec<crate::grid::GridOrderJson>, ApiError> {
+        let views = self
+            .grid_strategy_order_views(backend, strategy_id, user_id)
+            .await?;
+        Ok(grid_orders_json(&views, strategy_id))
+    }
+
+    async fn grid_strategy_fills(
+        &self,
+        backend: &std::sync::Arc<EngineBackend>,
+        grid: &GridView,
+        user_id: u64,
+    ) -> Result<Option<Vec<ProjectedFillRow>>, ApiError> {
+        let store = self.history_projection();
+        if !store.is_enabled() {
+            return Ok(None);
+        }
+        let Some(stream) = backend.history_projection_stream(user_id) else {
+            return Ok(None);
+        };
+        let Some(filter) = backend.history_projection_filter(false) else {
+            return Ok(None);
+        };
+        let Some((lower, upper)) = crate::grid::grid_order_id_bounds(grid.strategy_id) else {
+            return Ok(Some(Vec::new()));
+        };
+        let key = (backend.id.clone(), user_id, grid.strategy_id);
+        let store = store.clone();
+        let stream = stream.to_string();
+        let strategy_id = grid.strategy_id;
+        crate::poll::coalesce_keyed(&self.grid_fill_reads, key, move || async move {
+            let rows = store
+                .fills_for_order_range(&stream, false, filter, user_id, lower, upper, None, None)
+                .await?;
+            let mut filtered = filter_grid_fills(&rows, strategy_id);
+            sort_grid_fills_chronological(&mut filtered);
+            Ok(Some(filtered))
+        })
+        .await
+    }
+
+    /// Strategy detail with the rebuilt ladder and dormant/working levels.
+    pub async fn grid_detail(
+        &self,
+        target: &str,
+        user_id: u64,
+        strategy_id: u64,
+    ) -> Result<GridDetailJson, ApiError> {
+        let (backend, info, grid) = self.grid_lookup(target, user_id, strategy_id).await?;
+        let orders = self
+            .grid_strategy_orders(&backend, strategy_id, user_id)
+            .await?;
+        let levels = grid_levels_json(&grid, &orders);
+        Ok(GridDetailJson {
+            grid: grid_json(&grid, &info.view),
+            levels,
+        })
+    }
+
+    /// Current ladder levels for one strategy.
+    pub async fn grid_levels(
+        &self,
+        target: &str,
+        user_id: u64,
+        strategy_id: u64,
+    ) -> Result<Vec<GridLevelJson>, ApiError> {
+        let (backend, _info, grid) = self.grid_lookup(target, user_id, strategy_id).await?;
+        let orders = self
+            .grid_strategy_orders(&backend, strategy_id, user_id)
+            .await?;
+        Ok(grid_levels_json(&grid, &orders))
+    }
+
+    /// Managed child orders for one strategy with optional filters/cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn grid_orders(
+        &self,
+        target: &str,
+        user_id: u64,
+        strategy_id: u64,
+        level: Option<u32>,
+        side: Option<&str>,
+        state: Option<&str>,
+        before_seq: Option<u64>,
+        before_order_id: Option<u128>,
+        limit: usize,
+    ) -> Result<GridOrderPage, ApiError> {
+        let (backend, _info, _grid) = self.grid_lookup(target, user_id, strategy_id).await?;
+        let orders = self
+            .grid_strategy_orders(&backend, strategy_id, user_id)
+            .await?;
+        Ok(paginate_grid_orders(
+            orders,
+            strategy_id,
+            level,
+            side,
+            state,
+            before_seq,
+            before_order_id,
+            limit,
+        ))
+    }
+
+    /// Strategy fills from the history projection with replay PnL.
+    pub async fn grid_fills(
+        &self,
+        target: &str,
+        user_id: u64,
+        strategy_id: u64,
+        before_trade_id: Option<u64>,
+        limit: usize,
+    ) -> Result<GridFillPage, ApiError> {
+        let (backend, info, grid) = self.grid_lookup(target, user_id, strategy_id).await?;
+        let Some(rows) = self.grid_strategy_fills(&backend, &grid, user_id).await? else {
+            return Ok(GridFillPage {
+                strategy_id,
+                fills: Vec::new(),
+                has_more: false,
+                next_before_trade_id: None,
+                available: false,
+            });
+        };
+        let mut fills = grid_fills_json(&rows, &grid, &info.view);
+        fills.reverse();
+        if let Some(before) = before_trade_id {
+            fills.retain(|fill| {
+                fill.trade_id
+                    .parse::<u64>()
+                    .is_ok_and(|trade_id| trade_id < before)
+            });
+        }
+        let limit = limit.clamp(1, 500);
+        let has_more = fills.len() > limit;
+        fills.truncate(limit);
+        let next_before_trade_id = has_more
+            .then(|| {
+                fills
+                    .last()
+                    .and_then(|fill| fill.trade_id.parse::<u64>().ok())
+            })
+            .flatten();
+        Ok(GridFillPage {
+            strategy_id,
+            fills,
+            has_more,
+            next_before_trade_id,
+            available: true,
+        })
+    }
+
+    /// Realized/unrealized PnL summary for one strategy.
+    pub async fn grid_pnl(
+        &self,
+        target: &str,
+        user_id: u64,
+        strategy_id: u64,
+        mark_price: Option<Fixed>,
+    ) -> Result<GridPnlJson, ApiError> {
+        let (backend, info, grid) = self.grid_lookup(target, user_id, strategy_id).await?;
+        let fills = self
+            .grid_strategy_fills(&backend, &grid, user_id)
+            .await?
+            .unwrap_or_default();
+        let transfers = self
+            .grid_transfer_rows(&backend, user_id, strategy_id)
+            .await?;
+        let mark = match mark_price {
+            Some(mark) => Some(mark),
+            None => match grid_mid_price(&backend).await {
+                Some(mark) => Some(mark),
+                None => grid.reference.map(Fixed::from_raw),
+            },
+        };
+        Ok(grid_pnl_json(
+            &grid,
+            &info.view,
+            &fills,
+            mark,
+            transfers.len() as u32,
+        ))
+    }
+
+    /// Parent↔strategy transfer history for one strategy, newest first.
+    pub async fn grid_transfers(
+        &self,
+        target: &str,
+        user_id: u64,
+        strategy_id: u64,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<GridTransferPage, ApiError> {
+        let (backend, info, _grid) = self.grid_lookup(target, user_id, strategy_id).await?;
+        let rows = self
+            .grid_transfer_rows(&backend, user_id, strategy_id)
+            .await?;
+        let mapped = grid_transfers_json(&rows, &info.view);
+        Ok(paginate_grid_transfers(
+            mapped,
+            strategy_id,
+            before_seq,
+            limit,
+        ))
+    }
+
     /// Lists the user's grids for one spot target plus the replicated policy
     /// and target symbol metadata.
     pub async fn grid_list(&self, target: &str, user_id: u64) -> Result<GridListJson, ApiError> {
         let backend = self.backend(target)?;
-        let ledger = backend.grid_ledger()?;
+        backend.grid_ledger()?;
         let info = grid_symbol_info(&backend).await?;
-        let (mut view, seq) = ledger.grid_list(user_id).await?;
+        let shared = self.grid_list_shared(&backend, user_id).await?;
+        let mut view = shared.0.clone();
+        let seq = shared.1;
         // Show only spot grids created for this target's base/quote assets.
         view.grids.retain(|grid| {
             grid.params.product == 0
@@ -251,6 +563,51 @@ impl DemoApp {
         }
         let range_action =
             create_range_action(request.range_action.as_deref()).map_err(ApiError::bad_request)?;
+        let (reference_price, trigger) = match (
+            request.reference_price,
+            request.start_trigger_price,
+            request.start_trigger_direction.as_deref(),
+        ) {
+            (Some(reference), None, None) => (Some(reference), None),
+            (None, Some(price), Some(direction)) => {
+                let direction = match direction.trim().to_ascii_lowercase().as_str() {
+                    "above" => matchengine_ledger::grid::TRIGGER_ABOVE,
+                    "below" => matchengine_ledger::grid::TRIGGER_BELOW,
+                    other => {
+                        return Err(ApiError::bad_request(format!(
+                            "unknown start trigger direction {other:?}; expected above or below"
+                        )));
+                    }
+                };
+                (
+                    None,
+                    Some(matchengine_ledger::grid::GridTrigger {
+                        price: price.raw(),
+                        direction,
+                    }),
+                )
+            }
+            (Some(_), Some(_), _) => {
+                return Err(ApiError::bad_request(
+                    "reference_price and start_trigger_price are mutually exclusive",
+                ));
+            }
+            (None, Some(_), None) => {
+                return Err(ApiError::bad_request(
+                    "start_trigger_price requires start_trigger_direction",
+                ));
+            }
+            (None, None, _) => {
+                return Err(ApiError::bad_request(
+                    "reference_price or start_trigger_price is required",
+                ));
+            }
+            (Some(_), None, Some(_)) => {
+                return Err(ApiError::bad_request(
+                    "start_trigger_direction requires start_trigger_price",
+                ));
+            }
+        };
         let now = now_ms();
         let client_strategy_id = request
             .client_strategy_id
@@ -297,8 +654,8 @@ impl DemoApp {
                     symbol_id: info.symbol_id,
                     params,
                     risk,
-                    reference_price: Some(request.reference_price),
-                    trigger: None,
+                    reference_price,
+                    trigger,
                     created_ts_ms: now,
                 },
             )
@@ -459,11 +816,20 @@ impl DemoApp {
         let ledger = backend.grid_ledger()?;
         let user = request.user_id.unwrap_or(0);
         ledger
-            .grid_policy_all(LedgerCommand::SetGridPolicy {
+            .grid_policy_all(LedgerCommand::SetGridAdmissionPolicy {
                 enabled: request.enabled,
                 max_grids_per_user: request.max_grids_per_user,
                 max_children_per_grid: request.max_children_per_grid,
                 max_active_grids: request.max_active_grids,
+                max_grids_per_symbol: request.max_grids_per_symbol,
+                max_same_fingerprint: request.max_same_fingerprint,
+                max_trigger_bucket: request.max_trigger_bucket,
+                max_tp_sl_bucket: request.max_tp_sl_bucket,
+                price_bucket_ticks: request.price_bucket_ticks,
+                max_grid_children_per_user: request.max_grid_children_per_user,
+                max_grid_children_per_symbol: request.max_grid_children_per_symbol,
+                reserved_risk_slots: request.reserved_risk_slots,
+                entries_enabled: request.entries_enabled,
             })
             .await?;
         let (view, _) = ledger.grid_list(user).await?;

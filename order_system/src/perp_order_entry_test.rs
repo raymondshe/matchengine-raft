@@ -336,6 +336,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        projection_stream: None,
+        perp_projection_stream: None,
         market_hours: None,
     }];
     let mut inline_targets = targets.clone();
@@ -440,6 +442,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         order_entry: Some(OrderEntryMode::Ledger),
         ledger_shards: Vec::new(),
         perp_ledger_shards: Vec::new(),
+        projection_stream: None,
+        perp_projection_stream: None,
         market_hours: None,
     }];
     let bad_app = DemoApp::new_with_config(mismatched, OrderEntryMode::Auto, Duration::ZERO);

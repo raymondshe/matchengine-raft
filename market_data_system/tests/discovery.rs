@@ -892,6 +892,60 @@ async fn spawn_registration_api(body: Arc<Mutex<String>>) -> String {
     addr
 }
 
+type RegistrationPages = Arc<Mutex<(String, Option<String>)>>;
+
+/// Minimal paginated API mock: page one is always served, and requests that
+/// carry `continue=p2` receive page two (or a 500 when it is `None`).
+async fn spawn_paginated_registration_api(pages: RegistrationPages) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind paginated API mock");
+    let addr = listener.local_addr().unwrap().to_string();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let task_requests = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let pages = pages.clone();
+            let requests = task_requests.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let first = request.lines().next().unwrap_or_default();
+                if !first.contains("/apis/matching.io/v1/namespaces/test/marketdataregistrations") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                requests.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = {
+                    let pages = pages.lock().expect("mock pages");
+                    if first.contains("continue=p2") {
+                        match pages.1.clone() {
+                            Some(body) => ("200 OK", body),
+                            None => ("500 Internal Server Error", "{}".to_string()),
+                        }
+                    } else {
+                        ("200 OK", pages.0.clone())
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (addr, requests)
+}
+
 async fn next_json(ws: &mut Ws) -> Value {
     loop {
         let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
@@ -954,6 +1008,96 @@ async fn kubernetes_registration_crs_are_discovered_through_the_api_server() {
         !info_has_symbol(&running, SYMBOL).await
     })
     .await;
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kubernetes_registration_pagination_assembles_every_page_before_reconciling() {
+    const SECOND_SYMBOL: &str = "dynpage2";
+    let factory = Arc::new(TestFactory::default());
+    let page_one = json!({
+        "metadata": { "continue": "p2" },
+        "items": [{
+            "metadata": { "name": "reg-dynusd" },
+            "spec": registration(SYMBOL, SYMBOL_ID, "reg-dynusd"),
+        }]
+    })
+    .to_string();
+    let page_two = json!({
+        "items": [{
+            "metadata": { "name": "reg-dynpage2" },
+            "spec": registration(SECOND_SYMBOL, SYMBOL_ID + 1, "reg-dynpage2"),
+        }]
+    })
+    .to_string();
+    let pages = Arc::new(Mutex::new((page_one.clone(), Some(page_two.clone()))));
+    let (api, requests) = spawn_paginated_registration_api(pages.clone()).await;
+
+    let mut config = Config::for_discovery_test("127.0.0.1:0");
+    config.discovery = DiscoveryConfig {
+        enabled: true,
+        cell: CELL.to_string(),
+        k8s: Some(K8sDiscoveryConfig {
+            api_url: format!("http://{api}"),
+            namespace: "test".to_string(),
+            token_file: "/nonexistent/token".to_string(),
+            ca_file: None,
+            poll_ms: 50,
+            label_selector: None,
+        }),
+        source_factory: Some(factory),
+        ttl_ms: 300,
+        grace_ms: 600,
+        max_symbols: 8,
+        ..DiscoveryConfig::default()
+    };
+    let running = start(config, Vec::new()).await.expect("start service");
+
+    wait_until("both symbols across two registration pages", || async {
+        info_has_symbol(&running, SYMBOL).await && info_has_symbol(&running, SECOND_SYMBOL).await
+    })
+    .await;
+    assert!(
+        requests.load(Ordering::SeqCst) >= 2,
+        "the list must request both pages"
+    );
+
+    let (_, body) = http_get(&running.addr, "/discovery/status").await;
+    let status: Value = serde_json::from_str(&body).unwrap();
+    let errors_before = status["counters"]["parse_errors_total"]
+        .as_u64()
+        .unwrap_or(0);
+
+    // A failed continuation page is an incomplete list: keep the previous
+    // complete set instead of treating the symbols on later pages as removed.
+    *pages.lock().unwrap() = (page_one.clone(), None);
+    wait_until("the failed continuation page to be reported", || async {
+        let (_, body) = http_get(&running.addr, "/discovery/status").await;
+        let value: Value = serde_json::from_str(&body).unwrap();
+        value["counters"]["parse_errors_total"]
+            .as_u64()
+            .is_some_and(|errors| errors > errors_before)
+    })
+    .await;
+    assert!(info_has_symbol(&running, SYMBOL).await);
+    assert!(info_has_symbol(&running, SECOND_SYMBOL).await);
+
+    // Only a complete list that omits the second page retires its symbol.
+    let complete_without_second = json!({
+        "items": [{
+            "metadata": { "name": "reg-dynusd" },
+            "spec": registration(SYMBOL, SYMBOL_ID, "reg-dynusd"),
+        }]
+    })
+    .to_string();
+    *pages.lock().unwrap() = (complete_without_second, Some(page_two));
+    wait_until(
+        "the symbol omitted from the complete list to retire",
+        || async { !info_has_symbol(&running, SECOND_SYMBOL).await },
+    )
+    .await;
+    assert!(info_has_symbol(&running, SYMBOL).await);
 
     running.shutdown().await;
 }

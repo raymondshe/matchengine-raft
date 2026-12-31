@@ -21,6 +21,10 @@ pub fn is_fenced(state: &GridState) -> bool {
     state.status.is_fenced()
 }
 
+fn params_qty(count: u64, quantity: Fixed) -> Result<Fixed, GridError> {
+    quantity.checked_mul_u64(count).ok_or(GridError::Overflow)
+}
+
 fn bps(amount: Fixed, rate_bps: u64) -> Option<Fixed> {
     amount.checked_mul_u64_div_u64(rate_bps, BPS_DENOMINATOR)
 }
@@ -149,6 +153,32 @@ fn required_transfers(
         .collect())
 }
 
+/// Validates take-profit/stop-loss orientation against the activation reference.
+fn validate_risk_levels(params: &GridParams, reference: Fixed) -> Result<(), GridError> {
+    let short = params.mode == Mode::Short;
+    if let Some(take_profit) = params.take_profit {
+        let valid = if short {
+            take_profit.raw() < reference.raw()
+        } else {
+            take_profit.raw() > reference.raw()
+        };
+        if !valid {
+            return Err(GridError::InvalidParams);
+        }
+    }
+    if let Some(stop_loss) = params.stop_loss {
+        let valid = if short {
+            stop_loss.raw() > reference.raw()
+        } else {
+            stop_loss.raw() < reference.raw()
+        };
+        if !valid {
+            return Err(GridError::InvalidParams);
+        }
+    }
+    Ok(())
+}
+
 /// Builds the initial strategy state and ordered effects for immediate or trigger activation.
 pub fn plan(input: &PlanInput) -> Result<Plan, GridError> {
     validate_params(&input.params, &input.rules)?;
@@ -156,6 +186,7 @@ pub fn plan(input: &PlanInput) -> Result<Plan, GridError> {
         .params
         .reference_price
         .ok_or(GridError::InvalidParams)?;
+    validate_risk_levels(&input.params, reference)?;
     if reference.raw() <= input.params.lower_price.raw()
         || reference.raw() >= input.params.upper_price.raw()
     {
@@ -183,6 +214,17 @@ pub fn plan(input: &PlanInput) -> Result<Plan, GridError> {
     )?);
     effects.extend(children);
 
+    let initial_filled_qty = match input.params.product {
+        Product::Spot | Product::ForEx => {
+            let inventory = params_qty(sell_count, input.params.quantity_per_grid)?;
+            input
+                .params
+                .initial_position
+                .checked_add(inventory)
+                .ok_or(GridError::Overflow)?
+        }
+        Product::Perpetual | Product::Delivery => input.params.initial_position,
+    };
     let state = GridState {
         strategy_id: input.strategy_id,
         semantics_version: crate::types::GRID_SEMANTICS_VERSION,
@@ -193,7 +235,7 @@ pub fn plan(input: &PlanInput) -> Result<Plan, GridError> {
         stop_reason: Some(StopReason::Triggered),
         revision: input.revision,
         levels,
-        filled_qty: input.params.initial_position,
+        filled_qty: initial_filled_qty,
         cancelled_qty: Fixed::ZERO,
         last_fill_seq: input.reference.epoch,
         seen_fills: Vec::new(),
@@ -511,14 +553,21 @@ pub fn on_observation(
                 return Err(GridError::InvalidState);
             }
             let reference = state.reference.ok_or(GridError::InvalidState)?;
+            validate_risk_levels(&state.params, reference)?;
+            let target_price = match decision.kind {
+                ObservationKind::TakeProfit => {
+                    state.params.take_profit.ok_or(GridError::InvalidState)?
+                }
+                _ => state.params.stop_loss.ok_or(GridError::InvalidState)?,
+            };
             let expected_above = match state.params.mode {
                 Mode::Short => decision.kind == ObservationKind::StopLoss,
                 _ => decision.kind == ObservationKind::TakeProfit,
             };
             let crossed = if expected_above {
-                decision.price >= reference
+                decision.price >= target_price
             } else {
-                decision.price <= reference
+                decision.price <= target_price
             };
             if !crossed {
                 return Err(GridError::InvalidState);
@@ -535,8 +584,14 @@ pub fn on_observation(
             }
             let target = match state.params.range_action {
                 Some(crate::types::RangeAction::Close) => FenceTarget::Close,
-                _ => FenceTarget::Pause,
+                Some(crate::types::RangeAction::Pause) => FenceTarget::Pause,
+                None => return Err(GridError::InvalidState),
             };
+            let outside = decision.price.raw() <= state.params.lower_price.raw()
+                || decision.price.raw() >= state.params.upper_price.raw();
+            if !outside {
+                return Err(GridError::InvalidState);
+            }
             effects.extend(fence(state, target, StopReason::RangeExit)?);
         }
     }
@@ -674,7 +729,7 @@ mod tests {
         assert_eq!(plan.state.status, GridStatus::Active);
         assert_eq!(plan.state.revision, 1);
         assert_eq!(plan.state.levels.len(), 4);
-        assert_eq!(plan.state.filled_qty, Fixed::ZERO);
+        assert_eq!(plan.state.filled_qty, Fixed::from_units(4));
         assert_eq!(open_child_count(&plan.effects), 4);
         let transfers: Vec<_> = plan
             .effects
@@ -748,6 +803,8 @@ mod tests {
     fn gbpusd_spot_plan_and_replenishment() {
         let mut i = input();
         i.params.product = Product::Spot;
+        i.params.take_profit = None;
+        i.params.stop_loss = None;
         i.params.lower_price = Fixed::from_raw(1_29800 * crate::fixed::SCALE / 100_000);
         i.params.upper_price = Fixed::from_raw(1_30200 * crate::fixed::SCALE / 100_000);
         i.params.grid_count = 8;
@@ -1165,12 +1222,14 @@ mod tests {
         );
 
         // Selling from zero in Long mode breaches the mode bound and fences.
+        let mut zero_inventory = state.clone();
+        zero_inventory.filled_qty = Fixed::ZERO;
         let sell_at_zero = GridFill {
             level: 2,
             side: Side::Sell,
             ..bad_side
         };
-        let effects = on_fill(&state, sell_at_zero, &rules()).unwrap();
+        let effects = on_fill(&zero_inventory, sell_at_zero, &rules()).unwrap();
         assert!(effects.iter().any(|e| matches!(e, Effect::RecordPending { action } if action.reason == StopReason::RiskReplenishBlocked)));
         assert!(effects.iter().any(|e| matches!(
             e,
@@ -1330,11 +1389,14 @@ mod tests {
                 ..
             }
         )));
+        let mut range_state = state.clone();
+        range_state.params.range_action = Some(crate::types::RangeAction::Pause);
         let range = ObservationDecision {
             kind: ObservationKind::RangeExit,
+            price: Fixed::from_units(90),
             ..tp
         };
-        let effects = on_observation(&state, range, &rules()).unwrap();
+        let effects = on_observation(&range_state, range, &rules()).unwrap();
         assert!(effects.iter().any(|e| matches!(
             e,
             Effect::SetStatus {
@@ -1343,9 +1405,15 @@ mod tests {
                 ..
             }
         )));
+        assert_eq!(
+            on_observation(&state, range, &rules()),
+            Err(GridError::InvalidState)
+        );
 
         let mut short = state.clone();
         short.params.mode = Mode::Short;
+        short.params.take_profit = Some(Fixed::from_units(92));
+        short.params.stop_loss = Some(Fixed::from_units(108));
         let short_tp = ObservationDecision {
             price: Fixed::from_units(92),
             ..tp

@@ -3445,6 +3445,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
@@ -3518,6 +3519,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
@@ -3659,6 +3661,7 @@ mod tests {
             spec: OrderSystemSpec {
                 nats_url: String::new(),
                 options_listen_key_bucket: String::new(),
+                projection_database_secret: String::new(),
                 options_discovery: Vec::new(),
                 delivery_discovery: Vec::new(),
                 cell: "eu-1".to_string(),

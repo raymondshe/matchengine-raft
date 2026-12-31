@@ -47,10 +47,27 @@ export interface GridView {
   stop_loss_price: string | null;
   range_action: string | null;
   working_children: number;
+  filled_qty: string;
+  cancelled_qty: string;
+  dormant_levels: number[];
+  pending_action: GridPendingAction | null;
+  last_decision_id: number | null;
+  config_fingerprint: string;
   funds: GridFunds[];
   created_ts_ms: number;
   updated_seq: number;
   terminal_seq: number | null;
+}
+
+export interface GridPendingAction {
+  kind: string;
+  reason: string;
+  revision: number;
+  level: number | null;
+  side: string | null;
+  qty: string;
+  price: string;
+  fill_seq: number;
 }
 
 export interface GridPolicy {
@@ -58,6 +75,119 @@ export interface GridPolicy {
   max_grids_per_user: number;
   max_children_per_grid: number;
   max_active_grids: number;
+  max_grids_per_symbol: number;
+  max_same_fingerprint: number;
+  max_trigger_bucket: number;
+  max_tp_sl_bucket: number;
+  price_bucket_ticks: number;
+  max_grid_children_per_user: number;
+  max_grid_children_per_symbol: number;
+  reserved_risk_slots: number;
+  entries_enabled: boolean;
+}
+
+export interface GridLevel {
+  index: number;
+  price: string;
+  side: string | null;
+  state: string;
+  dormant: boolean;
+  working_children: number;
+  order_count: number;
+  last_order_id: string | null;
+}
+
+export interface GridDetail extends GridView {
+  levels: GridLevel[];
+}
+
+export interface GridOrder {
+  order_id: string;
+  strategy_id: number;
+  level: number;
+  slice: number;
+  side: string;
+  price: string;
+  volume: string;
+  filled_volume: string;
+  open_volume: string;
+  state: string;
+  cancel_pending: boolean;
+  submit: string;
+  cancel: string | null;
+  amend: string | null;
+  engine_id: number | null;
+  engine_sequence: number | null;
+  client_order_id: string | null;
+  created_seq: number;
+  updated_seq: number;
+  managed: boolean;
+}
+
+export interface GridOrderPage {
+  strategy_id: number;
+  orders: GridOrder[];
+  has_more: boolean;
+  next_before_seq: number | null;
+  next_before_order_id: string | null;
+}
+
+export interface GridFill {
+  trade_id: string;
+  order_id: string;
+  order_sequence: number;
+  client_order_id: string | null;
+  level: number;
+  slice: number;
+  side: string;
+  maker: boolean;
+  price: string;
+  volume: string;
+  notional: string;
+  fee: string;
+  fee_asset: string;
+  realized_pnl: string;
+  time_ms: number;
+}
+
+export interface GridFillPage {
+  strategy_id: number;
+  fills: GridFill[];
+  has_more: boolean;
+  next_before_trade_id: number | null;
+  available: boolean;
+}
+
+export interface GridPnl {
+  strategy_id: number;
+  mark_price: string | null;
+  realized_pnl: string;
+  unrealized_pnl: string;
+  total_pnl: string;
+  gross_pnl: string;
+  fees_paid: string;
+  funding_pnl: string;
+  matched_cycles: number;
+  fill_count: number;
+  inventory_qty: string;
+  average_entry_price: string | null;
+  transfer_count: number;
+}
+
+export interface GridTransfer {
+  transfer_id: string;
+  strategy_id: number;
+  direction: string;
+  asset: string;
+  amount: string;
+  seq: number;
+}
+
+export interface GridTransferPage {
+  strategy_id: number;
+  transfers: GridTransfer[];
+  has_more: boolean;
+  next_before_seq: number | null;
 }
 
 export interface GridTarget {
@@ -230,6 +360,17 @@ export function formatGridPrice(value: number, decimals: number): string {
   const [whole, ...rest] = body.split(".");
   const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return `${negative ? "-" : ""}${grouped}${rest.length ? `.${rest.join(".")}` : ""}`;
+}
+
+/** Pad an exact decimal string to fixed price decimals without Number. */
+export function formatGridPriceText(value: string, decimals: number): string {
+  const digits = clampDecimals(decimals);
+  const text = String(value ?? "").trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(text)) return text || "—";
+  const negative = text.startsWith("-");
+  const [whole, fraction = ""] = (negative ? text.slice(1) : text).split(".");
+  const padded = fraction.length >= digits ? fraction : fraction.padEnd(digits, "0");
+  return `${negative ? "-" : ""}${whole}${digits > 0 ? `.${padded}` : ""}`;
 }
 
 /** Parse market-data `/md/klines` rows into chart bars and 24h stats. */
@@ -504,6 +645,148 @@ export function canRunGridAction(status: string, action: GridAction): boolean {
   }
 }
 
+
+/** Stable label for a managed child order state. */
+export function gridOrderStateLabel(state: string): string {
+  switch (state) {
+    case "pending_submit":
+      return "Pending submit";
+    case "open":
+      return "Open";
+    case "partially_filled":
+      return "Partially filled";
+    case "filled":
+      return "Filled";
+    case "cancelled":
+      return "Cancelled";
+    case "rejected":
+      return "Rejected";
+    case "expired":
+      return "Expired";
+    case "unknown":
+      return "Unknown";
+    default:
+      return state || "Unknown";
+  }
+}
+
+export function gridOrderIsTerminal(state: string): boolean {
+  return state === "filled" || state === "cancelled" || state === "rejected" || state === "expired";
+}
+
+function clampDecimals(decimals: number): number {
+  if (!Number.isFinite(decimals)) return 2;
+  return Math.max(0, Math.min(18, Math.trunc(decimals)));
+}
+
+function fixedInput(value: number, decimals: number): string {
+  return value.toFixed(clampDecimals(decimals));
+}
+
+/** Snaps a numeric price to the target's exact tick for chart drag controls. */
+export function snapGridPrice(
+  rawPrice: number,
+  tick: string,
+  decimals: number,
+): { value: number; text: string } | null {
+  const tickSize = Number(tick);
+  if (!Number.isFinite(rawPrice) || !Number.isFinite(tickSize) || tickSize <= 0) return null;
+  const snapped = Math.round(rawPrice / tickSize) * tickSize;
+  const text = fixedInput(snapped, decimals);
+  const value = Number(text);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return { value, text };
+}
+
+/**
+ * Snaps one dragged chart bound while keeping the band valid and tick-aligned.
+ * Returns exact fixed-decimal input strings for the ticket.
+ */
+export function adjustGridRange(
+  lower: number,
+  upper: number,
+  edge: "lower" | "upper",
+  rawPrice: number,
+  tick: string,
+  decimals: number,
+): { lower: string; upper: string } | null {
+  const tickSize = Number(tick);
+  if (!Number.isFinite(lower) || !Number.isFinite(upper) || upper <= lower) return null;
+  if (!Number.isFinite(tickSize) || tickSize <= 0) return null;
+  const snapped = snapGridPrice(rawPrice, tick, decimals);
+  if (!snapped) return null;
+  let nextLower = lower;
+  let nextUpper = upper;
+  if (edge === "lower") {
+    const maxLower = snapGridPrice(upper - tickSize, tick, decimals);
+    if (!maxLower || maxLower.value <= 0) return null;
+    nextLower = Math.min(snapped.value, maxLower.value);
+  } else {
+    const minUpper = snapGridPrice(lower + tickSize, tick, decimals);
+    if (!minUpper) return null;
+    nextUpper = Math.max(snapped.value, minUpper.value);
+  }
+  if (nextLower <= 0 || nextUpper <= nextLower) return null;
+  return {
+    lower: fixedInput(nextLower, decimals),
+    upper: fixedInput(nextUpper, decimals),
+  };
+}
+
+/** Keyboard tick nudge for the chart range handles. */
+export function nudgeGridRange(
+  lower: number,
+  upper: number,
+  edge: "lower" | "upper",
+  ticks: number,
+  tick: string,
+  decimals: number,
+): { lower: string; upper: string } | null {
+  const tickSize = Number(tick);
+  if (!Number.isFinite(tickSize) || tickSize <= 0 || !Number.isInteger(ticks)) return null;
+  const base = edge === "lower" ? lower : upper;
+  return adjustGridRange(lower, upper, edge, base + ticks * tickSize, tick, decimals);
+}
+
+/**
+ * Existing private desk stream frames that invalidate grid state. Dedicated
+ * GRID_* frames remain #69d; until then order/account/asset pushes trigger a
+ * coalesced REST re-read.
+ */
+export function gridLiveFrameAction(frame: unknown): "refresh" | "ignore" {
+  if (!frame || typeof frame !== "object") return "ignore";
+  const value = frame as Record<string, unknown>;
+  const event = typeof value.e === "string" ? value.e : "";
+  if (event === "executionReport" || event === "ORDER_TRADE_UPDATE" || event === "ACCOUNT_UPDATE") {
+    return "refresh";
+  }
+  const type = typeof value.type === "string" ? value.type : "";
+  if (type === "assets" || type === "resync") return "refresh";
+  return "ignore";
+}
+
+/** Client transfer id reused across retries of one add/take request. */
+export function newGridTransferId(strategyId: number): string {
+  const random =
+    typeof globalThis.crypto !== "undefined" && "randomUUID" in globalThis.crypto
+      ? globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+  return `grid-${strategyId}-${Date.now()}-${random}`;
+}
+
+export function shortGridId(id: string, visible = 8): string {
+  const text = String(id ?? "");
+  if (text.length <= visible * 2) return text;
+  return `…${text.slice(-visible)}`;
+}
+
+/** Signed decimal class for PnL/price cells without treating zero as colored. */
+export function pnlTone(value: string): "" | "buy" | "sell" {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed === 0) return "";
+  return parsed > 0 ? "buy" : "sell";
+}
+
 const TIMEOUT_MS = 8000;
 
 async function requestJSON<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -573,12 +856,14 @@ export function transferGridFunds(
   direction: GridFundsDirection,
   asset: string,
   amount: string,
+  clientTransferId?: string,
 ): Promise<GridView> {
   return postGridJSON<GridView>(`/api/v1/grids/${strategyId}/funds/${direction}`, {
     target,
     user_id: userId,
     asset,
     amount: amount.trim(),
+    ...(clientTransferId ? { client_transfer_id: clientTransferId } : {}),
   });
 }
 
@@ -592,4 +877,95 @@ export function setGridPolicy(
     user_id: userId,
     enabled,
   });
+}
+
+
+function gridStrategyParams(target: string, userId: number, extra: Record<string, string | undefined | null> = {}): string {
+  const params = new URLSearchParams({ target, user_id: String(userId) });
+  for (const [key, value] of Object.entries(extra)) {
+    if (value !== undefined && value !== null && value !== "") params.set(key, value);
+  }
+  return params.toString();
+}
+
+export function getGridDetail(
+  target: string,
+  userId: number,
+  strategyId: number,
+): Promise<GridDetail> {
+  return requestJSON<GridDetail>(
+    `/api/v1/grids/${strategyId}?${gridStrategyParams(target, userId)}`,
+  );
+}
+
+export function getGridOrders(
+  target: string,
+  userId: number,
+  strategyId: number,
+  options: {
+    level?: number | null;
+    side?: string | null;
+    state?: string | null;
+    beforeSeq?: number | null;
+    beforeOrderId?: string | null;
+    limit?: number;
+  } = {},
+): Promise<GridOrderPage> {
+  return requestJSON<GridOrderPage>(
+    `/api/v1/grids/${strategyId}/orders?${gridStrategyParams(target, userId, {
+      level: options.level !== null && options.level !== undefined ? String(options.level) : null,
+      side: options.side,
+      state: options.state,
+      before_seq: options.beforeSeq !== null && options.beforeSeq !== undefined ? String(options.beforeSeq) : null,
+      before_order_id: options.beforeOrderId,
+      limit: options.limit ? String(options.limit) : undefined,
+    })}`,
+  );
+}
+
+export function getGridFills(
+  target: string,
+  userId: number,
+  strategyId: number,
+  options: { beforeTradeId?: number | null; limit?: number } = {},
+): Promise<GridFillPage> {
+  return requestJSON<GridFillPage>(
+    `/api/v1/grids/${strategyId}/fills?${gridStrategyParams(target, userId, {
+      before_trade_id:
+        options.beforeTradeId !== null && options.beforeTradeId !== undefined
+          ? String(options.beforeTradeId)
+          : null,
+      limit: options.limit ? String(options.limit) : undefined,
+    })}`,
+  );
+}
+
+export function getGridPnl(
+  target: string,
+  userId: number,
+  strategyId: number,
+  markPrice?: string | null,
+): Promise<GridPnl> {
+  return requestJSON<GridPnl>(
+    `/api/v1/grids/${strategyId}/pnl?${gridStrategyParams(target, userId, {
+      mark_price: markPrice,
+    })}`,
+  );
+}
+
+export function getGridTransfers(
+  target: string,
+  userId: number,
+  strategyId: number,
+  options: { beforeSeq?: number | null; limit?: number } = {},
+): Promise<GridTransferPage> {
+  return requestJSON<GridTransferPage>(
+    `/api/v1/grids/${strategyId}/transfers?${gridStrategyParams(target, userId, {
+      before_seq:
+        options.beforeSeq !== null && options.beforeSeq !== undefined
+          ? String(options.beforeSeq)
+          : null,
+      limit: options.limit ? String(options.limit) : undefined,
+    })}`,
+  );
 }

@@ -311,6 +311,43 @@ fn committed_commands_project_exact_final_rows_including_rollback_and_rejections
     assert!(entries.last().unwrap().ok);
     assert_eq!(entries[entries.len() - 1].seq, state.seq());
     assert!(entries.iter().any(|entry| !entry.ok));
+
+    // Durable history rows: every created order appears in order_history and
+    // the fill emits one leg per order with exact fees and trade id.
+    let history_ids: std::collections::BTreeSet<u128> = entries
+        .iter()
+        .flat_map(|entry| entry.delta.order_history.iter().map(|(id, _)| *id))
+        .collect();
+    assert!(history_ids.contains(&10));
+    assert!(history_ids.contains(&20));
+    assert!(history_ids.contains(&50));
+    let fill_entry = entries
+        .iter()
+        .find(|entry| !entry.delta.fills.is_empty())
+        .expect("fill projection entry");
+    assert_eq!(fill_entry.delta.fills.len(), 2);
+    let taker = fill_entry
+        .delta
+        .fills
+        .iter()
+        .find(|fill| !fill.is_maker)
+        .unwrap();
+    let maker = fill_entry
+        .delta
+        .fills
+        .iter()
+        .find(|fill| fill.is_maker)
+        .unwrap();
+    assert_eq!(taker.order_id, 10);
+    assert_eq!(maker.order_id, 20);
+    assert_eq!(taker.side, OrderSide::Buy);
+    assert_eq!(maker.side, OrderSide::Sell);
+    assert_eq!(taker.trade_id(), 1_000);
+    assert_eq!(maker.trade_id(), 1_000);
+    assert_eq!(taker.volume, Fixed::from_units(1));
+    assert_eq!(maker.notional, Fixed::from_units(100));
+    assert_eq!(taker.client_order_id, None);
+    assert_eq!(maker.client_order_id.as_deref(), Some("sell-20"));
 }
 
 #[test]
@@ -406,6 +443,8 @@ fn rolled_back_placement_batch_projects_only_restored_rows() {
         assert!(entry.delta.orders.iter().all(|(_, row)| row.is_none()));
         assert!(entry.delta.holds.iter().all(|(_, row)| row.is_none()));
         assert!(entry.delta.outbox.iter().all(|(_, row)| row.is_none()));
+        assert!(entry.delta.order_history.is_empty());
+        assert!(entry.delta.fills.is_empty());
     }
     assert_eq!(projected, state.projection_snapshot());
     assert_eq!(entries.len(), state.seq() as usize);

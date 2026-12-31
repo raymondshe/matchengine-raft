@@ -19,7 +19,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![快照 v11](https://img.shields.io/badge/%E5%BF%AB%E7%85%A7-v11-blue.svg)](./docs)
 [![行情线格式 v7](https://img.shields.io/badge/%E8%A1%8C%E6%83%85%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
-[![现货账本 wire v9](https://img.shields.io/badge/%E7%8E%B0%E8%B4%A7%E8%B4%A6%E6%9C%AC%20wire-v9-blue.svg)](./ledger/README.md)
+[![现货账本 wire v10](https://img.shields.io/badge/%E7%8E%B0%E8%B4%A7%E8%B4%A6%E6%9C%AC%20wire-v10-blue.svg)](./ledger/README.md)
 [![永续 wire/snapshot v8](https://img.shields.io/badge/%E6%B0%B8%E7%BB%AD%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![期权 wire/snapshot v3](https://img.shields.io/badge/%E6%9C%9F%E6%9D%83%20wire%2Fsnapshot-v3-blue.svg)](./options_ledger/README.md)
 [![交割 wire/snapshot v1](https://img.shields.io/badge/%E4%BA%A4%E5%89%B2%20wire%2Fsnapshot-v1-blue.svg)](./delivery_ledger/README.md)
@@ -35,7 +35,9 @@ Matchengine Raft 是一个用 Rust 编写的**通用撮合、账本与清算基�
 
 > **网格交易——设计与实现中。** 平台正在设计和实现网格交易服务：产品账本原生策略子账户、纯确定性
 > `grid-core` 状态机、BFF `/api/v1/grids` 路由与 Spot Grid 终端工作区。账本/BFF/终端 MVP 已在现有
-> 现货标的（GBP/USD、SPYI/USD、XAU/USD）上线；成交驱动补单、网格 observer 和私有流网格推送仍在实现中。
+> 现货标的（GBP/USD、SPYI/USD、XAU/USD）上线；成交驱动补单、复制准入控制与无状态网格 observer 已上线，
+> 终端完整对齐（#69g：交互式图表区间、策略订单/成交/PnL/划转明细与共享 bot 组件）已上线，
+> 专用私有流网格推送（#69d）仍在实现中。
 > 详见 [网格交易功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md) 与
 > [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md)。
 
@@ -92,8 +94,8 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
 
 | | 🚚 **交割合约服务** | 📈 **期权服务** | ♾️ **永续服务** | 💱 **现货服务** | 🧮 **网格交易服务** *(设计与实现中)* |
 |---|---|---|---|---|---|
-| **产品** | 带到期日、现金交割的反向（币本位保证金）季度合约，BTC/ETH 当季 + 次季 | 面向高流动性 ETF/法币标的（参考 QQQ/USD）的欧式现金交割单腿期权 | USDT 本位线性永续，逐仓保证金与 mark price 风险 | 现货交易，预冻结、maker/taker 手续费与按资产结算 | 基于现有现货标的（GBP/USD、SPYI/USD、XAU/USD）的现货网格策略：等差价格阶梯、独立策略子账户、TP/SL、运行中追加/提取资金。**状态：账本/BFF/终端 MVP 已上线；成交驱动补单、网格 observer 和私有流推送仍在实现中** |
-| **核心账本** | [`delivery_ledger/`](./delivery_ledger/README.md) — 独立 OpenRaft group，wire **v1**、snapshot **v1**（`MRDLVSNAP`） | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire **v3**、snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v9** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v9**、snapshot **v12** | [`grid-core/`](./grid-core/README.md) 纯状态机 + [`ledger/`](./ledger/README.md) 策略子账户与网格命令（wire **v9**、snapshot **v12**） |
+| **产品** | 带到期日、现金交割的反向（币本位保证金）季度合约，BTC/ETH 当季 + 次季 | 面向高流动性 ETF/法币标的（参考 QQQ/USD）的欧式现金交割单腿期权 | USDT 本位线性永续，逐仓保证金与 mark price 风险 | 现货交易，预冻结、maker/taker 手续费与按资产结算 | 基于现有现货标的（GBP/USD、SPYI/USD、XAU/USD）的现货网格策略：等差价格阶梯、独立策略子账户、TP/SL、运行中追加/提取资金。**状态：账本/BFF/终端 MVP 与成交驱动补单、准入控制、网格 observer、终端完整对齐已上线；专用私有流推送仍在实现中** |
+| **核心账本** | [`delivery_ledger/`](./delivery_ledger/README.md) — 独立 OpenRaft group，wire **v1**、snapshot **v1**（`MRDLVSNAP`） | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire **v3**、snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v9** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v10**、snapshot **v14** | [`grid-core/`](./grid-core/README.md) 纯状态机 + [`ledger/`](./ledger/README.md) 策略子账户、成交驱动网格生命周期与准入控制（wire **v10**、snapshot **v14**） |
 | **下单链路** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → 反向仓位 | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → 现货账本策略子账户与子订单 intent → dispatcher → engine（post-only 阶梯）；成交回补钩子待接入 |
 | **风险模型** | 逐仓币本位保证金、无 funding、mark 触发强平/ADL、close-only 截止、到期窗口结算与保险/短缺 | 压力 IM/MM、5×/8× 卖方上限、close-only 与强制平仓 | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 独立策略账户、base/quote 资金包络、确定性 `required_reserve`/`takeable`、标的 tick/lot 规则、复制策略与 kill switch |
 | **特色能力** | 当季 + 次季带日期选择器、30 分钟指数均值结算、现货↔交割币本位桥、worker supervisor、`DeliveryLedgerService` cell | Chain-first 终端、500 档窗口化链、每日到期轮换、兼容 API | Mark 触发 TP/SL、多场所 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 确定性 `grid-core`、`AccountOwner::Strategy` 子账户、`/api/v1/grids` 路由、Spot Grid 终端（`?view=grid`）、GBP/USD、SPYI/USD 与 XAU/USD 实盘标的；详见 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
@@ -435,8 +437,8 @@ maker/taker 手续费。
 [`grid-core/`](./grid-core/README.md) 状态机之上。BFF `/api/v1/grids` 路由和 Spot Grid 终端工作区
 （`?view=grid`）已在现有现货标的（GBP/USD、SPYI/USD、XAU/USD）上线：终端采用主流现货网格工作流，提供
 实时 5m K 线与网格价位覆盖、带指示性收益/单格下单量预览的分步创建票据，以及可筛选的 **My Grids**
-策略组合、生命周期操作和运行中追加/提取资金。成交驱动补单、网格 observer 和私有流网格推送仍在
-实现中；详见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、
+策略组合、生命周期操作和运行中追加/提取资金。成交驱动补单、复制准入控制、无状态网格 observer、
+交互式图表区间控制、策略订单/成交/PnL/划转明细与共享 bot 组件已实现；专用私有流网格推送仍在推进中；详见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、
 [架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和
 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md)。
 
@@ -446,7 +448,7 @@ maker/taker 手续费。
   <a href="./docs/grid/grid-trading-architecture.html"><img src="./docs/grid/grid-trading-architecture.svg" alt="网格交易服务架构：原生网格 API 与终端连接无状态下单 BFF，三个产品账本 cell 各自拥有策略子账户或仓位、网格状态与 outbox，现有 dispatcher、撮合引擎与 ingestor 通过共享 grid-core 完成原子成交结算，grid-observer 读取公开行情并提交带证据的决策，控制平面复用现有产品 release train" width="1000"></a>
 </p>
 
-<p align="center"><em>产品账本原生网格架构（方案 C）：每个产品账本拥有策略子账户、网格状态、子订单 intent 与通过共享确定性 <code>grid-core</code> 完成的原子成交回调；现有 dispatcher/ingestor 仍是唯一引擎路径，<code>grid-observer</code> 提交带证据的决策，控制平面复用现有产品 release train。目标架构：现货账本/BFF/终端 MVP 已上线，永续/交割适配器与 <code>grid-observer</code> 仍在实现中。🖼️ <a href="./docs/grid/grid-trading-architecture.html">打开交互图</a> · <a href="./docs/grid/GRID_TRADING_ARCHITECTURE.md">架构设计</a>。</em></p>
+<p align="center"><em>产品账本原生网格架构（方案 C）：每个产品账本拥有策略子账户、网格状态、子订单 intent 与通过共享确定性 <code>grid-core</code> 完成的原子成交回调；现有 dispatcher/ingestor 仍是唯一引擎路径，<code>grid-observer</code> 提交带证据的决策，控制平面复用现有产品 release train。目标架构：现货账本/BFF/终端 MVP、成交补单、准入控制与 <code>grid-observer</code> 已上线，永续/交割适配器仍在实现中。🖼️ <a href="./docs/grid/grid-trading-architecture.html">打开交互图</a> · <a href="./docs/grid/GRID_TRADING_ARCHITECTURE.md">架构设计</a>。</em></p>
 
 ![实时 OrbStack Spot Grid 终端：GBP/USD 区间图表、现货网格创建票据和运行中的网格组合](./docs/grid/trading-terminal-grid.png)
 
@@ -596,6 +598,10 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 `try_send`，慢订阅者不会阻塞 `apply`。现货路径在 `PlaceIntent` 持久化后返回 `202`；永续路径在
 `PlacePerpIntent` 预留保证金后返回；交割路径在 `PlaceDeliveryIntent` 预留币本位抵押品后返回。
 账本 API 合并并发 submit，用缓冲池化的零拷贝 `Bytes` 信封保持原有 postcard wire 版本，outbox dispatcher（复制 claim/lease）是唯一引擎写入者。
+已提交的现货订单/成交与永续订单/成交/划转历史可由现货 `projector` 和 `perp-projector` 异步投影到
+PostgreSQL。配置 `PROJECTION_DATABASE_URL` 后，BFF 的 `/api/v3/allOrders`、`/api/v3/myTrades`、
+`/fapi/v1/allOrders`、`/fapi/v1/userTrades` 和 `/fapi/v1/income` 由 keyset 分页 SQL 历史提供；
+未配置时回退到内存保留窗口。
 
 <a name="快速开始"></a>
 ## 🚀 快速开始
@@ -623,8 +629,9 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 - 一个 NATS 行情服务、一个下单 BFF 和一个交易终端，通过 ingress-nginx 控制器与受管 Docker 前门
   发布到本机回环端口 8080/8099/18081；
 - 实时外部永续 mark（多场所：Bybit + Gate 等）、交割 mark（现货指数，实时失败保持不健康且不发布 `mockIndex`）、
-  QQQ/USD 指数（Yahoo，CNBC 兜底）和 SPYI/USD mark（Yahoo、CNBC、Nasdaq；`spyiusd@markPrice@1s`），以及
-  永续 funding/liquidation worker 和按 cell 管理的交割 worker supervisor；
+  QQQ/USD 指数（Yahoo，CNBC 兜底）、SPYI/USD mark（Yahoo、CNBC、Nasdaq；`spyiusd@markPrice@1s`）和
+  XAU/USD mark（api.gold-api.com，CNBC 兜底；`xauusd@markPrice@1s`），以及永续 funding/liquidation
+  worker 和按 cell 管理的交割 worker supervisor；
 - 单节点 TDengine 历史行情存储，终端可以加载历史 K 线；
 - 只管理该命名空间的 manager/operator 控制平面，并链接到每个内嵌账本 Web UI。
 
@@ -742,6 +749,13 @@ cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 `place_bound_all` 异步行包含每笔新建 `httpx.Client` 及 5 ms 轮询，不是服务端等待指标。当前 HEAD 的
 release 订单簿/引擎重新基线见下表；更早的 per-hop/持久化/存储章节均为历史记录。
 
+**架构加固（2026-12-31）。** 针对 20 项性能/架构评审发现，已修复 18 项并滚动到 OrbStack 实验环境
+`0.5.0-perfarch1`；剩余两项在 [`TODO.md`](./TODO.md) 中跟踪（#69e 的持久化逐档网格子订单索引；
+#38b 的 apply 路径外投影负载捕获）。本轮加入分块投影快照重同步、账本快照 copy-on-write、引擎增量
+查找/清理索引、BFF 有界订单簿/历史读与 SQL keyset 分页、带 Lease fence 的 operator reconcile 和有界
+探测、分页发现及终端图表增量更新；新增定向回归测试，不提出新的端到端容量声明。完整发现、证据与
+后续项见 [评审报告](./reports/performance-architecture-review-2026-12-31.md)。
+
 **小体积。** 完整 12 进程的现货 + 永续 Rust 路径——两个引擎、两个账本、BFF、行情服务和 worker——
 在 release 且无终端时约 **153 MiB RSS**（debug demo、两个模拟器交易时约 **257 MiB**）。`top` 采样
 繁忙的撮合和 ingestion 进程各 1–2% CPU。Vite dev server 是独立的约 130 MiB 开发进程；生产由 nginx
@@ -844,7 +858,7 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 - [期权账本验收](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) — 100k/1M 仓位规模、快照、读/apply、BFF 冷缓存和 worker 滚动证据。
 - [期权系统设计](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — V1 组件架构、contract-family supervisor、独立账本、定价/风险和到期结算。
 - [期权调研](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — 精简的市场/功能调研、设计原则、复用映射和决策 O1–O12。
-- [网格交易——设计与实现中](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP 优先的实施计划与当前状态（账本/BFF/终端 MVP 已上线；成交补单钩子、observer、私有流推送仍在实现中）；另见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、[架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和 [决策记录](./docs/grid/GRID_TRADING_DECISIONS.md)。
+- [网格交易——设计与实现中](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP 优先的实施计划与当前状态（账本/BFF/终端 MVP、成交补单钩子、准入控制、observer 与终端对齐已上线；专用私有流推送仍在实现中）；另见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、[架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和 [决策记录](./docs/grid/GRID_TRADING_DECISIONS.md)。
 
 **共享平台**
 - [引擎 README](./match_engine/README_CN.md) — 构建/运行、引擎配置和内部结构。
@@ -861,6 +875,7 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 - [历史 K 线](./docs/HISTORICAL_BARS.md) — TDengine schema、精确 decimal 契约、HA 契约和测量。
 - [测试](./docs/TESTING.md) — 集群套件、回放矩阵和故障测试。
 - [性能](./docs/PERFORMANCE.md) — 测量基线、方法和生产调优。
+- [性能与架构评审（2026-12-31）](./reports/performance-architecture-review-2026-12-31.md) — 发现、解决状态、剩余后续项和 OrbStack 实验环境滚动记录。
 - [下单基准](./docs/ORDER_SYSTEM_BENCH.md) — ledger-only 下单吞吐、fsync 模式和 execution 延迟。
 - [Queue-of-queues 合批](./docs/QUEUE_OF_QUEUES.md) — submit coalescer 和 dispatcher/ingestor 合批设计。
 - [Kubernetes 行情](./docs/AERON_K8S_MESSAGE_BUS.md) — 消息总线、multicast 约束和 scale-out profile。

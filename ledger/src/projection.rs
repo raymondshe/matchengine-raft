@@ -19,12 +19,16 @@ use crate::state::AccountOwner;
 use crate::state::Bucket;
 use crate::state::Hold;
 use crate::types::AccountView;
+use crate::types::AssetId;
+use crate::types::FillKey;
 use crate::types::HoldId;
 use crate::types::OrderId;
 use crate::types::OrderIntent;
 use crate::types::OrderSide;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
+use crate::types::TargetId;
+use crate::types::UserId;
 
 /// Durable client order id enclosed with an order projection row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,17 +37,79 @@ pub struct ProjectedOrder {
     pub client_order_id: Option<String>,
 }
 
+/// One user-facing fill leg captured for durable trade history.
+///
+/// Spot and perp fills are stored one row per participating order (so a
+/// same-shard fill emits two rows, while a cross-shard routed fill emits one
+/// row on each shard). `order_sequence` is the engine sequence at fill time
+/// and `side` is the local order's side. `time_ms` follows the existing BFF
+/// contract: the taker order's intake timestamp, shared by both legs when
+/// both are present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedFill {
+    pub target: TargetId,
+    pub engine_id: u64,
+    pub log_index: u64,
+    pub ordinal: u32,
+    pub order_id: OrderId,
+    pub order_sequence: u64,
+    pub user: UserId,
+    pub client_order_id: Option<String>,
+    pub side: OrderSide,
+    pub is_maker: bool,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub notional: Fixed,
+    pub fee: Fixed,
+    pub fee_asset: AssetId,
+    pub realized_pnl: Fixed,
+    pub time_ms: u64,
+}
+
+impl ProjectedFill {
+    pub fn fill_key(&self) -> FillKey {
+        (self.target, self.engine_id, self.log_index, self.ordinal)
+    }
+
+    pub fn trade_id(&self) -> u64 {
+        self.log_index
+            .saturating_mul(1_000)
+            .saturating_add(u64::from(self.ordinal))
+    }
+}
+
 /// One applied command sequence's projection delta.
 ///
 /// A `Some` row is an upsert of the authoritative ledger row at the end of the
-/// sequence; `None` is a delete. Entries are sorted by key for deterministic
-/// transaction plans and test comparisons.
+/// sequence; `None` is a delete. `order_history` contains append-only upserts
+/// of every order touched by the sequence, including the final row captured
+/// when retention prunes an order. `fills` contains fill legs applied by the
+/// sequence. Entries are sorted for deterministic transaction plans and test
+/// comparisons.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionDelta {
     pub accounts: Vec<(AccountKey, Option<Fixed>)>,
     pub holds: Vec<(HoldId, Option<Hold>)>,
     pub orders: Vec<(OrderId, Option<ProjectedOrder>)>,
     pub outbox: Vec<((OrderId, OutboxKind), Option<OutboxRecord>)>,
+    /// Append-only history upserts. Never contains tombstones: retention
+    /// deletes from the current-state table, not from historical order reads.
+    pub order_history: Vec<(OrderId, ProjectedOrder)>,
+    /// Append-only user fill legs.
+    pub fills: Vec<ProjectedFill>,
+}
+
+impl ProjectedFill {
+    fn sort_key(&self) -> (TargetId, u64, u64, u32, OrderId, bool) {
+        (
+            self.target,
+            self.engine_id,
+            self.log_index,
+            self.ordinal,
+            self.order_id,
+            self.is_maker,
+        )
+    }
 }
 
 impl ProjectionDelta {
@@ -52,6 +118,8 @@ impl ProjectionDelta {
             && self.holds.is_empty()
             && self.orders.is_empty()
             && self.outbox.is_empty()
+            && self.order_history.is_empty()
+            && self.fills.is_empty()
     }
 
     pub fn sort(&mut self) {
@@ -59,6 +127,8 @@ impl ProjectionDelta {
         self.holds.sort_unstable_by_key(|(id, _)| *id);
         self.orders.sort_unstable_by_key(|(id, _)| *id);
         self.outbox.sort_unstable_by_key(|(key, _)| *key);
+        self.order_history.sort_unstable_by_key(|(id, _)| *id);
+        self.fills.sort_unstable_by_key(ProjectedFill::sort_key);
     }
 }
 
@@ -101,6 +171,15 @@ pub struct ProjectionSnapshot {
 }
 
 impl ProjectionSnapshot {
+    /// Sorts every row collection by its stable key. Snapshot capture can copy
+    /// the rows under the state lock and do this O(n log n) work afterwards.
+    pub fn sort(&mut self) {
+        self.accounts.sort_unstable_by_key(|(key, _)| *key);
+        self.holds.sort_unstable_by_key(|(id, _)| *id);
+        self.orders.sort_unstable_by_key(|(id, _)| *id);
+        self.outbox.sort_unstable_by_key(|(key, _)| *key);
+    }
+
     /// Folds a delta page into this snapshot for in-memory validation/tests.
     pub fn apply_entry(&mut self, entry: &ProjectionEntry) {
         for (key, value) in &entry.delta.accounts {
@@ -169,8 +248,22 @@ impl ProjectionSnapshot {
             holds: self.holds.into_iter().map(|(k, v)| (k, Some(v))).collect(),
             orders: self.orders.into_iter().map(|(k, v)| (k, Some(v))).collect(),
             outbox: self.outbox.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+            order_history: Vec::new(),
+            fills: Vec::new(),
         }
     }
+}
+
+/// One byte range of a postcard-encoded [`ProjectionSnapshot`]. A projector
+/// accumulates chunks until `next_offset` is `None`, decodes the complete
+/// snapshot, and then replaces the current-state tables in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionSnapshotChunk {
+    pub seq: u64,
+    pub offset: u64,
+    pub next_offset: Option<u64>,
+    pub total_len: u64,
+    pub data: Vec<u8>,
 }
 
 /// One `ProjectionFeed` page returned by the ledger API.
@@ -192,6 +285,14 @@ pub struct ProjectionFeedPage {
 impl ProjectionFeedPage {
     pub fn is_up_to_date(&self) -> bool {
         self.snapshot.is_none() && self.entries.is_empty()
+    }
+
+    /// True when the caller is outside the journal window and needs the
+    /// chunked snapshot RPC before it can apply more entries.
+    pub fn needs_snapshot(&self) -> bool {
+        self.snapshot.is_none()
+            && self.entries.is_empty()
+            && (self.after_seq > self.head_seq || self.after_seq < self.floor_seq)
     }
 }
 
@@ -470,8 +571,36 @@ mod tests {
                     }),
                 )],
                 outbox: vec![((10, OutboxKind::Submit), Some(record))],
+                order_history: vec![(
+                    10,
+                    ProjectedOrder {
+                        intent: order,
+                        client_order_id: Some("history".to_string()),
+                    },
+                )],
+                fills: vec![ProjectedFill {
+                    target: 1,
+                    engine_id: 1,
+                    log_index: 7,
+                    ordinal: 2,
+                    order_id: 10,
+                    order_sequence: 3,
+                    user: 7,
+                    client_order_id: Some("history".to_string()),
+                    side: OrderSide::Buy,
+                    is_maker: false,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(1),
+                    notional: Fixed::from_units(100),
+                    fee: Fixed::ZERO,
+                    fee_asset: 12,
+                    realized_pnl: Fixed::ZERO,
+                    time_ms: 1_700_000_000_000,
+                }],
             },
         };
+        assert_eq!(entry.delta.fills[0].fill_key(), (1, 1, 7, 2));
+        assert_eq!(entry.delta.fills[0].trade_id(), 7_002);
         snapshot.apply_entry(&entry);
         assert_eq!(snapshot.seq, 2);
         // The duplicate key_a tombstone/list entry applies in vector order to
@@ -499,6 +628,8 @@ mod tests {
                     ((10, OutboxKind::Submit), None),
                     ((11, OutboxKind::Submit), None),
                 ],
+                order_history: Vec::new(),
+                fills: Vec::new(),
             },
         };
         snapshot.apply_entry(&delete);
@@ -531,6 +662,8 @@ mod tests {
                 ((2, OutboxKind::Cancel), None),
                 ((1, OutboxKind::Submit), None),
             ],
+            order_history: Vec::new(),
+            fills: Vec::new(),
         };
         delta.sort();
         assert_eq!(

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Live GBP/USD spot grid demo on the OrbStack match-quickstart lab.
 #
-# Expects the spot ledger services to run the grid-aware image (wire v9 /
-# snapshot v12). Drives the grid through the ledger gRPC API via
+# Expects the spot ledger services to run the grid-aware image (wire v10 /
+# snapshot v14). Drives the grid through the ledger gRPC API via
 # `ledger/examples/spot_grid_lab.rs` on the existing gbpusd target.
 #
 # Usage: ./scripts/demo-spot-grid.sh [quick-spot-ledger-1|quick-spot-ledger]

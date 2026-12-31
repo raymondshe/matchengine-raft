@@ -14,6 +14,7 @@ pub mod client;
 mod console;
 pub mod dispatch;
 pub mod grid;
+pub mod grid_observer;
 pub mod ingest;
 pub mod ingest_status;
 pub mod lease;

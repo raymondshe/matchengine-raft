@@ -29,6 +29,8 @@ pub mod ingest;
 pub mod liquidation;
 pub mod mark;
 pub mod network;
+pub mod projection;
+pub mod projector;
 pub mod read_budget;
 pub mod state;
 pub mod status;

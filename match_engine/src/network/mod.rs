@@ -12,11 +12,13 @@ pub mod read_policy;
 /// `BasicNode.addr` keeps one meaning (the API address) for every node.
 pub const RAFT_PORT_OFFSET: u16 = 1000;
 
-/// Maximum snapshot size accepted by the gRPC transport.
+/// Default maximum snapshot size enforced by the builder and gRPC transport.
 ///
-/// The receiver streams chunks into a staging file and checks the running
-/// total before each write, so a peer cannot grow memory without bound. The
-/// staged file is validated before the state machine installs it.
+/// The snapshot builder refuses to write, retain or install a larger body; the
+/// sender refuses to ship one; and the receiver streams chunks into a staging
+/// file and checks the running total before each write, so a peer cannot grow
+/// memory without bound. Nodes can lower or raise this with
+/// `StorageConfig::max_snapshot_bytes`, but every voter must use the same value.
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Derives the Raft transport address from the public API address.

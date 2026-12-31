@@ -38,6 +38,19 @@ export interface Bar {
   closed: boolean;
 }
 
+/** Value equality for two immutable bar snapshots. */
+export function barsEqual(left: Bar, right: Bar): boolean {
+  return (
+    left.time === right.time &&
+    left.open === right.open &&
+    left.high === right.high &&
+    left.low === right.low &&
+    left.close === right.close &&
+    left.volume === right.volume &&
+    left.closed === right.closed
+  );
+}
+
 /** Newest windows kept per interval; older ones fall off the left edge. */
 const MAX_WINDOWS = 1_800;
 
@@ -47,15 +60,24 @@ function isInterval(label: string): label is BarInterval {
 
 export class BarStore {
   private windows = new Map<BarInterval, Map<number, Bar>>();
+  // Per-interval dirty versions. `series` caches its ascending snapshot and
+  // returns the same array reference until the interval actually changes, so
+  // 10 Hz consumers can skip sorting, copying and repainting idle charts.
+  private versions = new Map<BarInterval, number>();
+  private snapshots = new Map<BarInterval, { version: number; bars: Bar[] }>();
 
   reset(): void {
     this.windows.clear();
+    for (const label of Object.keys(BAR_INTERVALS_MS) as BarInterval[]) {
+      this.touch(label);
+    }
   }
 
   /** Folds one trade print into every interval. */
   addTrade(tsMs: number, price: number, volume: number): void {
     if (!Number.isFinite(tsMs) || tsMs <= 0 || !Number.isFinite(price) || price <= 0) return;
     const size = Number.isFinite(volume) && volume > 0 ? volume : 0;
+    const changed: BarInterval[] = [];
 
     for (const label of Object.keys(BAR_INTERVALS_MS) as BarInterval[]) {
       const intervalMs = BAR_INTERVALS_MS[label];
@@ -65,10 +87,21 @@ export class BarStore {
       if (bar) {
         // A server/history bar marked closed is final; trades never rewrite it.
         if (bar.closed) continue;
-        bar.high = Math.max(bar.high, price);
-        bar.low = Math.min(bar.low, price);
-        bar.close = price;
-        bar.volume += size;
+        // Store a fresh snapshot instead of mutating in place: a previously
+        // published array keeps the values the chart last painted, which is
+        // what lets incremental updates diff only the tail.
+        const next: Bar = {
+          time,
+          open: bar.open,
+          high: Math.max(bar.high, price),
+          low: Math.min(bar.low, price),
+          close: price,
+          volume: bar.volume + size,
+          closed: false,
+        };
+        if (barsEqual(bar, next)) continue;
+        book.set(time, next);
+        changed.push(label);
       } else {
         // Do not resurrect an older window as a live bar once a newer window
         // has already been declared closed by the service or history.
@@ -82,8 +115,10 @@ export class BarStore {
         if (superseded) continue;
         book.set(time, { time, open: price, high: price, low: price, close: price, volume: size, closed: false });
         this.trim(book);
+        changed.push(label);
       }
     }
+    for (const label of changed) this.touch(label);
   }
 
   /**
@@ -100,9 +135,13 @@ export class BarStore {
     if (!numbers.every((value) => Number.isFinite(value)) || bar.time <= 0) return;
 
     const book = this.book(interval);
-    if (book.get(bar.time)?.closed) return;
-    book.set(bar.time, { ...bar });
+    const existing = book.get(bar.time);
+    if (existing?.closed) return;
+    const next: Bar = { ...bar };
+    if (existing && barsEqual(existing, next)) return;
+    book.set(bar.time, next);
     this.trim(book);
+    this.touch(interval);
   }
 
   /**
@@ -115,20 +154,41 @@ export class BarStore {
   applyHistoryBars(interval: string, bars: Bar[]): void {
     if (!isInterval(interval) || !bars.length) return;
     const book = this.book(interval);
+    let changed = false;
     for (const bar of bars) {
       if (!Number.isFinite(bar.time) || bar.time <= 0) continue;
       const existing = book.get(bar.time);
       if (existing?.closed && !bar.closed) continue;
-      book.set(bar.time, { ...bar });
+      const next: Bar = { ...bar };
+      if (existing && barsEqual(existing, next)) continue;
+      book.set(bar.time, next);
+      changed = true;
     }
-    this.trim(book);
+    if (changed) {
+      this.trim(book);
+      this.touch(interval);
+    }
   }
 
-  /** Ascending-time copy for the chart. */
+  /** Monotonic per-interval dirty version; unchanged intervals keep their value. */
+  version(interval: BarInterval): number {
+    return this.versions.get(interval) ?? 0;
+  }
+
+  /**
+   * Ascending-time snapshot for the chart. Returns the same array reference
+   * while the interval has not changed since the previous call.
+   */
   series(interval: BarInterval): Bar[] {
+    const version = this.version(interval);
+    const cached = this.snapshots.get(interval);
+    if (cached && cached.version === version) return cached.bars;
     const book = this.windows.get(interval);
-    if (!book) return [];
-    return [...book.values()].sort((left, right) => left.time - right.time);
+    const bars = book
+      ? [...book.values()].sort((left, right) => left.time - right.time)
+      : [];
+    this.snapshots.set(interval, { version, bars });
+    return bars;
   }
 
   private book(interval: BarInterval): Map<number, Bar> {
@@ -144,5 +204,33 @@ export class BarStore {
     if (book.size <= MAX_WINDOWS) return;
     const oldest = [...book.keys()].sort((left, right) => left - right);
     for (const time of oldest.slice(0, book.size - MAX_WINDOWS)) book.delete(time);
+  }
+
+  private touch(interval: BarInterval): void {
+    this.versions.set(interval, this.version(interval) + 1);
+  }
+}
+
+/** A chart subscriber that remembers the last snapshot it was handed. */
+export interface BarSubscriber {
+  interval: BarInterval;
+  handler: (bars: Bar[]) => void;
+  last?: Bar[];
+}
+
+/**
+ * Hands each subscriber its interval snapshot only when the store's dirty
+ * version changed since the previous publication.
+ */
+export function publishBars(
+  store: BarStore,
+  subscribers: Iterable<BarSubscriber>,
+  force = false,
+): void {
+  for (const subscriber of subscribers) {
+    const next = store.series(subscriber.interval);
+    if (!force && next === subscriber.last) continue;
+    subscriber.last = next;
+    subscriber.handler(next);
   }
 }

@@ -1880,6 +1880,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-postgres",
  "tokio-stream",
  "tonic",
  "tonic-prost",
@@ -1953,6 +1954,7 @@ dependencies = [
  "serde_urlencoded",
  "sha2 0.10.9",
  "tokio",
+ "tokio-postgres",
  "tonic",
 ]
 

@@ -5,22 +5,33 @@ import { test } from "node:test";
 
 import {
   EMPTY_GRID_FORM,
+  adjustGridRange,
   buildGridCreateBody,
   canRunGridAction,
   defaultsForTarget,
   formatGridPrice,
+  formatGridPriceText,
   gridBandPreview,
   gridIsLiveStatus,
+  gridLiveFrameAction,
+  gridOrderIsTerminal,
+  gridOrderStateLabel,
   gridRangePercent,
   gridRules,
   gridStatusLabel,
   gridStatusTone,
   gridValuesPreview,
+  newGridTransferId,
+  nudgeGridRange,
   parseGridKlines,
+  pnlTone,
+  shortGridId,
+  snapGridPrice,
   validateGridForm,
   type GridFormValues,
   type GridTarget,
 } from "../src/lib/grid";
+import { BOT_PRODUCTS, botProductLabel } from "../src/components/bots/BotWidgets";
 import { parseStoredView } from "../src/lib/persistence";
 import { resolveInitialView } from "../src/lib/session";
 
@@ -222,4 +233,56 @@ test("live grid filter includes active, armed, paused and stopping states", () =
   assert.equal(gridIsLiveStatus("completed"), false);
   assert.equal(gridIsLiveStatus("failed"), false);
   assert.equal(gridIsLiveStatus("stopped"), false);
+});
+
+
+test("chart range controls snap drags to tick, clamp collisions and nudge by keyboard", () => {
+  assert.deepEqual(snapGridPrice(1.300014, "0.00001", 5), { value: 1.30001, text: "1.30001" });
+  assert.deepEqual(snapGridPrice(1.300016, "0.00001", 5), { value: 1.30002, text: "1.30002" });
+  assert.equal(snapGridPrice(0, "0.00001", 5), null);
+  assert.equal(snapGridPrice(1, "0", 5), null);
+  const lowered = adjustGridRange(1.298, 1.302, "lower", 1.299014, "0.00001", 5);
+  assert.deepEqual(lowered, { lower: "1.29901", upper: "1.30200" });
+  const clampedLower = adjustGridRange(1.298, 1.302, "lower", 1.4, "0.00001", 5);
+  assert.deepEqual(clampedLower, { lower: "1.30199", upper: "1.30200" });
+  const clampedUpper = adjustGridRange(1.298, 1.302, "upper", 1.1, "0.00001", 5);
+  assert.deepEqual(clampedUpper, { lower: "1.29800", upper: "1.29801" });
+  assert.deepEqual(
+    nudgeGridRange(1.298, 1.302, "upper", 2, "0.00001", 5),
+    { lower: "1.29800", upper: "1.30202" },
+  );
+  assert.equal(adjustGridRange(1.302, 1.298, "lower", 1.3, "0.00001", 5), null);
+  assert.equal(nudgeGridRange(1.298, 1.302, "lower", 0.5, "0.00001", 5), null);
+});
+
+test("live frame filter refresh triggers and order labels cover detail views", () => {
+  assert.equal(gridLiveFrameAction({ e: "executionReport" }), "refresh");
+  assert.equal(gridLiveFrameAction({ e: "ORDER_TRADE_UPDATE" }), "refresh");
+  assert.equal(gridLiveFrameAction({ e: "ACCOUNT_UPDATE" }), "refresh");
+  assert.equal(gridLiveFrameAction({ type: "assets" }), "refresh");
+  assert.equal(gridLiveFrameAction({ type: "resync" }), "refresh");
+  assert.equal(gridLiveFrameAction({ e: "SNAPSHOT" }), "ignore");
+  assert.equal(gridLiveFrameAction({ type: "events" }), "ignore");
+  assert.equal(gridLiveFrameAction("not-json"), "ignore");
+  assert.equal(gridOrderStateLabel("partially_filled"), "Partially filled");
+  assert.equal(gridOrderStateLabel("weird"), "weird");
+  assert.equal(gridOrderIsTerminal("filled"), true);
+  assert.equal(gridOrderIsTerminal("open"), false);
+  assert.equal(pnlTone("1.5"), "buy");
+  assert.equal(pnlTone("-0.2"), "sell");
+  assert.equal(pnlTone("0"), "");
+  assert.equal(shortGridId("1234567890abcdef", 4), "…cdef");
+  assert.equal(shortGridId("abc", 4), "abc");
+  assert.equal(formatGridPriceText("1.3", 5), "1.30000");
+  assert.equal(formatGridPriceText("-2.50", 2), "-2.50");
+  assert.equal(formatGridPriceText("bad", 2), "bad");
+  const id = newGridTransferId(7);
+  assert.ok(id.startsWith("grid-7-"));
+});
+
+test("shared bot widgets advertise all three product terminals", () => {
+  assert.deepEqual([...BOT_PRODUCTS], ["spot", "perpetual", "delivery"]);
+  assert.equal(botProductLabel("spot"), "Spot");
+  assert.equal(botProductLabel("perpetual"), "Perpetual");
+  assert.equal(botProductLabel("delivery"), "Delivery");
 });

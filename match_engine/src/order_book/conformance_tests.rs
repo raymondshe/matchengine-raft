@@ -1696,3 +1696,190 @@ fn trailing_stop_index_updates_every_stop_on_a_print() {
     assert_eq!(1, book.stops.len());
     book.assert_indexes_consistent();
 }
+
+/// A print only improves a buy trailing stop's low-water mark or a sell
+/// stop's high-water mark. The other side's reference must stay untouched
+/// while the trigger index still elects on a retrace.
+#[test]
+fn trailing_stop_references_only_improve_on_their_own_side() {
+    let mut book = OrderBook::new();
+    let mut ask = Order::new(OrderSide::Sell, 100.0, 1.0, 0);
+    book.execute_order(&mut ask);
+    let mut taker = order_with(OrderSide::Buy, 0.0, 1.0, |order| {
+        order.live = OrderType::Market;
+    });
+    book.execute_order(&mut taker);
+    assert_eq!(Some(Fixed::from(100)), book.last_trade_price);
+
+    let mut buy_stop = order_with(OrderSide::Buy, 0.0, 2.0, |order| {
+        order.live = OrderType::Market;
+        order.trail_offset = Fixed::from(50);
+    });
+    let mut sell_stop = order_with(OrderSide::Sell, 0.0, 2.0, |order| {
+        order.live = OrderType::Market;
+        order.trail_offset = Fixed::from(1);
+    });
+    assert!(book.execute_order(&mut buy_stop).parked);
+    assert!(book.execute_order(&mut sell_stop).parked);
+    assert_eq!(
+        Fixed::from(100),
+        book.stops[&buy_stop.sequence].trail_reference
+    );
+    assert_eq!(Fixed::from(150), book.stops[&buy_stop.sequence].stop_price);
+    assert_eq!(
+        Fixed::from(100),
+        book.stops[&sell_stop.sequence].trail_reference
+    );
+    assert_eq!(Fixed::from(99), book.stops[&sell_stop.sequence].stop_price);
+
+    // A higher print raises only the sell stop's high-water reference.
+    let mut ask = Order::new(OrderSide::Sell, 105.0, 1.0, 0);
+    book.execute_order(&mut ask);
+    let mut taker = order_with(OrderSide::Buy, 0.0, 1.0, |order| {
+        order.live = OrderType::Market;
+    });
+    assert!(book.execute_order(&mut taker).triggers.is_empty());
+    assert_eq!(
+        Fixed::from(100),
+        book.stops[&buy_stop.sequence].trail_reference
+    );
+    assert_eq!(Fixed::from(150), book.stops[&buy_stop.sequence].stop_price);
+    assert_eq!(
+        Fixed::from(105),
+        book.stops[&sell_stop.sequence].trail_reference
+    );
+    assert_eq!(Fixed::from(104), book.stops[&sell_stop.sequence].stop_price);
+    book.assert_indexes_consistent();
+
+    // A retrace elects the sell stop (now trailing 104) without moving the buy
+    // stop's low-water reference.
+    let mut ask = Order::new(OrderSide::Sell, 103.0, 1.0, 0);
+    book.execute_order(&mut ask);
+    let mut taker = order_with(OrderSide::Buy, 0.0, 1.0, |order| {
+        order.live = OrderType::Market;
+    });
+    let outcome = book.execute_order(&mut taker);
+    assert_eq!(1, outcome.triggers.len());
+    assert_eq!(sell_stop.sequence, outcome.triggers[0].stop.sequence);
+    assert_eq!(
+        Fixed::from(100),
+        book.stops[&buy_stop.sequence].trail_reference
+    );
+    assert_eq!(Fixed::from(150), book.stops[&buy_stop.sequence].stop_price);
+    book.assert_indexes_consistent();
+
+    // A lower print now improves the buy stop's reference and trigger.
+    let mut ask = Order::new(OrderSide::Sell, 95.0, 1.0, 0);
+    book.execute_order(&mut ask);
+    let mut taker = order_with(OrderSide::Buy, 0.0, 1.0, |order| {
+        order.live = OrderType::Market;
+    });
+    assert!(book.execute_order(&mut taker).triggers.is_empty());
+    assert_eq!(
+        Fixed::from(95),
+        book.stops[&buy_stop.sequence].trail_reference
+    );
+    assert_eq!(Fixed::from(145), book.stops[&buy_stop.sequence].stop_price);
+    book.assert_indexes_consistent();
+}
+
+/// Repricing uses the pass's captured references and only visits pegs whose
+/// own reference moved: a last-trade print does not touch primary pegs, a
+/// bid move does not touch ask-referenced pegs, and an unavailable reference
+/// still cancels the peg that needs it.
+#[test]
+fn peg_pass_skips_pegs_whose_reference_did_not_change() {
+    let mut book = OrderBook::new();
+    let mut seed = Order::new(OrderSide::Sell, 105.0, 1.0, 0);
+    book.execute_order(&mut seed);
+    let mut taker = order_with(OrderSide::Buy, 0.0, 1.0, |order| {
+        order.live = OrderType::Market;
+    });
+    book.execute_order(&mut taker);
+    assert_eq!(Some(Fixed::from(105)), book.last_trade_price);
+
+    let mut bid = Order::new(OrderSide::Buy, 100.0, 1.0, 0);
+    let mut ask = Order::new(OrderSide::Sell, 110.0, 1.0, 0);
+    book.execute_order(&mut bid);
+    book.execute_order(&mut ask);
+
+    let mut primary_buy = order_with(OrderSide::Buy, 0.0, 2.0, |order| {
+        order.peg = Some(PegReference::Primary);
+    });
+    let mut primary_sell = order_with(OrderSide::Sell, 0.0, 2.0, |order| {
+        order.peg = Some(PegReference::Primary);
+    });
+    let mut last_buy = order_with(OrderSide::Buy, 0.0, 2.0, |order| {
+        order.peg = Some(PegReference::LastTrade);
+    });
+    assert_eq!(None, book.execute_order(&mut primary_buy).rejected);
+    assert_eq!(None, book.execute_order(&mut primary_sell).rejected);
+    assert_eq!(None, book.execute_order(&mut last_buy).rejected);
+    assert_eq!(Fixed::from(100), primary_buy.price);
+    assert_eq!(Fixed::from(110), primary_sell.price);
+    assert_eq!(Fixed::from(105), last_buy.price);
+    assert!(book.reprice_pegged().is_empty());
+    assert!(book.reprice_pegged().is_empty());
+    book.assert_indexes_consistent();
+
+    // Consume a transient non-pegged ask so only the last trade moves.
+    let mut transient = Order::new(OrderSide::Sell, 108.0, 1.0, 0);
+    book.execute_order(&mut transient);
+    let mut taker = order_with(OrderSide::Buy, 0.0, 1.0, |order| {
+        order.live = OrderType::Market;
+    });
+    book.execute_order(&mut taker);
+    let updates = book.reprice_pegged();
+    assert_eq!(1, updates.len());
+    let last_buy_sequence = match &updates[0] {
+        PegUpdate::Amended(amendment) => {
+            assert_eq!(last_buy.sequence, amendment.previous_sequence);
+            assert_eq!(Fixed::from(108), amendment.order.price);
+            assert_eq!(Some(PegReference::LastTrade), amendment.order.peg);
+            amendment.order.sequence
+        }
+        other => panic!("expected only the last-trade peg to amend, got {other:?}"),
+    };
+    assert!(book.reprice_pegged().is_empty());
+
+    // A better non-pegged bid moves only the primary buy peg.
+    let mut better_bid = Order::new(OrderSide::Buy, 101.0, 1.0, 0);
+    book.execute_order(&mut better_bid);
+    let updates = book.reprice_pegged();
+    assert_eq!(1, updates.len());
+    let primary_buy_sequence = match &updates[0] {
+        PegUpdate::Amended(amendment) => {
+            assert_eq!(primary_buy.sequence, amendment.previous_sequence);
+            assert_eq!(Fixed::from(101), amendment.order.price);
+            assert_eq!(Some(PegReference::Primary), amendment.order.peg);
+            amendment.order.sequence
+        }
+        other => panic!("expected only the primary buy peg to amend, got {other:?}"),
+    };
+    book.assert_indexes_consistent();
+
+    // Removing the only non-pegged ask makes that reference unavailable, so
+    // the primary sell peg is cancelled and the other pegs stay untouched.
+    assert!(book.cancel(&ask).is_some());
+    let updates = book.reprice_pegged();
+    assert_eq!(1, updates.len());
+    match &updates[0] {
+        PegUpdate::Cancelled { order, reason } => {
+            assert_eq!(primary_sell.sequence, order.sequence);
+            assert_eq!(RejectReason::PegReferenceUnavailable, *reason);
+        }
+        other => panic!("expected only the primary sell peg to cancel, got {other:?}"),
+    }
+    assert!(
+        book.bids
+            .values()
+            .any(|order| order.sequence == primary_buy_sequence)
+    );
+    assert!(
+        book.bids
+            .values()
+            .any(|order| order.sequence == last_buy_sequence),
+        "the last-trade peg remains on the bid side"
+    );
+    book.assert_indexes_consistent();
+}
