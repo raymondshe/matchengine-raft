@@ -26,6 +26,7 @@ use crate::api::pb::OutboxClaimRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::OutboxResponse;
 use crate::api::pb::PendingAmendsRequest;
+use crate::api::pb::ProjectionFeedRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::StateDigestRequest;
 use crate::api::pb::SubmitBatchRequest;
@@ -36,6 +37,7 @@ use crate::api::pb::TransferLeaderRequest;
 use crate::api::pb::WaitOrdersRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
+use crate::projection::ProjectionFeedPage;
 use crate::types::AccountView;
 use crate::types::LedgerCommand;
 use crate::types::LedgerResponse;
@@ -696,6 +698,29 @@ impl LedgerClient {
             decode_value(&response.payload).map_err(ClientError::Wire)?;
         self.note_seq(response.seq);
         Ok((orders, response.seq))
+    }
+
+    /// Fetches committed projection entries after `after_seq`, or a full
+    /// snapshot when the checkpoint is outside the ledger journal window.
+    /// Additive read; an older server returns Unimplemented.
+    pub async fn projection_feed(
+        &self,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<ProjectionFeedPage, ClientError> {
+        let request = ProjectionFeedRequest { after_seq, limit };
+        let mut client = self.read_client().await;
+        let response = match client.projection_feed(request).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.projection_feed(request).await?.into_inner()
+            }
+        };
+        let page: ProjectionFeedPage =
+            decode_value(&response.payload).map_err(ClientError::Wire)?;
+        self.note_seq(page.head_seq);
+        Ok(page)
     }
 
     pub async fn pending_outbox(&mut self, limit: u32) -> Result<Vec<OutboxRecord>, ClientError> {

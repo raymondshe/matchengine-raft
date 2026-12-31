@@ -19,7 +19,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![快照 v11](https://img.shields.io/badge/%E5%BF%AB%E7%85%A7-v11-blue.svg)](./docs)
 [![行情线格式 v7](https://img.shields.io/badge/%E8%A1%8C%E6%83%85%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
-[![现货账本 wire v8](https://img.shields.io/badge/%E7%8E%B0%E8%B4%A7%E8%B4%A6%E6%9C%AC%20wire-v8-blue.svg)](./ledger/README.md)
+[![现货账本 wire v9](https://img.shields.io/badge/%E7%8E%B0%E8%B4%A7%E8%B4%A6%E6%9C%AC%20wire-v9-blue.svg)](./ledger/README.md)
 [![永续 wire/snapshot v8](https://img.shields.io/badge/%E6%B0%B8%E7%BB%AD%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![期权 wire/snapshot v3](https://img.shields.io/badge/%E6%9C%9F%E6%9D%83%20wire%2Fsnapshot-v3-blue.svg)](./options_ledger/README.md)
 [![交割 wire/snapshot v1](https://img.shields.io/badge/%E4%BA%A4%E5%89%B2%20wire%2Fsnapshot-v1-blue.svg)](./delivery_ledger/README.md)
@@ -35,7 +35,7 @@ Matchengine Raft 是一个用 Rust 编写的**通用撮合、账本与清算基�
 
 > **网格交易——设计与实现中。** 平台正在设计和实现网格交易服务：产品账本原生策略子账户、纯确定性
 > `grid-core` 状态机、BFF `/api/v1/grids` 路由与 Spot Grid 终端工作区。账本/BFF/终端 MVP 已在现有
-> 现货标的（GBP/USD、SPYI/USD）上线；成交驱动补单、网格 observer 和私有流网格推送仍在实现中。
+> 现货标的（GBP/USD、SPYI/USD、XAU/USD）上线；成交驱动补单、网格 observer 和私有流网格推送仍在实现中。
 > 详见 [网格交易功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md) 与
 > [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md)。
 
@@ -92,11 +92,11 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
 
 | | 🚚 **交割合约服务** | 📈 **期权服务** | ♾️ **永续服务** | 💱 **现货服务** | 🧮 **网格交易服务** *(设计与实现中)* |
 |---|---|---|---|---|---|
-| **产品** | 带到期日、现金交割的反向（币本位保证金）季度合约，BTC/ETH 当季 + 次季 | 面向高流动性 ETF/法币标的（参考 QQQ/USD）的欧式现金交割单腿期权 | USDT 本位线性永续，逐仓保证金与 mark price 风险 | 现货交易，预冻结、maker/taker 手续费与按资产结算 | 基于现有现货标的（GBP/USD、SPYI/USD）的现货网格策略：等差价格阶梯、独立策略子账户、TP/SL、运行中追加/提取资金。**状态：账本/BFF/终端 MVP 已上线；成交驱动补单、网格 observer 和私有流推送仍在实现中** |
-| **核心账本** | [`delivery_ledger/`](./delivery_ledger/README.md) — 独立 OpenRaft group，wire **v1**、snapshot **v1**（`MRDLVSNAP`） | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire **v3**、snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v9** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v11** | [`grid-core/`](./grid-core/README.md) 纯状态机 + [`ledger/`](./ledger/README.md) 策略子账户与网格命令（wire **v8**、snapshot **v11**） |
+| **产品** | 带到期日、现金交割的反向（币本位保证金）季度合约，BTC/ETH 当季 + 次季 | 面向高流动性 ETF/法币标的（参考 QQQ/USD）的欧式现金交割单腿期权 | USDT 本位线性永续，逐仓保证金与 mark price 风险 | 现货交易，预冻结、maker/taker 手续费与按资产结算 | 基于现有现货标的（GBP/USD、SPYI/USD、XAU/USD）的现货网格策略：等差价格阶梯、独立策略子账户、TP/SL、运行中追加/提取资金。**状态：账本/BFF/终端 MVP 已上线；成交驱动补单、网格 observer 和私有流推送仍在实现中** |
+| **核心账本** | [`delivery_ledger/`](./delivery_ledger/README.md) — 独立 OpenRaft group，wire **v1**、snapshot **v1**（`MRDLVSNAP`） | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire **v3**、snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v9** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v9**、snapshot **v12** | [`grid-core/`](./grid-core/README.md) 纯状态机 + [`ledger/`](./ledger/README.md) 策略子账户与网格命令（wire **v9**、snapshot **v12**） |
 | **下单链路** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → 反向仓位 | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → 现货账本策略子账户与子订单 intent → dispatcher → engine（post-only 阶梯）；成交回补钩子待接入 |
 | **风险模型** | 逐仓币本位保证金、无 funding、mark 触发强平/ADL、close-only 截止、到期窗口结算与保险/短缺 | 压力 IM/MM、5×/8× 卖方上限、close-only 与强制平仓 | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 独立策略账户、base/quote 资金包络、确定性 `required_reserve`/`takeable`、标的 tick/lot 规则、复制策略与 kill switch |
-| **特色能力** | 当季 + 次季带日期选择器、30 分钟指数均值结算、现货↔交割币本位桥、worker supervisor、`DeliveryLedgerService` cell | Chain-first 终端、500 档窗口化链、每日到期轮换、兼容 API | Mark 触发 TP/SL、多场所 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 确定性 `grid-core`、`AccountOwner::Strategy` 子账户、`/api/v1/grids` 路由、Spot Grid 终端（`?view=grid`）、GBP/USD 与 SPYI/USD 实盘标的；详见 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
+| **特色能力** | 当季 + 次季带日期选择器、30 分钟指数均值结算、现货↔交割币本位桥、worker supervisor、`DeliveryLedgerService` cell | Chain-first 终端、500 档窗口化链、每日到期轮换、兼容 API | Mark 触发 TP/SL、多场所 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 确定性 `grid-core`、`AccountOwner::Strategy` 子账户、`/api/v1/grids` 路由、Spot Grid 终端（`?view=grid`）、GBP/USD、SPYI/USD 与 XAU/USD 实盘标的；详见 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
 | **快速体验** | `./scripts/quickstart-orbstack.sh` → `/?view=delivery` | `./scripts/quickstart-orbstack.sh` | `./scripts/demo-perp-mvp.sh` | `./scripts/demo-local-mvp.sh --terminal` | OrbStack 实验室 `/?view=grid` · `./scripts/demo-spot-grid.sh` |
 
 **流动性：** [liquidity-rs](https://github.com/raymondshe/liquidity-rs) 是本交易所的流动性方案，
@@ -433,7 +433,7 @@ maker/taker 手续费。
 
 网格交易是当前活跃的**产品线**，构建在现货账本的策略子账户与纯确定性的
 [`grid-core/`](./grid-core/README.md) 状态机之上。BFF `/api/v1/grids` 路由和 Spot Grid 终端工作区
-（`?view=grid`）已在现有现货标的（GBP/USD、SPYI/USD）上线：终端采用主流现货网格工作流，提供
+（`?view=grid`）已在现有现货标的（GBP/USD、SPYI/USD、XAU/USD）上线：终端采用主流现货网格工作流，提供
 实时 5m K 线与网格价位覆盖、带指示性收益/单格下单量预览的分步创建票据，以及可筛选的 **My Grids**
 策略组合、生命周期操作和运行中追加/提取资金。成交驱动补单、网格 observer 和私有流网格推送仍在
 实现中；详见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、
@@ -617,7 +617,7 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 
 `./scripts/quickstart-orbstack.sh` 在 `match-quickstart` 命名空间部署一套紧凑的、接近生产形态的栈：
 
-- 两个现货市场（GBP/USD 与 SPYI/USD）、一个永续（BTC/USDT）、BTC/USD 与 ETH/USD 交割合约（当季 + 次季）以及
+- 三个现货市场（GBP/USD、SPYI/USD 与 XAU/USD）、一个永续（BTC/USDT）、BTC/USD 与 ETH/USD 交割合约（当季 + 次季）以及
   一条实时 QQQ/USD 期权链，其每日到期日期由控制平面自动物化；
 - 现货、永续、交割（每个抵押币一个 cell）和期权各一个投票者的账本，每个引擎 shard 三个小投票者；
 - 一个 NATS 行情服务、一个下单 BFF 和一个交易终端，通过 ingress-nginx 控制器与受管 Docker 前门
@@ -650,10 +650,10 @@ BFF 和 clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户�
 端口转发 shell；`status` 显示前门状态，`down` 会将其删除，`--no-forward`（别名
 `--no-ingress`）可在不启动前门的情况下部署。
 
-用户 0–9 和专用模拟器账户 9001–9003 已在现货账本入金 GBP、USD、USDT、BTC 和 ETH。用户 1–4
+用户 0–9 和专用模拟器账户 9001–9003 已在现货账本入金 GBP、USD、XAU、USDT、BTC 和 ETH。用户 1–4
 保留给手动交易者；用户 1 是终端默认的干净 demo 账户，用户 2 则配置了更高余额用于深度手动/
-期权测试（100,000,000 USD 和 USDT、10,000,000 GBP、1,000 BTC、10,000 ETH）。SPYI/USD 做市账户
-使用 1000，已入金 1,000,000,000 USD/USDT、100,000,000 GBP/SPYI、10,000 BTC 和 100,000 ETH。外部
+期权测试（100,000,000 USD 和 USDT、10,000,000 GBP、10,000 XAU、1,000 BTC、10,000 ETH）。SPYI/USD 做市账户
+使用 1000，已入金 1,000,000,000 USD/USDT、100,000,000 GBP/SPYI、100,000 XAU、10,000 BTC 和 100,000 ETH。外部
 `liquidity-rs` 机器人使用 9001（现货/永续/交割做市）、9002（成交流水模拟器）和 9003（期权做市），
 SPYI/USD 做市与模拟器使用 1000。
 在终端 **Wallet** 把 USDT

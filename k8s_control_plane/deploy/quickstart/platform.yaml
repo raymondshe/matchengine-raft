@@ -231,6 +231,66 @@ spec:
 ---
 
 # ---------------------------------------------------------------------------
+# Spot: XAU/USD
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: xauusd
+  namespace: match-quickstart
+spec:
+  symbolId: 26
+  base:
+    code: XAU
+    class: fiat
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "0.01"
+  feeAssetPolicy: received
+  stp: "off"
+  owner: quickstart
+  generation: 1
+
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: xauusd-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: xauusd
+  generation: 1
+  shardRef: quick-spot
+  placement:
+    slot: 2
+    httpPort: 21003
+  desiredState: Active
+
+
+---
+
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: xauusd
+  namespace: match-quickstart
+spec:
+  symbolRef: xauusd
+  cellRef: quickstart
+  activeDeploymentRef: xauusd-q1
+  state: Active
+
+
+---
+
+# ---------------------------------------------------------------------------
 # Perpetual: BTC/USDT
 # ---------------------------------------------------------------------------
 apiVersion: matching.io/v1
@@ -2588,6 +2648,10 @@ spec:
       streamBase: 2001
       symbols:
         - spyiusd
+    - name: xauusd
+      streamBase: 2001
+      symbols:
+        - xauusd
   discovery:
     k8s: true
     namespace: match-quickstart
@@ -2692,6 +2756,10 @@ spec:
       streamBase: 2001
       symbols:
         - spyiusd
+    - name: xauusd
+      streamBase: 2001
+      symbols:
+        - xauusd
   discovery:
     k8s: true
     namespace: match-quickstart
@@ -2756,8 +2824,8 @@ spec:
   cell: quickstart
   image: matchengine-ledger:0.5.0
   release:
-    wireVersion: 8
-    snapshotVersion: 11
+    wireVersion: 9
+    snapshotVersion: 12
   replicas: 1
   storage:
     className: local-path
@@ -2777,6 +2845,10 @@ spec:
       startAtTail: true
     - target: 5
       engineAddr: quick-spot-slot-1.match-quickstart.svc.cluster.local:21002
+      engineId: 0
+      startAtTail: true
+    - target: 6
+      engineAddr: quick-spot-slot-2.match-quickstart.svc.cluster.local:21003
       engineId: 0
       startAtTail: true
   workers:
@@ -2816,8 +2888,8 @@ spec:
   cell: quickstart
   image: matchengine-ledger:0.5.0
   release:
-    wireVersion: 8
-    snapshotVersion: 11
+    wireVersion: 9
+    snapshotVersion: 12
   replicas: 1
   storage:
     className: local-path
@@ -2834,6 +2906,10 @@ spec:
       startAtTail: true
     - target: 5
       engineAddr: quick-spot-slot-1.match-quickstart.svc.cluster.local:21002
+      engineId: 0
+      startAtTail: true
+    - target: 6
+      engineAddr: quick-spot-slot-2.match-quickstart.svc.cluster.local:21003
       engineId: 0
       startAtTail: true
   workers:
@@ -3488,6 +3564,84 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  name: quick-spot-router-6
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: quick-spot-router-6
+    app.kubernetes.io/part-of: matchengine-quickstart
+    matching.io/ledger-role: router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger
+      app.kubernetes.io/instance: quick-spot-router-6
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-ledger
+        app.kubernetes.io/instance: quick-spot-router-6
+        app.kubernetes.io/part-of: matchengine-quickstart
+        matching.io/ledger-role: router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          image: matchengine-ledger:0.5.0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/ingestor"]
+          args:
+            - --cell
+            - 0=quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+            - --cell
+            - 1=quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
+            - --engine-addr
+            - quick-spot-slot-2.match-quickstart.svc.cluster.local:21003
+            - --engine-id
+            - "0"
+            - --target
+            - "6"
+            - --page-limit
+            - "1000"
+            - --idle-wait-ms
+            - "250"
+            - --unknown-sequence-grace-ms
+            - "5000"
+            - --start-at-tail
+            - --persistent-event-stream=true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
   name: quick-perp-router
   namespace: match-quickstart
   labels:
@@ -3649,6 +3803,23 @@ spec:
       symbol: spyiusd
       ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
       ledgerTarget: 5
+      ledgerShards:
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: 0
+          toUser: 1000
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: 4294967295
+          toUser: 4294967296
+        - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+          fromUser: "18446744073709551615"
+        - addr: quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110
+          fromUser: 1000
+          toUser: "18446744073709551615"
+    - product: spot
+      label: XAU/USD
+      symbol: xauusd
+      ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+      ledgerTarget: 6
       ledgerShards:
         - addr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
           fromUser: 0
@@ -4988,11 +5159,12 @@ spec:
 
 # ---------------------------------------------------------------------------
 # Demo balances: manual trader users 0-9 and dedicated simulator accounts
-# 9001-9003 get USD, GBP, USDT, BTC and ETH on the spot ledger. Users 1-4 are
-# reserved for manual traders (terminal default user 1 is a clean demo user);
-# user 2 is boosted for deep manual/options testing (100M USD/USDT, 10M GBP,
-# 1,000 BTC, 10,000 ETH). User 1000 is the funded market-maker account on the
-# 1000+ shard (1B USD/USDT, 100M GBP, 100M SPYI, 10,000 BTC, 100,000 ETH).
+# 9001-9003 get USD, GBP, XAU, USDT, BTC and ETH on the spot ledger. Users 1-4
+# are reserved for manual traders (terminal default user 1 is a clean demo
+# user); user 2 is boosted for deep manual/options testing (100M USD/USDT,
+# 10M GBP, 10,000 XAU, 1,000 BTC, 10,000 ETH). User 1000 is the funded
+# market-maker account on the 1000+ shard (1B USD/USDT, 100M GBP, 100M SPYI,
+# 100,000 XAU, 10,000 BTC, 100,000 ETH).
 # External liquidity-rs bots use 9001 (spot/perp/delivery makers), 9002 (trade
 # simulator) and 9003 (options maker). Perp/options/delivery collateral is
 # moved through the terminal wallet bridge.
@@ -5065,20 +5237,23 @@ spec:
               seed btc --users 0-9 --fund BTC=10
               seed usd --users 0-9 --fund USD=1000000
               seed gbp --users 0-9 --fund GBP=1000000
+              seed xau --users 0-9 --fund XAU=1000
               seed usdt --users 0-9 --fund USDT=1000000
               # Dedicated liquidity-rs accounts live in the 1000+ user shard.
               seed_bots eth-bots --users 9001-9003 --fund ETH=1000
               seed_bots btc-bots --users 9001-9003 --fund BTC=10
               seed_bots usd-bots --users 9001-9003 --fund USD=1000000
               seed_bots gbp-bots --users 9001-9003 --fund GBP=1000000
+              seed_bots xau-bots --users 9001-9003 --fund XAU=1000
               seed_bots usdt-bots --users 9001-9003 --fund USDT=1000000
               # User 2 is the boosted demo/options account, especially USD.
               seed user2-boost --users 2 --fund ETH=10000 --fund BTC=1000 \
-                --fund USD=100000000 --fund GBP=10000000 --fund USDT=100000000
+                --fund USD=100000000 --fund GBP=10000000 --fund XAU=10000 \
+                --fund USDT=100000000
               # Market-maker account on the 1000+ user shard.
               seed_bots user1000-mm --users 1000 --fund SPYI=100000000 \
-                --fund USD=1000000000 --fund GBP=100000000 --fund USDT=1000000000 \
-                --fund BTC=10000 --fund ETH=100000
+                --fund USD=1000000000 --fund GBP=100000000 --fund XAU=100000 \
+                --fund USDT=1000000000 --fund BTC=10000 --fund ETH=100000
           resources:
             requests:
               cpu: 10m

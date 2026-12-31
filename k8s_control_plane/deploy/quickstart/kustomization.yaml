@@ -20,5 +20,6 @@ resources:
   - network-policies.yaml
   - ingress.yaml
   - tdengine.yaml
+  - postgres.yaml
   - platform.yaml
   - delivery.yaml

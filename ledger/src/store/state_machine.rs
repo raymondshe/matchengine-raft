@@ -1,5 +1,6 @@
 //! Raft state machine backed by a persistent ledger snapshot.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::io::Read;
@@ -27,6 +28,8 @@ use tokio::sync::Mutex;
 use tokio::sync::watch;
 
 use crate::LedgerTypeConfig;
+use crate::projection::ProjectionEntry;
+use crate::projection::ProjectionFeedPage;
 use crate::state::CanonicalState;
 use crate::state::CanonicalStateV4;
 use crate::state::CanonicalStateV5;
@@ -34,6 +37,7 @@ use crate::state::CanonicalStateV6;
 use crate::state::CanonicalStateV7;
 use crate::state::CanonicalStateV9;
 use crate::state::CanonicalStateV10;
+use crate::state::CanonicalStateV11;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
@@ -49,10 +53,13 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
 /// terminal-order retention watermark. v8 adds the durable
 /// `order_id -> clientOrderId` mapping. v10 adds replicated grid strategies,
 /// transfers, policy, strategy holds and outbox traffic classes. v11 adds the
-/// per-strategy engine symbol id map. v4..v10 bodies use their explicit
-/// canonical shapes because postcard has no field defaults; the migrations set
-/// the newer fields empty.
-const SNAPSHOT_VERSION: u32 = 11;
+/// per-strategy engine symbol id map. v12 scopes `seen_fills` by target id
+/// (the v11 key omitted the target and collided across spot targets that share
+/// an engine id); loading a v11 snapshot drops its unscoped dedupe entries.
+/// v4..v11 bodies use their explicit canonical shapes because postcard has no
+/// field defaults; the migrations set newer fields empty.
+const SNAPSHOT_VERSION: u32 = 12;
+const SNAPSHOT_VERSION_V11: u32 = 11;
 const SNAPSHOT_VERSION_V10: u32 = 10;
 const SNAPSHOT_VERSION_V9: u32 = 9;
 const SNAPSHOT_VERSION_V8: u32 = 8;
@@ -68,11 +75,73 @@ pub struct StoredSnapshot {
     pub data: Arc<[u8]>,
 }
 
+/// Bounded in-memory journal of committed projection entries. Entries older
+/// than the floor are no longer available; a lagging projector receives a
+/// full snapshot instead.
+const PROJECTION_JOURNAL_MAX_ENTRIES: usize = 4096;
+const PROJECTION_JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+struct ProjectionJournal {
+    floor_seq: u64,
+    entries: VecDeque<ProjectionEntry>,
+    bytes: usize,
+}
+
+impl ProjectionJournal {
+    fn new(seq: u64) -> Self {
+        Self {
+            floor_seq: seq,
+            entries: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn reset(&mut self, seq: u64) {
+        self.floor_seq = seq;
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn entry_size(entry: &ProjectionEntry) -> usize {
+        entry.command_payload.len()
+            + entry.response_payload.len()
+            + entry.delta.accounts.len() * 96
+            + entry.delta.holds.len() * 128
+            + entry.delta.orders.len() * 512
+            + entry.delta.outbox.len() * 96
+            + 128
+    }
+
+    fn push(&mut self, entry: ProjectionEntry) {
+        self.bytes = self.bytes.saturating_add(Self::entry_size(&entry));
+        self.entries.push_back(entry);
+        while self.entries.len() > 1
+            && (self.entries.len() > PROJECTION_JOURNAL_MAX_ENTRIES
+                || self.bytes > PROJECTION_JOURNAL_MAX_BYTES)
+        {
+            if let Some(dropped) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(Self::entry_size(&dropped));
+                self.floor_seq = self.floor_seq.max(dropped.seq);
+            }
+        }
+    }
+
+    fn after(&self, after_seq: u64, limit: usize) -> Vec<ProjectionEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.seq > after_seq)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+}
+
 struct Inner {
     state: LedgerState,
     last_applied_log: Option<LogIdOf<LedgerTypeConfig>>,
     last_membership: StoredMembershipOf<LedgerTypeConfig>,
     current_snapshot: Option<StoredSnapshot>,
+    projection_journal: ProjectionJournal,
 }
 
 /// Replicated ledger state machine. Cloning shares the same state and is used
@@ -92,6 +161,13 @@ pub struct LedgerStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV11<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV11,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,6 +238,8 @@ impl LedgerStateMachine {
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let seq = state.seq();
+        let mut state = state;
+        state.enable_projection_journal();
         let (state_watch, _) = watch::channel(seq);
 
         Ok(Self {
@@ -171,6 +249,7 @@ impl LedgerStateMachine {
                 last_applied_log,
                 last_membership,
                 current_snapshot,
+                projection_journal: ProjectionJournal::new(seq),
             })),
             state_watch,
         })
@@ -239,6 +318,33 @@ impl LedgerStateMachine {
     /// Cheap scalar counts for the status listener; does not clone the state.
     pub async fn stats(&self) -> crate::state::LedgerStats {
         self.inner.lock().await.state.stats()
+    }
+
+    /// Returns committed projection entries after `after_seq`, or a full
+    /// snapshot when the caller is outside the bounded journal window.
+    pub async fn projection_feed(&self, after_seq: u64, limit: usize) -> ProjectionFeedPage {
+        let inner = self.inner.lock().await;
+        let head_seq = inner.state.seq();
+        let floor_seq = inner.projection_journal.floor_seq;
+        if after_seq > head_seq || after_seq < floor_seq {
+            return ProjectionFeedPage {
+                after_seq,
+                head_seq,
+                floor_seq,
+                entries: Vec::new(),
+                snapshot: Some(inner.state.projection_snapshot()),
+            };
+        }
+        let entries = inner
+            .projection_journal
+            .after(after_seq, limit.clamp(1, 4096));
+        ProjectionFeedPage {
+            after_seq,
+            head_seq,
+            floor_seq,
+            entries,
+            snapshot: None,
+        }
     }
 
     /// Reads one account without cloning the full ledger state.
@@ -464,7 +570,11 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
                         // Do not run the O(n) structural validation here: the
                         // command-level checks enforce the touched invariants,
                         // and full validation runs on snapshot/startup/tests.
-                        inner.state.apply(command)
+                        let response = inner.state.apply(command);
+                        for projected in inner.state.take_projection_entries() {
+                            inner.projection_journal.push(projected);
+                        }
+                        response
                     }
                     EntryPayload::Membership(membership) => {
                         inner.last_membership =
@@ -502,11 +612,12 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
         let write_meta = meta.clone();
         let bytes = snapshot.to_vec();
         let (state, data) = tokio::task::spawn_blocking(move || {
-            let state = decode_snapshot::<LedgerTypeConfig>(&bytes)?;
+            let mut state = decode_snapshot::<LedgerTypeConfig>(&bytes)?;
             state
                 .validate()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             write_snapshot(&dir, &bytes)?;
+            state.enable_projection_journal();
             Ok::<_, io::Error>((state, Arc::<[u8]>::from(bytes)))
         })
         .await
@@ -521,6 +632,7 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
             data,
         });
         let seq = inner.state.seq();
+        inner.projection_journal.reset(seq);
         drop(inner);
         self.state_watch.send_if_modified(|current| {
             let changed = seq > *current;
@@ -615,6 +727,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .expect("slice length checked"),
     );
     if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V11
         && version != SNAPSHOT_VERSION_V10
         && version != SNAPSHOT_VERSION_V9
         && version != SNAPSHOT_VERSION_V8
@@ -643,7 +756,14 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
         ));
     }
 
-    let (meta, state) = if version == SNAPSHOT_VERSION_V10 {
+    let (meta, state) = if version == SNAPSHOT_VERSION_V11 {
+        let payload: SnapshotFileV11<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V10 {
         let payload: SnapshotFileV10<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (
@@ -686,7 +806,8 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             LedgerState::from_canonical(payload.state.into()),
         )
     } else {
-        // v10 adds replicated grid state; v8/v9 decode via CanonicalStateV9.
+        // Current v12 adds the target-scoped fill key; v9/v8 decode via
+        // CanonicalStateV9.
         let payload: SnapshotFile<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (payload.meta, LedgerState::from_canonical(payload.state))
@@ -720,7 +841,11 @@ impl LedgerStateMachine {
         let mut inner = self.inner.lock().await;
         commands
             .iter()
-            .map(|command| inner.state.apply(command))
+            .map(|command| {
+                let response = inner.state.apply(command);
+                let _ = inner.state.take_projection_entries();
+                response
+            })
             .collect()
     }
 }
@@ -759,7 +884,7 @@ mod tests {
         for fills in [0, 1_000, 10_000] {
             // Isolate deduplication history from the orders and holds it outlives.
             let mut canonical = LedgerState::default().canonical();
-            canonical.seen_fills = (1..=fills).map(|i| ((1, i, 0), i)).collect();
+            canonical.seen_fills = (1..=fills).map(|i| ((1, 1, i, 0), i)).collect();
             let state = LedgerState::from_canonical(canonical);
             let expected = state.state_hash().unwrap();
             machine.inner.lock().await.state = state;
@@ -941,6 +1066,57 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_v11_snapshot_and_drops_unscoped_seen_fills() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-snapshot-v11-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = LedgerState::default();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(100),
+                    external_ref: 1,
+                })
+                .is_ok()
+        );
+        let mut canonical = state.canonical();
+        canonical.seen_fills = vec![((1, 0, 74, 0), 123)];
+        let old_state: CanonicalStateV11 = canonical.into();
+        let body = postcard::to_allocvec(&SnapshotFileV11::<LedgerTypeConfig> {
+            meta: SnapshotMetaOf::<LedgerTypeConfig> {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
+            },
+            state: old_state,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V11.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+
+        let (_, loaded, _) = read_snapshot::<LedgerTypeConfig>(&dir).unwrap().unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.seq(), 1);
+        assert_eq!(loaded.accounts().len(), 2);
+        assert!(
+            loaded.canonical().seen_fills.is_empty(),
+            "legacy unscoped seen_fills keys must not survive the v12 migration"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reads_a_v6_snapshot_body_with_the_v7_decoder() {
         let dir = std::env::temp_dir().join(format!(
             "matchengine-ledger-snapshot-v6-{}-{}",
@@ -1007,6 +1183,100 @@ mod tests {
         assert_eq!(loaded.seq(), state.seq());
         loaded.validate().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn projection_feed_tails_entries_and_resyncs_from_a_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-projection-feed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut machine = LedgerStateMachine::open(&dir).unwrap();
+        {
+            let mut inner = machine.inner.lock().await;
+            let response = inner.state.apply(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(100),
+                external_ref: 1,
+            });
+            assert!(response.is_ok());
+            for entry in inner.state.take_projection_entries() {
+                inner.projection_journal.push(entry);
+            }
+        }
+        let page = machine.projection_feed(0, 10).await;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].seq, 1);
+        assert!(page.snapshot.is_none());
+        assert_eq!(page.head_seq, 1);
+        assert_eq!(page.floor_seq, 0);
+
+        let page = machine.projection_feed(1, 10).await;
+        assert!(page.is_up_to_date());
+
+        // A caller ahead of the ledger gets a snapshot instead of silent
+        // divergence.
+        let ahead = machine.projection_feed(2, 10).await;
+        assert_eq!(ahead.snapshot.as_ref().unwrap().seq, 1);
+        assert_eq!(ahead.snapshot.as_ref().unwrap().accounts.len(), 2);
+
+        // Persist a snapshot at seq 1; a fresh process starts with floor=1, so
+        // an old checkpoint 0 must resync from the full snapshot.
+        let _ = machine.build_snapshot().await.unwrap();
+        let reopened = LedgerStateMachine::open(&dir).unwrap();
+        let resync = reopened.projection_feed(0, 10).await;
+        assert!(resync.entries.is_empty());
+        assert_eq!(resync.snapshot.as_ref().unwrap().seq, 1);
+        assert_eq!(reopened.projection_feed(1, 10).await.entries.len(), 0);
+        assert!(reopened.projection_feed(1, 10).await.snapshot.is_none());
+
+        {
+            let mut inner = reopened.inner.lock().await;
+            let response = inner.state.apply(&LedgerCommand::Deposit {
+                user: 8,
+                asset: 2,
+                amount: Fixed::from_units(20),
+                external_ref: 2,
+            });
+            assert!(response.is_ok());
+            for entry in inner.state.take_projection_entries() {
+                inner.projection_journal.push(entry);
+            }
+        }
+        let tail = reopened.projection_feed(1, 10).await;
+        assert_eq!(tail.entries.len(), 1);
+        assert_eq!(tail.entries[0].seq, 2);
+        assert!(tail.snapshot.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projection_journal_bounds_entries_and_advances_floor() {
+        let mut journal = ProjectionJournal::new(0);
+        for seq in 1..=(PROJECTION_JOURNAL_MAX_ENTRIES as u64 + 1) {
+            journal.push(ProjectionEntry {
+                seq,
+                entry_no: 0,
+                ok: true,
+                command_payload: Vec::new(),
+                response_payload: Vec::new(),
+                delta: crate::projection::ProjectionDelta::default(),
+            });
+        }
+        assert_eq!(journal.entries.len(), PROJECTION_JOURNAL_MAX_ENTRIES);
+        assert_eq!(journal.floor_seq, 1);
+        let page = journal.after(1, 2);
+        assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(journal.after(u64::MAX, 10).is_empty());
+        journal.reset(50);
+        assert_eq!(journal.floor_seq, 50);
+        assert!(journal.entries.is_empty());
+        assert_eq!(journal.bytes, 0);
     }
 
     #[test]

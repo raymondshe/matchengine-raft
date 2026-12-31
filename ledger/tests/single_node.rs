@@ -1251,7 +1251,7 @@ async fn grpc_intent_lifecycle_settles_a_fill_and_survives_snapshot_restart() {
     );
 
     let fill = LedgerCommand::SettleFill {
-        event: (1, 7, 0),
+        event: (1, 1, 7, 0),
         taker_order: 5_000,
         maker_order: 5_001,
         price: Fixed::from_units(100),
@@ -1616,4 +1616,106 @@ async fn backup_and_restore_preserve_the_ledger_state_digest() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&bundle);
     let _ = std::fs::remove_dir_all(&restored_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_feed_rpc_tails_committed_batches_and_resyncs() {
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let client = matchengine_ledger::client::LedgerClient::connect(api.addr)
+        .await
+        .unwrap();
+
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(100),
+                external_ref: 1,
+            },
+        )
+        .await
+        .is_ok()
+    );
+    let batch = write(
+        &harness.raft,
+        LedgerCommand::Batch {
+            commands: vec![
+                LedgerCommand::Deposit {
+                    user: 8,
+                    asset: 2,
+                    amount: Fixed::from_units(50),
+                    external_ref: 2,
+                },
+                LedgerCommand::Withdraw {
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(10),
+                    external_ref: 3,
+                },
+            ],
+        },
+    )
+    .await;
+    assert!(batch.is_ok(), "{batch}");
+    assert_eq!(batch.seq, 3);
+
+    let page = client.projection_feed(0, 16).await.unwrap();
+    assert_eq!(page.head_seq, 3);
+    assert!(page.snapshot.is_none());
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    let mut materialized = matchengine_ledger::projection::ProjectionSnapshot {
+        seq: 0,
+        accounts: Vec::new(),
+        holds: Vec::new(),
+        orders: Vec::new(),
+        outbox: Vec::new(),
+    };
+    for entry in &page.entries {
+        materialized.apply_entry(entry);
+    }
+    let authoritative = harness.state_machine.projection_feed(0, 16).await;
+    assert!(authoritative.entries.len() == 3);
+
+    let tail = client.projection_feed(2, 16).await.unwrap();
+    assert_eq!(
+        tail.entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert!(client.projection_feed(3, 16).await.unwrap().is_up_to_date());
+
+    // Asking past the applied head returns a full snapshot at the head.
+    let resync = client.projection_feed(99, 16).await.unwrap();
+    let snapshot = resync.snapshot.expect("ahead checkpoint resyncs");
+    assert_eq!(snapshot.seq, 3);
+    assert_eq!(snapshot.accounts.len(), 3);
+    assert_eq!(materialized.seq, 3);
+    assert_eq!(materialized.accounts, snapshot.accounts);
+    assert_eq!(materialized.holds, snapshot.holds);
+    assert_eq!(materialized.orders, snapshot.orders);
+    assert_eq!(materialized.outbox, snapshot.outbox);
+
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

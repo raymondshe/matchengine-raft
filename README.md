@@ -19,7 +19,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Snapshot v11](https://img.shields.io/badge/snapshot-v11-blue.svg)](./docs)
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
-[![Spot ledger wire v8](https://img.shields.io/badge/spot%20ledger%20wire-v8-blue.svg)](./ledger/README.md)
+[![Spot ledger wire v9](https://img.shields.io/badge/spot%20ledger%20wire-v9-blue.svg)](./ledger/README.md)
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![Options wire/snapshot v3](https://img.shields.io/badge/options%20wire%2Fsnapshot-v3-blue.svg)](./options_ledger/README.md)
 [![Delivery wire/snapshot v1](https://img.shields.io/badge/delivery%20wire%2Fsnapshot-v1-blue.svg)](./delivery_ledger/README.md)
@@ -39,7 +39,7 @@ service, or virtual-currency trading solution**.
 > **Grid trading — in design and implementation.** The platform is actively designing and
 > implementing a Grid trading service: product-ledger-native strategy sub-accounts, the pure
 > deterministic `grid-core` state machine, BFF `/api/v1/grids` routes and a Spot Grid terminal
-> workspace. The ledger/BFF/terminal MVP is live on existing spot targets (GBP/USD and SPYI/USD);
+> workspace. The ledger/BFF/terminal MVP is live on existing spot targets (GBP/USD, SPYI/USD and XAU/USD);
 > fill-driven replenishment, the grid observer and private-stream grid frames are in progress.
 > See the [Grid trading functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md) and the
 > [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
@@ -108,11 +108,11 @@ container. The control plane, lifecycle and operations are declarative and cloud
 
 | | 🚚 **Delivery futures service** | 📈 **Options service** | ♾️ **Perpetual service** | 💱 **Spot service** | 🧮 **Grid trading service** *(design + implementation)* |
 |---|---|---|---|---|---|
-| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement | Spot grid strategies on existing spot targets (GBP/USD, SPYI/USD): arithmetic price ladder, isolated strategy sub-account, TP/SL, live add/take funds. **Status: ledger/BFF/terminal MVP live; fill-driven replenishment, grid observer and private-stream frames in progress** |
-| **Ledger** | [`delivery_ledger/`](./delivery_ledger/README.md) — separate OpenRaft group, wire **v1**, snapshot **v1** (`MRDLVSNAP`) | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v11** | [`grid-core/`](./grid-core/README.md) pure state machine + [`ledger/`](./ledger/README.md) strategy sub-accounts and grid commands (wire **v8**, snapshot **v11**) |
+| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement | Spot grid strategies on existing spot targets (GBP/USD, SPYI/USD, XAU/USD): arithmetic price ladder, isolated strategy sub-account, TP/SL, live add/take funds. **Status: ledger/BFF/terminal MVP live; fill-driven replenishment, grid observer and private-stream frames in progress** |
+| **Ledger** | [`delivery_ledger/`](./delivery_ledger/README.md) — separate OpenRaft group, wire **v1**, snapshot **v1** (`MRDLVSNAP`) | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v9**, snapshot **v12** | [`grid-core/`](./grid-core/README.md) pure state machine + [`ledger/`](./ledger/README.md) strategy sub-accounts and grid commands (wire **v9**, snapshot **v12**) |
 | **Order path** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → inverse position | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → strategy sub-account + child intents in the spot ledger → dispatcher → engine (post-only ladder); fill hook pending |
 | **Risk model** | Isolated base-coin margin, no funding, mark-price liquidation/ADL, close-only cutoff, expiry window settlement and insurance/shortfall | Stress IM/MM, 5×/8× writer caps, close-only and forced liquidation | Isolated margin, leverage tiers, mark, funding, liquidation/ADL/insurance | Pre-trade holds, exact fee deduction, no position risk | Isolated strategy account, base/quote funding envelope, deterministic `required_reserve`/`takeable`, target tick/lot rules, replicated policy and kill switch |
-| **Highlights** | Current+next quarter with date-qualified selector, 30-minute index-average settlement, spot↔delivery base-coin bridge, worker supervisor, `DeliveryLedgerService` cell | Chain-first terminal, windowed 500-strike chain, daily expiry rotation, Compatible API | Mark-triggered TP/SL, multi-venue mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | Deterministic `grid-core`, `AccountOwner::Strategy` sub-accounts, `/api/v1/grids` routes, Spot Grid terminal (`?view=grid`), live GBP/USD + SPYI/USD targets; see the [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
+| **Highlights** | Current+next quarter with date-qualified selector, 30-minute index-average settlement, spot↔delivery base-coin bridge, worker supervisor, `DeliveryLedgerService` cell | Chain-first terminal, windowed 500-strike chain, daily expiry rotation, Compatible API | Mark-triggered TP/SL, multi-venue mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | Deterministic `grid-core`, `AccountOwner::Strategy` sub-accounts, `/api/v1/grids` routes, Spot Grid terminal (`?view=grid`), live GBP/USD + SPYI/USD + XAU/USD targets; see the [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) |
 | **Try it** | `./scripts/quickstart-orbstack.sh` → `/?view=delivery` | `./scripts/quickstart-orbstack.sh` | `./scripts/demo-perp-mvp.sh` | `./scripts/demo-local-mvp.sh --terminal` | `/?view=grid` on the OrbStack lab · `./scripts/demo-spot-grid.sh` |
 
 **Liquidity:** [liquidity-rs](https://github.com/raymondshe/liquidity-rs) is the liquidity solution
@@ -491,7 +491,7 @@ Run it with `./scripts/demo-local-mvp.sh --terminal` (spot + perpetual stack, te
 Grid trading is an **active product track** built on the spot ledger's strategy sub-accounts and the
 pure deterministic [`grid-core/`](./grid-core/README.md) state machine. The BFF `/api/v1/grids`
 routes and the Spot Grid terminal workspace (`?view=grid`) are live for existing spot targets
-(GBP/USD and SPYI/USD): the terminal follows the standard spot-grid workflow with a live 5m chart and
+(GBP/USD, SPYI/USD and XAU/USD): the terminal follows the standard spot-grid workflow with a live 5m chart and
 grid-level overlay, a numbered create ticket with indicative profit/order-size previews, and a
 filterable **My Grids** portfolio with lifecycle actions and live add/take funds. Fill-driven
 replenishment, the grid observer and private-stream grid frames remain in progress; see the
@@ -703,7 +703,7 @@ BFF, market data and terminal, and the simulators keep the books moving.
 `./scripts/quickstart-orbstack.sh` deploys one compact, production-shaped stack into the
 `match-quickstart` namespace:
 
-- two spot markets (GBP/USD and SPYI/USD), one perpetual (BTC/USDT), BTC/USD and ETH/USD
+- three spot markets (GBP/USD, SPYI/USD and XAU/USD), one perpetual (BTC/USDT), BTC/USD and ETH/USD
   delivery futures (current + next quarter) and a live QQQ/USD options chain whose daily expiry
   dates are materialized by the control plane;
 - one-voter spot, perpetual, delivery (one cell per coin) and options ledgers, with three small
@@ -743,10 +743,11 @@ HTTP/1.1 keep-alive upstream connections to ingress-nginx. No port-forward shell
 `--no-ingress`) deploys without starting it.
 
 Users 0–9 and dedicated simulator accounts 9001–9003 are funded on the spot ledger with GBP, USD,
-USDT, BTC and ETH. Users 1–4 are reserved for manual traders; user 1 is the clean terminal demo
+XAU, USDT, BTC and ETH. Users 1–4 are reserved for manual traders; user 1 is the clean terminal demo
 default, while user 2 is boosted for deep manual/options testing (100,000,000 USD and USDT,
-10,000,000 GBP, 1,000 BTC and 10,000 ETH). The SPYI/USD market maker uses account 1000, funded with
-1,000,000,000 USD/USDT, 100,000,000 GBP/SPYI, 10,000 BTC and 100,000 ETH. External `liquidity-rs`
+10,000,000 GBP, 10,000 XAU, 1,000 BTC and 10,000 ETH). The SPYI/USD market maker uses account 1000,
+funded with 1,000,000,000 USD/USDT, 100,000,000 GBP/SPYI, 100,000 XAU, 10,000 BTC and 100,000 ETH.
+External `liquidity-rs`
 bots use 9001 (spot/perp/delivery makers), 9002 (trade simulator) and 9003 (options maker), while
 the SPYI/USD maker and simulator use 1000. Use the terminal **Wallet**
 to bridge USDT to perpetual, BTC/ETH to delivery and USD to options. The Delivery page at

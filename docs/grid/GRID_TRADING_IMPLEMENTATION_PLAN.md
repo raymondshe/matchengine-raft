@@ -38,7 +38,7 @@ Every increment leaves the existing products and public routes working.
 | Milestone | Customer value | Products | Ship condition |
 |---|---|---|---|
 | **M0 — Contracts & freeze** | Approved, unambiguous contracts and reusable pure core | All (contracts), spot (code) | Decisions D2, D3, D5, D6, D7, D10, D11, D12, D13 recorded; `grid-core` + property harness green |
-| **M1 — Spot MVP** | Create, preview, run, pause/stop/close, trigger/TP-SL, add/take funds, monitor a grid on **existing spot targets (GBP/USD, SPYI/USD)** | Spot ledger using each target's real symbol config | All Spot MVP exit gates (§2.2) pass on CI and OrbStack lab |
+| **M1 — Spot MVP** | Create, preview, run, pause/stop/close, trigger/TP-SL, add/take funds, monitor a grid on **existing spot targets (GBP/USD, SPYI/USD, XAU/USD)** | Spot ledger using each target's real symbol config | All Spot MVP exit gates (§2.2) pass on CI and OrbStack lab |
 | **M2 — Perpetual grids** | Leveraged long/short/neutral grids with isolated margin, liquidation/funding, risk exits | + Perpetual | D1 resolved; perp gates and drills pass |
 | **M3 — Delivery grids** | Inverse long/short/neutral grids honoring cutoff/expiry/settlement | + Delivery | D8 resolved; expiry/settlement drills pass |
 | **M4 — Scale & hardening** | Production capacity evidence, tuned caps, retention/projection, failure drills | Spot + perp + delivery | `docs/PERFORMANCE.md` updated; production gates signed off |
@@ -47,8 +47,9 @@ Every increment leaves the existing products and public routes working.
 ### 2.1 Spot MVP — in scope (M1)
 
 Demos, examples and tests use the **existing spot trading symbols** — GBP/USD (`gbpusd`, tick
-`0.00001`, lot `0.01`, engine symbol id 1, ledger target 1) and SPYI/USD (`spyiusd`, tick `0.01`,
-lot `1`, engine symbol id 25, ledger target 5). Each grid resolves its base/quote asset ids,
+`0.00001`, lot `0.01`, engine symbol id 1, ledger target 1), SPYI/USD (`spyiusd`, tick `0.01`,
+lot `1`, engine symbol id 25, ledger target 5) and XAU/USD (`xauusd`, tick `0.01`, lot `0.01`,
+engine symbol id 26, ledger target 6). Each grid resolves its base/quote asset ids,
 price tick, lot step and engine symbol id from the target's replicated symbol config. Perpetual
 and delivery support follows in later increments; `Product::ForEx` remains an optional adapter.
 
@@ -410,10 +411,10 @@ will drift as code lands; use symbol names as the durable reference).
 
 | Item | Status | Evidence |
 |---|---|---|
-| M0.1 decisions frozen | **Done** | [Decision record](./GRID_TRADING_DECISIONS.md) including D14 existing spot targets (GBP/USD, SPYI/USD) |
+| M0.1 decisions frozen | **Done** | [Decision record](./GRID_TRADING_DECISIONS.md) including D14 existing spot targets (GBP/USD, SPYI/USD, XAU/USD) |
 | M0.2/M0.3/M1a `grid-core` crate | **Done** | `grid-core/`: 29 unit + 4 property tests, clippy/fmt/1.95 checks, `cargo run --example spot_demo` (GBP/USD rules) |
-| M1b.1–M1b.3 spot ledger core slice | **Done (flag-gated)** | `ledger/src/grid.rs`, `ledger/src/state/grid.rs`: `AccountOwner::Strategy`, append-only grid commands (wire v8 / snapshot v11), GBP/USD create/arm/activate/fence/resume/observation/live add-take/policy handlers, per-strategy engine symbol id; 104 unit tests + full ledger integration suite passing; `grid.enabled=false` by default |
+| M1b.1–M1b.3 spot ledger core slice | **Done (flag-gated)** | `ledger/src/grid.rs`, `ledger/src/state/grid.rs`: `AccountOwner::Strategy`, append-only grid commands (wire v9 / snapshot v12), GBP/USD create/arm/activate/fence/resume/observation/live add-take/policy handlers, per-strategy engine symbol id; 104 unit tests + full ledger integration suite passing; `grid.enabled=false` by default |
 | M1d BFF grid routes (`/api/v1/grids*`) + ledger `ListGrids` read | **Done (Spot MVP)** | `ledger/proto` + `ListGrids` RPC, `order_system/src/grid.rs`, `grid_api.rs`, `state/grid.rs`; target-aware symbol rules from `gbpusd`/`spyiusd`, create/list/action/add-take/policy routes |
 | M1e Terminal Spot Grid workspace | **Done (Spot MVP)** | New `grid` view/tab, `trading_terminal/src/components/grid/GridPage.tsx`, `src/lib/grid.ts`, target tick/lot validation + grid tests, build passes |
 | #69g Binance-style terminal redesign (first pass) | **Partial** | Two-column chart/ticket layout, live `/md/klines` candlestick chart (`GridPriceChart.tsx`) with grid/TP-SL price lines and ladder fallback, add-funds/take-funds and lifecycle cards; remaining parity (interactive chart ranges, orders/fills/PnL detail, WS updates, shared bot widgets) tracked in `TODO.md` #69g/#69d |
-| M1b.4 fill hook, traffic-class dispatcher, observer, WS grid frames, control plane flags | **Pending** | Follow the same priority order; demos/tests on GBP/USD and SPYI/USD |
+| M1b.4 fill hook, traffic-class dispatcher, observer, WS grid frames, control plane flags | **Pending** | Follow the same priority order; demos/tests on GBP/USD, SPYI/USD and XAU/USD |

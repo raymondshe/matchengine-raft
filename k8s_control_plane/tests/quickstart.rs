@@ -298,6 +298,93 @@ fn nats_manifests_run_a_three_pod_jetstream_cluster() {
 }
 
 #[test]
+fn quickstart_postgres_and_projectors_cover_both_spot_shards() {
+    let docs = yaml_documents(include_str!("../deploy/quickstart/postgres.yaml"));
+    assert!(
+        docs.iter()
+            .any(|doc| doc["kind"] == "Deployment"
+                && doc["metadata"]["name"] == "quickstart-postgres"),
+        "missing quickstart-postgres Deployment"
+    );
+    let pvc = docs
+        .iter()
+        .find(|doc| doc["kind"] == "PersistentVolumeClaim")
+        .expect("postgres PVC");
+    assert_eq!(pvc["metadata"]["name"], "quickstart-postgres-data");
+    let pg = docs
+        .iter()
+        .find(|doc| doc["kind"] == "Deployment" && doc["metadata"]["name"] == "quickstart-postgres")
+        .unwrap();
+    let image = pg["spec"]["template"]["spec"]["containers"][0]["image"]
+        .as_str()
+        .unwrap();
+    assert!(image.starts_with("postgres:16-alpine@sha256:"), "{image}");
+    let policy = docs
+        .iter()
+        .find(|doc| doc["kind"] == "NetworkPolicy")
+        .expect("postgres NetworkPolicy");
+    assert_eq!(
+        policy["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]["matching.io/projector"],
+        "true"
+    );
+    for (name, ledger, stream) in [
+        (
+            "quick-spot-ledger-projector",
+            "quick-spot-ledger.match-quickstart.svc.cluster.local:7100",
+            "quick-spot-ledger",
+        ),
+        (
+            "quick-spot-ledger-1-projector",
+            "quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110",
+            "quick-spot-ledger-1",
+        ),
+    ] {
+        let deployment = docs
+            .iter()
+            .find(|doc| doc["kind"] == "Deployment" && doc["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing projector {name}"));
+        let template = &deployment["spec"]["template"];
+        let labels = &template["metadata"]["labels"];
+        assert_eq!(labels["app.kubernetes.io/name"], "match-ledger");
+        assert_eq!(labels["matching.io/projector"], "true");
+        assert_ne!(labels["app.kubernetes.io/instance"], "quick-spot-ledger");
+        assert_eq!(
+            template["spec"]["containers"][0]["command"][0],
+            "/usr/local/bin/projector"
+        );
+        let args = template["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--ledger-addr", ledger]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair == ["--stream", stream]),
+            "{args:?}"
+        );
+    }
+    let catalog = catalog();
+    for name in ["quick-spot-ledger", "quick-spot-ledger-1"] {
+        let service = catalog
+            .ledger_services
+            .get(name)
+            .unwrap_or_else(|| panic!("missing spot ledger {name}"));
+        assert_eq!(service.spec.release.wire_version, 9, "{name}");
+        assert_eq!(service.spec.release.snapshot_version, 12, "{name}");
+    }
+    let kustomization = include_str!("../deploy/quickstart/kustomization.yaml");
+    assert!(kustomization.contains("- postgres.yaml"));
+    let script = include_str!("../../scripts/quickstart-orbstack.sh");
+    assert!(script.contains("wait_rollout deployment quickstart-postgres"));
+    assert!(script.contains("quick-spot-ledger-projector"));
+}
+
+#[test]
 fn quickstart_tdengine_reserves_bounded_host_memory() {
     let text = include_str!("../deploy/quickstart/tdengine.yaml");
     assert!(
@@ -323,6 +410,7 @@ fn quickstart_catalog_is_valid_and_renders() {
     let labels = catalog.symbol_labels();
     assert_eq!(labels.get("gbpusd"), Some(&"GBP-USD".to_string()));
     assert_eq!(labels.get("spyiusd"), Some(&"SPYI-USD".to_string()));
+    assert_eq!(labels.get("xauusd"), Some(&"XAU-USD".to_string()));
     assert_eq!(
         labels.get("btcusdt-perp"),
         Some(&"BTC-USDT-PERP".to_string())
@@ -625,6 +713,14 @@ fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
             "spot",
             "spyiusd",
             "md.quickstart.spyiusd",
+            2001,
+        ),
+        (
+            "quick-spot",
+            "spot-xauusd",
+            "spot",
+            "xauusd",
+            "md.quickstart.xauusd",
             2001,
         ),
         (
@@ -1442,6 +1538,53 @@ fn quickstart_spyi_market_price_source_is_wired() {
         .find(|target| target["id"] == "gbpusd")
         .expect("gbpusd order-system target");
     assert!(gbpusd.get("marketHours").is_none());
+    let xauusd = targets
+        .iter()
+        .find(|target| target["id"] == "xauusd")
+        .expect("xauusd order-system target");
+    assert_eq!(xauusd["label"], "XAU/USD");
+    assert_eq!(xauusd["product"], "spot");
+    assert_eq!(xauusd["ledgerTarget"], 6);
+    assert_eq!(
+        xauusd["ledgerShards"][0]["addr"],
+        "quick-spot-ledger.match-quickstart.svc.cluster.local:7100"
+    );
+    assert_eq!(
+        xauusd["ledgerShards"][3]["addr"],
+        "quick-spot-ledger-1.match-quickstart.svc.cluster.local:7110"
+    );
+    assert!(xauusd.get("marketHours").is_none());
+    for name in ["quick-spot-ledger", "quick-spot-ledger-1"] {
+        let ledger = catalog
+            .ledger_services
+            .get(name)
+            .unwrap_or_else(|| panic!("ledger service {name}"));
+        let target = ledger
+            .spec
+            .targets
+            .iter()
+            .find(|target| target.target == 6)
+            .unwrap_or_else(|| panic!("{name} missing xauusd target 6"));
+        assert_eq!(
+            target.engine_addr,
+            "quick-spot-slot-2.match-quickstart.svc.cluster.local:21003"
+        );
+        assert_eq!(target.engine_id, 0);
+        assert!(target.start_at_tail);
+    }
+    let router6 = yaml_documents(include_str!("../deploy/quickstart/platform.yaml"))
+        .into_iter()
+        .find(|doc| doc["kind"] == "Deployment" && doc["metadata"]["name"] == "quick-spot-router-6")
+        .expect("quick-spot-router-6 Deployment");
+    let args: Vec<&str> = router6["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert!(args.contains(&"quick-spot-slot-2.match-quickstart.svc.cluster.local:21003"));
+    assert!(args.windows(2).any(|pair| pair == ["--target", "6"]));
+    assert!(args.windows(2).any(|pair| pair == ["--engine-id", "0"]));
 
     let script = include_str!("../../scripts/quickstart-orbstack.sh");
     assert!(
@@ -1452,6 +1595,33 @@ fn quickstart_spyi_market_price_source_is_wired() {
     assert!(policies.contains("name: quickstart-marketdata-spyi-mark"));
     assert!(policies.contains("app.kubernetes.io/name: match-spyi-index"));
     assert!(policies.contains("port: 24830"));
+    let extra = yaml_documents(policies)
+        .into_iter()
+        .find(|doc| doc["metadata"]["name"] == "quick-spot-ledger-extra-clients")
+        .expect("quick-spot-ledger-extra-clients NetworkPolicy");
+    let instances = extra["spec"]["podSelector"]["matchExpressions"][0]["values"]
+        .as_array()
+        .expect("spot ledger instance values");
+    for name in ["quick-spot-ledger", "quick-spot-ledger-1"] {
+        assert!(instances.iter().any(|value| value == name), "{extra}");
+    }
+    let ingress = &extra["spec"]["ingress"][0];
+    assert!(
+        ingress["from"].as_array().unwrap().iter().any(
+            |source| source["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "quick-seed"
+        ),
+        "{extra}"
+    );
+    for port in [7100, 7110] {
+        assert!(
+            ingress["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["port"] == port),
+            "seed policy missing port {port}: {extra}"
+        );
+    }
 }
 
 #[test]
@@ -1647,7 +1817,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .into_iter()
         .map(|update| (update.contract.name.clone(), update))
         .collect();
-    assert_eq!(28, contracts.len(), "{:?}", contracts.keys());
+    assert_eq!(29, contracts.len(), "{:?}", contracts.keys());
 
     let option = contracts
         .get("option-qqq-261225-600-c")
@@ -1743,6 +1913,20 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert_eq!(spot.spec.feed.stream_base, 2001);
     assert_eq!(spot.status.phase, LiveContractPhase::Trading);
     assert!(spot.spec.ledger.is_none());
+
+    let xau = contracts
+        .get("spot-xauusd")
+        .expect("spot xauusd")
+        .contract
+        .clone();
+    assert_eq!(xau.spec.product, LiveProduct::Spot);
+    assert_eq!(xau.spec.terms.base, "XAU");
+    assert_eq!(xau.spec.terms.quote, "USD");
+    assert_eq!(xau.spec.feed.registration, "spot-xauusd");
+    assert_eq!(xau.spec.feed.subject_prefix, "md.quickstart.xauusd");
+    assert_eq!(xau.spec.feed.stream_base, 2001);
+    assert_eq!(xau.status.phase, LiveContractPhase::Trading);
+    assert!(xau.spec.ledger.is_none());
 
     let perp = contracts
         .get("perp-btcusdt-perp")

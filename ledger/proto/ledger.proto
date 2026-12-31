@@ -49,6 +49,10 @@ service LedgerApi {
   // Leader-only replicated claim for dispatcher replicas. The lease is stored
   // in the ledger state (snapshot v6).
   rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
+  // Committed projection entries after a checkpoint, or a full snapshot when
+  // the caller is behind the bounded in-memory journal. Body is a versioned
+  // postcard `ProjectionFeedPage`. Additive; older servers return Unimplemented.
+  rpc ProjectionFeed(ProjectionFeedRequest) returns (ProjectionFeedResponse);
   // Bootstrap and membership administration. These are leader-routed and must
   // be reachable only from the operator/admin network.
   rpc Init(InitRequest) returns (AdminReply);
@@ -214,6 +218,18 @@ message AwaitPendingRequest {
   uint64 wait_ms = 5;
   // Optional read-your-writes barrier; 0 skips.
   uint64 min_seq = 6;
+}
+
+message ProjectionFeedRequest {
+  // Projector checkpoint; entries with a larger sequence are returned.
+  uint64 after_seq = 1;
+  // Maximum entries to return (server-clamped to 4096).
+  uint32 limit = 2;
+}
+
+message ProjectionFeedResponse {
+  // Versioned postcard `ProjectionFeedPage`.
+  bytes payload = 1;
 }
 
 message OutboxClaimRequest {

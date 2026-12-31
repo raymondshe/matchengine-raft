@@ -48,7 +48,7 @@ ledger Raft group (StatefulSet, 3 or 5 voters)
   follower ─┐
   leader ───┼─► OpenRaft log (LogStore) ─► LedgerStateMachine ─► snapshots / read views
   follower ─┘        │
-                     └─► committed stream ─► projector ─► PostgreSQL (planned)
+                     └─► committed stream ─► projector ─► PostgreSQL
   engine events ─► leader ingestor ─► ApplyEngineEvents/SettleBatch
   committed outbox ─► dispatcher ─► engine /write
 ```
@@ -173,18 +173,22 @@ submit coalescer/WAL group commit (see `ledger/README.md` for limits/defaults an
   `ClaimOutbox`/`Batch` are appended wire variants (wire 6 unchanged). The ingestor does not take a
   target's event stream twice; per-target Kubernetes Lease + HPA runs one active consumer.
 
-## 6. PostgreSQL projection (planned; TODOs #38a–#38e, #39c)
+## 6. PostgreSQL projection (TODO #38a implemented; #38b–#38e, #39c open)
 
 Decision kept: projector tails committed entries after `projected_seq`, writes batches to
-PostgreSQL in one transaction with a checkpoint, idempotent by `(seq, entry_no)`, never writes
-ledger state back. Phase 1 runs in the leader pod with only leader writing; phase 2 moves to a
-dedicated learner/projector with independent checkpointing. On leader change resume from
-`projected_seq`; lag/backpressure/health metrics must alert; rebuild replays from the journal.
-Planned tables: `ledger_journal`, `ledger_entries`, `account_balances`, `holds`, `ledger_orders`,
-`order_intents`, `dispatch_outbox`, `projector_checkpoint`, downstream `outbox`,
-`reconciliation_breaks`; exact-decimal `NUMERIC(39,18)` and decimal strings, never float. Not yet
-implemented — the ledger's current read surface is authoritative in-state; the DB failover drill is
-blocked on this projector.
+PostgreSQL in one transaction with a checkpoint, idempotent by `(stream, ledger_seq, entry_no)`,
+never writes ledger state back. **#38a landed:** `ledger/migrations/0001_initial.sql` defines the
+planned read-model tables (`ledger_journal`, `ledger_entries`, `account_balances`, `holds`,
+`ledger_orders`, `order_intents`, `dispatch_outbox`, `projector_checkpoint`, downstream `outbox`,
+`reconciliation_breaks`) with exact-decimal `NUMERIC(39,18)` amounts and `NUMERIC(39,0)` ids —
+decimal strings only, never float. The state machine captures one row delta per applied sequence
+and exposes `ProjectionFeed`; `projector` writes each page plus its checkpoint in a PostgreSQL
+transaction under a per-stream advisory lock, re-reads the checkpoint to skip duplicates, and
+replaces a stream from a full snapshot when a checkpoint falls behind the ledger's bounded journal.
+The quickstart overlay runs one lab PostgreSQL and one projector per spot shard. Phase 1 uses a
+separate projector worker per cell (no ledger state write-back); lag/health metrics, journal
+rebuild, reconciliation and DB failover remain #38b–#38e/#39c. The ledger's read surface remains
+authoritative in-state until those slices land.
 
 ## 7. Configuration and deployment decisions (current flags in `ledger/README.md`)
 
@@ -225,8 +229,10 @@ add/remove/reject-in-flight, HPA/Lease ingest handoff, duplicate fills/intents, 
 `ledger-probe` zero-sum, backup/restore digest equality, property/reference invariants and gRPC API
 round trips. Serialization regression uses `ledger` bench `wire`; hot-path apply/allocations and
 1M-account soak numbers are in [`PERFORMANCE.md`](../PERFORMANCE.md) and `ledger/README.md`.
-Remaining evidence: live split-brain/projector failover and full production DB/reconciliation
-drills (`#38`, `#39c`), plus the deferred scale implementation in `LEDGER_SCALE_DESIGN.md`.
+Remaining evidence: live split-brain/projector failover, journal rebuild and full production
+DB/reconciliation drills (`#38b`–`#38e`, `#39c`), plus the deferred scale implementation in
+`LEDGER_SCALE_DESIGN.md`. #38a projector checkpoint/idempotency is covered by ledger unit,
+PostgreSQL integration and live quickstart projection evidence.
 
 ## 9. Implementation slices — status
 
@@ -244,7 +250,8 @@ drills (`#38`, `#39c`), plus the deferred scale implementation in `LEDGER_SCALE_
 - **Slice 4 (ingestion/clearing):** `SettleFill`/`SettleBatch`, fees/rebates/partial fills/event-id
   dedupe, gRPC/JSON ingestion, replicated cursor, sequence indexing, 5 s grace, overflow/expired
   cursor block, shortfall funding, CL1/CL2 paths, per-target Lease/HPA and close-only gate,
-  archive/resync, quarantine — **done**; separate clearing policy service and PostgreSQL projector/
+  archive/resync, quarantine — **done**; #38a PostgreSQL schema/migrations and projector batch+
+  checkpoint **done**; separate clearing policy service, #38b–#38e projector follow-ups and
   reconciler **open**.
 - **Slice 5 (HA evidence):** 3-voter orbstack StatefulSet, leader delete/recreate on PVC,
   follower-to-leader redirect, one-at-a-time image roll, 5-voter bootstrap/leader transfer, rolling
@@ -272,5 +279,7 @@ or perp/options ledger schemas; roll workers and voters per current README/AGENT
 idempotency, snapshot install validation, BFF ledger-only path without direct engine writes,
 replicated claim/lease dispatcher, `/health`/`/ready`/`/metrics` with seq/count metrics and
 fail-closed close-only behavior are implemented and covered by tests/lab evidence. Projector
-checkpoint survival and projector lag metrics remain open with the PostgreSQL projector (`#38`);
-production service auth (`#40a`) and reconciliation/projector/database failover remain gates.
+#38a schema/migrations and the transactional projector batch/checkpoint are implemented (live
+quickstart PostgreSQL + two spot projectors); journal rebuild, projector lag/health metrics,
+reconciliation and database failover remain open (`#38b`–`#38e`, `#39c`). Production service auth
+(`#40a`) remains a gate.

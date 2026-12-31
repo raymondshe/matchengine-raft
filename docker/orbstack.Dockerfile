@@ -66,6 +66,7 @@ COPY match_engine/benches ./match_engine/benches
 
 COPY ledger/Cargo.toml ledger/Cargo.lock ledger/build.rs ./ledger/
 COPY ledger/proto ./ledger/proto
+COPY ledger/migrations ./ledger/migrations
 COPY ledger/src ./ledger/src
 COPY ledger/web ./ledger/web
 COPY ledger/benches ./ledger/benches
@@ -135,8 +136,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     fi; \
     if want ledger; then \
       cargo build --release --locked --manifest-path ledger/Cargo.toml \
-        --bin ledger --bin ingestor --bin dispatcher --bin ledger-cli --bin ledger-probe; \
-      add_bins ledger ingestor dispatcher ledger-cli ledger-probe; \
+        --bin ledger --bin ingestor --bin dispatcher --bin ledger-cli --bin ledger-probe \
+        --bin projector; \
+      add_bins ledger ingestor dispatcher ledger-cli ledger-probe projector; \
     fi; \
     if want perp_ledger; then \
       cargo build --release --locked --manifest-path perp_ledger/Cargo.toml \
@@ -276,6 +278,7 @@ COPY --from=rust_builder /out/ingestor /usr/local/bin/ingestor
 COPY --from=rust_builder /out/dispatcher /usr/local/bin/dispatcher
 COPY --from=rust_builder /out/ledger-cli /usr/local/bin/ledger-cli
 COPY --from=rust_builder /out/ledger-probe /usr/local/bin/ledger-probe
+COPY --from=rust_builder /out/projector /usr/local/bin/projector
 COPY --from=rust_builder /out/raft-backup /usr/local/bin/raft-backup
 ENV HOME=/tmp
 USER 10001:10001

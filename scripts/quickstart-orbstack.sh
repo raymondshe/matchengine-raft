@@ -370,12 +370,14 @@ up() {
   wait_rollout deployment quickstart-operator
   wait_statefulset nats
   wait_rollout deployment tdengine
+  wait_rollout deployment quickstart-postgres
   for name in quick-spot quick-perp quick-delivery quick-options \
     quick-spot-ledger quick-perp-ledger delivery-btc delivery-eth quick-options-ledger; do
     wait_statefulset "$name"
   done
   for name in quickstart-marketdata quickstart-marketdata-history quick-orders quick-options-pricer \
-    quick-spyi-index delivery-btc-workers delivery-eth-workers; do
+    quick-spyi-index delivery-btc-workers delivery-eth-workers \
+    quick-spot-ledger-projector quick-spot-ledger-1-projector; do
     wait_rollout deployment "$name"
   done
   warm_market_data
@@ -406,12 +408,13 @@ quickstart is ready.
   Control plane  http://127.0.0.1:$CONSOLE_PORT/
   Order BFF API  http://127.0.0.1:$ORDERS_PORT/api/v1
 
-Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 ETH and 10 BTC on
-the spot ledger. Users 1-4 are reserved for manual traders; the terminal
-defaults to clean demo user 1; user 2 is boosted for deep manual/options
-testing (100,000,000 USD/USDT, 10,000,000 GBP, 1,000 BTC and 10,000 ETH). The
-SPYI/USD market maker and trade simulator use account 1000 (1,000,000,000
-USD/USDT, 100,000,000 GBP/SPYI, 10,000 BTC and 100,000 ETH). The external
+Demo users 0-9 have 1,000,000 USD, GBP and USDT plus 1,000 XAU, 1,000 ETH and
+10 BTC on the spot ledger. Users 1-4 are reserved for manual traders; the
+terminal defaults to clean demo user 1; user 2 is boosted for deep
+manual/options testing (100,000,000 USD/USDT, 10,000,000 GBP, 10,000 XAU, 1,000
+BTC and 10,000 ETH). The SPYI/USD market maker and trade simulator use account
+1000 (1,000,000,000 USD/USDT, 100,000,000 GBP/SPYI, 100,000 XAU, 10,000 BTC
+and 100,000 ETH). The external
 liquidity-rs bots use dedicated accounts 9001 (spot/perp/delivery makers), 9002
 (trade simulator) and 9003 (options maker), also seeded on the spot ledger.
 Use the terminal Wallet page

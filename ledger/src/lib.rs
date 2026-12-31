@@ -18,6 +18,8 @@ pub mod ingest;
 pub mod ingest_status;
 pub mod lease;
 pub mod network;
+pub mod projection;
+pub mod projector;
 pub mod reconcile;
 pub mod state;
 pub mod status;

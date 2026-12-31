@@ -1181,6 +1181,27 @@ impl<E: EngineEventSource, L: SpotRouterLedger> SpotRouter<E, L> {
                         }
                         continue;
                     }
+                    IngestError::Rejected(code) => {
+                        // A deterministic ledger rejection (for example a
+                        // conflicting duplicate_event or invalid fill) will
+                        // never clear by retrying the same page. Latch the
+                        // target close-only with the shard/page/code visible
+                        // to operators, matching the single-shard ingestor.
+                        warn!(
+                            cell,
+                            target = self.target,
+                            ?page_cursor,
+                            code = code.as_str(),
+                            "spot router shard rejected page; moving target close-only"
+                        );
+                        self.close_only(&format!(
+                            "router shard {cell} rejected page {page_cursor:?} with {} (target={})",
+                            code.as_str(),
+                            self.target
+                        ))
+                        .await;
+                        return;
+                    }
                     error => {
                         self.stats.failures = self.stats.failures.saturating_add(1);
                         if let Some(notice) = self.ledger_failures.fail() {
@@ -3117,6 +3138,157 @@ mod tests {
         router.tick().await;
         assert_eq!(calls_a.load(Ordering::Acquire), 2);
         assert_eq!(calls_b.load(Ordering::Acquire), 1);
+    }
+
+    struct FatalRejectRouterLedger {
+        apply_attempts: Arc<AtomicUsize>,
+        close_reasons: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    fn test_order_view(sequence: u64) -> crate::types::OrderView {
+        use crate::types::OrderIntent;
+        use crate::types::OrderState;
+        use crate::types::OrderView;
+        use crate::types::OutboxState;
+        use matchengine_raft::order_book::Order as EngineOrder;
+        let mut engine_order = EngineOrder::new(
+            EngineSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            sequence,
+        );
+        engine_order.sequence = sequence;
+        OrderView {
+            order: OrderIntent {
+                id: u128::from(sequence),
+                client_key: u128::from(sequence),
+                user: 7,
+                target: 1,
+                side: OrderSide::Buy,
+                base_asset: BASE,
+                quote_asset: QUOTE,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                filled_volume: Fixed::from_units(0),
+                placement_price: Fixed::from_units(100),
+                placement_volume: Fixed::from_units(1),
+                placement_hold_amount: Fixed::from_units(100),
+                hold_id: u128::from(sequence) + 1_000,
+                hold_asset: QUOTE,
+                hold_amount: Fixed::from_units(100),
+                state: OrderState::Open,
+                cancel_pending: false,
+                engine_id: Some(7),
+                engine_sequence: Some(sequence),
+                pending_amend: None,
+                engine_order,
+                created_seq: 1,
+                updated_seq: 1,
+            },
+            submit: OutboxState::Done,
+            cancel: None,
+            amend: None,
+            client_order_id: None,
+        }
+    }
+
+    #[async_trait]
+    impl SpotRouterLedger for FatalRejectRouterLedger {
+        async fn router_cursor(
+            &mut self,
+            _target: u64,
+            _engine_id: u64,
+        ) -> Result<Option<EventId>, IngestError> {
+            Ok(None)
+        }
+
+        async fn router_order_by_sequence(
+            &self,
+            _target: u64,
+            sequence: u64,
+        ) -> Result<Option<crate::types::OrderView>, IngestError> {
+            Ok(Some(test_order_view(sequence)))
+        }
+
+        async fn router_submit(
+            &self,
+            command: &LedgerCommand,
+        ) -> Result<LedgerResponse, IngestError> {
+            match command {
+                LedgerCommand::ApplyEngineEvents { .. } => {
+                    self.apply_attempts.fetch_add(1, Ordering::AcqRel);
+                    Ok(LedgerResponse {
+                        seq: 0,
+                        outcome: LedgerOutcome::Rejected {
+                            code: LedgerErrorCode::DuplicateEvent,
+                        },
+                        records: Vec::new(),
+                        batch: Vec::new(),
+                    })
+                }
+                LedgerCommand::SetTargetStatus {
+                    target,
+                    close_only,
+                    reason,
+                } => {
+                    self.close_reasons.lock().unwrap().push(reason.clone());
+                    Ok(LedgerResponse {
+                        seq: 0,
+                        outcome: LedgerOutcome::TargetStatus {
+                            target: *target,
+                            close_only: *close_only,
+                        },
+                        records: Vec::new(),
+                        batch: Vec::new(),
+                    })
+                }
+                other => Err(IngestError::Ledger(format!(
+                    "unexpected router command {other:?}"
+                ))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spot_router_fatal_rejection_latches_close_only_once() {
+        let apply_attempts = Arc::new(AtomicUsize::new(0));
+        let close_reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = FakeSource {
+            page: page(vec![fill_event(42, 0, 10, 20)]),
+            last_after: None,
+        };
+        let mut router = SpotRouter::new(
+            source,
+            vec![SpotRouterCell {
+                cell: 1,
+                ledger: FatalRejectRouterLedger {
+                    apply_attempts: apply_attempts.clone(),
+                    close_reasons: close_reasons.clone(),
+                },
+            }],
+            1,
+            7,
+            100,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        router.tick().await;
+        assert!(router.stats.halted);
+        assert_eq!(router.cursor(), None);
+        assert_eq!(apply_attempts.load(Ordering::Acquire), 1);
+        {
+            let reasons = close_reasons.lock().unwrap();
+            assert_eq!(reasons.len(), 1);
+            assert!(reasons[0].contains("duplicate_event"), "{reasons:?}");
+            assert!(reasons[0].contains("page"), "{reasons:?}");
+            assert!(reasons[0].contains("target=1"), "{reasons:?}");
+        }
+
+        // A halted router only republishes the gate; it does not retry the
+        // rejected page forever.
+        router.tick().await;
+        assert_eq!(apply_attempts.load(Ordering::Acquire), 1);
+        assert_eq!(close_reasons.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -20,8 +20,14 @@ pub type OrderId = u128;
 pub type ClientKey = u128;
 pub type TargetId = u64;
 pub type SettlementId = u128;
-/// `(engine_id, log_index, ordinal)` of an applied fill.
-pub type FillKey = (u64, u64, u32);
+/// `(target, engine_id, log_index, ordinal)` of an applied fill.
+///
+/// Every target has an independent engine event-log sequence, and multiple
+/// spot targets share one ledger state, so the target id is part of the
+/// dedupe key. Keying only by engine id/log index/ordinal collides across
+/// targets that share an engine id (the quickstart configures all spot
+/// targets with `engineId: 0`).
+pub type FillKey = (TargetId, u64, u64, u32);
 
 /// Stable numeric id for an asset code.
 ///

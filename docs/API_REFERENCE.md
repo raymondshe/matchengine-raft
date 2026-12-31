@@ -335,10 +335,10 @@ the target (`product: "spot"` or `"perpetual"`).
 
 #### 3.1.1 Spot grid MVP routes
 
-The grid MVP runs on existing spot targets (`gbpusd`, `spyiusd`, ...). The target's replicated
+The grid MVP runs on existing spot targets (`gbpusd`, `spyiusd`, `xauusd`, ...). The target's replicated
 symbol config supplies base/quote asset ids, price tick, lot step and engine symbol id; the grid's
 ledger target is the target's configured ledger target (for example `gbpusd` target `1`,
-`spyiusd` target `5`). All mutations require `X-Demo-Action: submit` and are idempotent at the
+`spyiusd` target `5`, `xauusd` target `6`). All mutations require `X-Demo-Action: submit` and are idempotent at the
 ledger; reads are scoped to the user's ledger shard. Full paths:
 
 - `GET /api/v1/grids` — list the user's grids for the target plus the replicated policy and

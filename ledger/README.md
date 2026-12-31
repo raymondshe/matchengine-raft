@@ -18,8 +18,8 @@ independently. The options ledger is not this spot schema (see the
 
 **Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
 batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and
-settlement, three-voter failover, follower reads, per-target ingestor Lease/HPA, reconciliation and
-the shared backup/restore drill (wire **v8**, snapshot **v11**).
+settlement, three-voter failover, follower reads, per-target ingestor Lease/HPA, reconciliation,
+the asynchronous PostgreSQL projector and the shared backup/restore drill (wire **v9**, snapshot **v12**).
 
 ## 🗺️ Spot service map
 
@@ -28,6 +28,7 @@ the shared backup/restore drill (wire **v8**, snapshot **v11**).
 | **Spot ledger** | Accounts/holds, deposits/withdrawals, order intents/outbox, settlement, snapshots | this README |
 | **`dispatcher`** | Outbox recovery worker and sole engine writer; replicated claim/lease | this README |
 | **`ingestor`** | Ordered engine-event consumer; applies fills/lifecycle and advances the cursor | this README |
+| **`projector`** | Async PostgreSQL projection worker; transactional batches + checkpoint | this README · [`migrations/`](./migrations) |
 | **Order entry BFF** | Ledger-only spot placement, cancel/amend, wallet, freeze estimates and events | [`order_system/`](../order_system/README.md) |
 | **Matching engine** | Executes the spot order and reports exact fills/fees | [`match_engine/`](../match_engine/README.md) |
 | **Market data / terminal** | Book, trades, history and the spot trading UI/wallet | [`market_data_system/`](../market_data_system/README.md) · [`trading_terminal/`](../trading_terminal/README.md) |
@@ -62,8 +63,8 @@ them:
   reserves, releases, transfers and order intents;
 - a fixed 3/5-voter OpenRaft group per cell; the leader is the single writer and followers apply the
   same log;
-- a durable Raft log plus state-machine snapshots; PostgreSQL is planned as an asynchronous
-  projection, not the order-path authority;
+- a durable Raft log plus state-machine snapshots; PostgreSQL is an asynchronous read-model
+  projection with exact-decimal `NUMERIC(39,18)` rows and a checkpoint, never the order-path authority;
 - a binary internal API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
   `GetTargetStatus`, `PendingOutbox`, `AwaitPending`, `WaitOrders`, `ClaimOutbox`) and a node binary.
 
@@ -88,16 +89,16 @@ order-system BFF ──► ledger PlaceIntent ──► outbox dispatcher ──
                          │
 clearing ───────────────► ledger SettleFill/SettleBatch ──► postings
                          │
-                         └──► async PostgreSQL projection (next)
+                         └──► async PostgreSQL projection (projector)
 ```
 
 The order system calls the ledger for `PlaceIntent`/cancel/amend and reads balances from it;
 clearing submits idempotent settlement instructions. The order intent/outbox state machine, fills,
 engine-event ingestion, batch settlement, Raft transport/API, snapshots, the claim/lease dispatcher,
 per-target ingestor Lease/HPA, follower reads, reconciliation and the shared backup/restore drill are
-implemented. A separate clearing policy service and the PostgreSQL projector are not implemented yet.
-The demo order desk enables spot enforcement with `--ledger-addr`; without it, it keeps the labelled
-estimate-only path.
+implemented. The #38a PostgreSQL schema/migrations and projector batch+checkpoint are implemented;
+the full rebuild/reconciliation/failover slices (#38b–#38e/#39c) remain open. The demo order desk
+enables spot enforcement with `--ledger-addr`; without it, it keeps the labelled estimate-only path.
 
 ## 📝 Order intent lifecycle
 
@@ -225,7 +226,13 @@ the postings, so a crash cannot advance the cursor without settling the page.
   an engine identity change. Rapid successive amends therefore advance the cursor without
   `amend_mismatch`, a retry loop or a close-only gate.
 - **Idempotent.** Replaying a page after a crash is a no-op for every already-applied event; the
-  ledger returns `applied`/`skipped` counters and the cursor.
+  ledger returns `applied`/`skipped` counters and the cursor. Fill dedupe is scoped by target:
+  `FillKey` is `(target, engine_id, log_index, ordinal)`, so independent spot targets that share
+  an engine id (the quickstart configures every spot target with `engineId: 0`) never collide in
+  `seen_fills`. Replaying the same target/event with the same payload is idempotent; a conflicting
+  payload is rejected as `duplicate_event`. Snapshot v12 scopes `seen_fills` by target; loading a
+  v11 snapshot drops its unscoped legacy entries (the replicated engine cursors still guard normal
+  stream replay).
 - **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` apply in place with a journal of the
   touched accounts, holds, orders, outbox records/leases, sequence bindings, terminal keys and
   seen fills. A later failure rolls the journal back; terminal/outbox pruning waits for commit,
@@ -259,7 +266,9 @@ the postings, so a crash cannot advance the cursor without settling the page.
   still awaiting ordered-event confirmation for dispatcher reconciliation.
   `GetTargetStatus` is a local read of the replicated close-only gate; the order-system BFF uses it
   to project `close_only`/`unavailable` into its phase surfaces instead of advertising `trading`
-  while new places are rejected.
+  while new places are rejected. `ProjectionFeed` is the additive committed-projection tape:
+  applied commands carry their row deltas, and a checkpoint outside the bounded in-memory journal
+  receives a full snapshot.
 - gRPC Raft transport: bidirectional `AppendStream` with role-specific replication/heartbeat/snapshot
   channels, unary AppendEntries/Vote/PreVote, chunked InstallSnapshot and a bounded server drain on
   shutdown.
@@ -376,10 +385,10 @@ hold and marks the order `rejected`; the terminal retention cap then prunes it. 
 `ledger_outbox_quarantined_unbound` and `ledger_outbox_quarantined_bound`. The action uses existing
 `RejectOrder` commands, so the wire envelope and snapshot version do not change.
 
-Not implemented yet: a separate clearing policy service, PostgreSQL projection/reconciliation and
-an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `TransferLeader`, the
-status listener and the 3/5-voter profiles; the Raft `read_index`/lease read policy
-remains a throughput optimization.
+Not implemented yet: a separate clearing policy service, PostgreSQL journal rebuild/reconciliation,
+lag metrics and DR drills (#38b–#38e/#39c), and an asset registry. The `min_seq` read barrier,
+membership/bootstrap RPCs, `TransferLeader`, the status listener and the 3/5-voter profiles; the
+Raft `read_index`/lease read policy remains a throughput optimization.
 
 <a name="run"></a>
 ## 🚀 Run
@@ -444,6 +453,55 @@ partial seed converges instead of double-crediting. The external reference is de
 The crash/eviction acceptance matrix (submission/event eviction, ledger restart during
 close-only/quarantine, dispatcher crash between engine write and bind, and archive resync) is in
 [`docs/spot/LEDGER_RECOVERY_MATRIX.md`](../docs/spot/LEDGER_RECOVERY_MATRIX.md).
+
+## ↔️ Fill-key compatibility (wire v9 / snapshot v12)
+
+`FillKey` is `(target, engine_id, log_index, ordinal)`. The v8 wire payload and
+v11 snapshot encoded only `(engine_id, log_index, ordinal)`, which collided when
+multiple spot targets shared one engine id (`engineId: 0` in the quickstart).
+Wire **v9** and snapshot **v12** are a coupled breaking change: `SettleFill` and
+`SettleBatch` payloads change shape and v11 snapshots cannot distinguish which
+target owned an unscoped `seen_fills` entry, so a v11 snapshot drops those
+entries on load while preserving orders, balances, outbox and engine cursors.
+Rebuild and roll the spot ledger voters together with every client of the spot
+ledger wire (`order-system` BFF, `perp`/`options`/`delivery` bridges,
+`ingestor`/spot router and `projector` workers); do not leave a v8 client
+talking to a v9 voter. The quickstart manifest declares wire **v9** / snapshot
+**v12** for both spot ledger shards.
+
+## 🗄️ PostgreSQL projection
+
+`ledger/migrations/0001_initial.sql` defines the #38a read model: `ledger_journal`,
+`ledger_entries`, `account_balances`, `holds`, `ledger_orders`, `order_intents`,
+`dispatch_outbox`, `projector_checkpoint`, downstream `outbox` and `reconciliation_breaks`.
+All amounts use exact `NUMERIC(39,18)` and decimal strings; u128 ids use `NUMERIC(39,0)`.
+
+The ledger state machine records one projection entry per applied sequence with its row delta
+(upserts and tombstones). `projector` (built from this crate) tails `ProjectionFeed` after the
+checkpoint and writes the journal rows, all deltas and the new checkpoint in one transaction.
+Transactions take a per-stream advisory lock and re-read the checkpoint, so retries, duplicate
+feed pages and concurrent replicas cannot project a committed batch twice; journal idempotency is
+keyed by `(stream, ledger_seq, entry_no)`. If a projector starts behind the ledger's bounded
+in-memory journal (or after a ledger restart), the feed returns a full snapshot and the projector
+replaces that stream's read-model rows in one transaction with the checkpoint.
+
+```shell
+# Apply migrations and print the checkpoint.
+cargo run --bin projector -- \
+  --ledger-addr 127.0.0.1:27000 \
+  --database-url postgres://matchengine:matchengine@127.0.0.1:5432/matchengine_projection \
+  --stream quick-spot-ledger --migrate-only
+
+# Run the continuous projector (--once projects one feed page and exits).
+cargo run --bin projector -- \
+  --ledger-addr 127.0.0.1:27000 \
+  --database-url postgres://matchengine:matchengine@127.0.0.1:5432/matchengine_projection \
+  --stream quick-spot-ledger
+```
+
+The quickstart overlay deploys a lab PostgreSQL and one projector per spot ledger shard
+(`deploy/quickstart/postgres.yaml`). Rebuild from the journal, lag/health metrics, engine/custody
+reconciliation, backup/restore and DB-failover drills remain TODO #38b–#38e/#39c.
 
 ## 💾 Scaling and durable storage
 

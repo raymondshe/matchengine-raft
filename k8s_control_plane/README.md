@@ -1441,7 +1441,7 @@ crate on Rust 1.95.
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are tested.
-- The spot, perpetual, delivery-futures and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#43e/#46g deferred), plus the delivery dry-run target kind.
+- The spot, perpetual, delivery-futures and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). #38a PostgreSQL schema/migrations and the projector batch/checkpoint are implemented (the quickstart deploys a lab PostgreSQL and one projector per spot shard); journal rebuild, projector lag metrics, reconciliation and DB-failover drills (#38b–#38e/#39c), user-range routing (#43e/#46g deferred) and the delivery dry-run target kind remain open.
 - Manager requests carry `X-Request-ID` end to end: accepted or generated at the edge, echoed on every response (including errors), logged with method/path/status/latency, stored on audit rows and error bodies, forwarded to the engine/ledger console proxies, and shown in the GUI audit/error text. Audit rows outside a request use `system`.
 - Audit rows record `actor`, `source` (`manager`/`console`/`system`), `requestId`, `action`,
   `target`, `detail`, `reason`, `operationId`, `approvalId`, `atMs`, and the before/after entity

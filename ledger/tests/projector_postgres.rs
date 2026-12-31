@@ -1,0 +1,329 @@
+//! Optional PostgreSQL integration test for the #38a projector.
+//!
+//! Runs when `PROJECTOR_TEST_POSTGRES_URL` is set; otherwise it is a no-op so
+//! the default unit matrix stays database-free. The live lab drill exercises
+//! the same schema and transaction path against the deployed database.
+
+use matchengine_ledger::LedgerState;
+use matchengine_ledger::projection::ProjectionEntry;
+use matchengine_ledger::projection::ProjectionFeedPage;
+use matchengine_ledger::projection::ProjectionSnapshot;
+use matchengine_ledger::projector;
+use matchengine_ledger::types::LedgerCommand;
+use matchengine_ledger::types::OrderSide;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order as EngineOrder;
+use matchengine_raft::order_book::OrderSide as EngineSide;
+use tokio_postgres::Client;
+
+fn engine_order(side: OrderSide, price: i128, volume: i128) -> EngineOrder {
+    let side = match side {
+        OrderSide::Buy => EngineSide::Buy,
+        OrderSide::Sell => EngineSide::Sell,
+    };
+    let mut order = EngineOrder::new(side, Fixed::from_units(price), Fixed::from_units(volume), 0);
+    order.symbol_id = 1;
+    order
+}
+
+fn ledger_entries() -> (LedgerState, Vec<ProjectionEntry>) {
+    let mut state = LedgerState::default();
+    state.enable_projection_journal();
+    let mut entries = Vec::new();
+    let commands = vec![
+        LedgerCommand::Deposit {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(10_000),
+            external_ref: 1,
+        },
+        LedgerCommand::Deposit {
+            user: 8,
+            asset: 1,
+            amount: Fixed::from_units(1_000),
+            external_ref: 2,
+        },
+        LedgerCommand::PlaceIntentWithClientOrderId {
+            order_id: 10,
+            client_key: 101,
+            user: 7,
+            target: 1,
+            side: OrderSide::Buy,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            hold_id: 11,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(200),
+            client_order_id: "buy-10".to_string(),
+            engine_order: engine_order(OrderSide::Buy, 100, 2),
+        },
+        LedgerCommand::PlaceIntent {
+            order_id: 20,
+            client_key: 201,
+            user: 8,
+            target: 1,
+            side: OrderSide::Sell,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            hold_id: 21,
+            hold_asset: 1,
+            hold_amount: Fixed::from_units(2),
+            engine_order: engine_order(OrderSide::Sell, 100, 2),
+        },
+        LedgerCommand::BindOrder {
+            order_id: 10,
+            engine_id: 1,
+            engine_sequence: 10,
+        },
+        LedgerCommand::BindOrder {
+            order_id: 20,
+            engine_id: 1,
+            engine_sequence: 20,
+        },
+        LedgerCommand::SettleFill {
+            event: (1, 1, 1, 0),
+            taker_order: 10,
+            maker_order: 20,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(100),
+            taker_fee: Fixed::from_raw(100_000_000_000_000_000),
+            taker_fee_asset: 2,
+            maker_fee: Fixed::from_raw(50_000_000_000_000_000),
+            maker_fee_asset: 1,
+        },
+        LedgerCommand::Withdraw {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(100),
+            external_ref: 3,
+        },
+        LedgerCommand::Withdraw {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(999_999),
+            external_ref: 99,
+        },
+    ];
+    for command in commands {
+        let _ = state.apply(&command);
+        entries.extend(state.take_projection_entries());
+    }
+    (state, entries)
+}
+
+fn fetch_page(entries: &[ProjectionEntry]) -> ProjectionFeedPage {
+    ProjectionFeedPage {
+        after_seq: entries.first().map_or(0, |entry| entry.seq - 1),
+        head_seq: entries.last().map_or(0, |entry| entry.seq),
+        floor_seq: 0,
+        entries: entries.to_vec(),
+        snapshot: None,
+    }
+}
+
+async fn scalar_i64(client: &Client, sql: &str, stream: &str) -> i64 {
+    client
+        .query_one(sql, &[&stream])
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+}
+
+#[tokio::test]
+async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
+    let Ok(url) = std::env::var("PROJECTOR_TEST_POSTGRES_URL") else {
+        eprintln!("PROJECTOR_TEST_POSTGRES_URL not set; skipping PostgreSQL projector test");
+        return;
+    };
+    let mut client = projector::connect(&url).await.unwrap();
+    projector::migrate(&mut client).await.unwrap();
+    // Running migrations a second time must be a no-op.
+    projector::migrate(&mut client).await.unwrap();
+
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let stream = format!("test-stream-{suffix}");
+    let (state, entries) = ledger_entries();
+    assert_eq!(entries.len() as u64, state.seq());
+
+    let first = fetch_page(&entries[..4]);
+    let progress = projector::apply_page(&mut client, &stream, &first)
+        .await
+        .unwrap();
+    assert_eq!(progress.checkpoint, 4);
+    assert_eq!(progress.applied_entries, 4);
+    assert!(!progress.replaced);
+    assert_eq!(
+        projector::checkpoint(&client, &stream).await.unwrap(),
+        Some(4)
+    );
+
+    // Retrying the same committed page is a no-op.
+    let retry = projector::apply_page(&mut client, &stream, &first)
+        .await
+        .unwrap();
+    assert_eq!(retry.checkpoint, 4);
+    assert_eq!(retry.applied_entries, 0);
+    assert!(!retry.did_work());
+
+    let rest = fetch_page(&entries[4..]);
+    let progress = projector::apply_page(&mut client, &stream, &rest)
+        .await
+        .unwrap();
+    assert_eq!(progress.checkpoint, state.seq());
+    assert_eq!(progress.applied_entries, entries.len() - 4);
+    assert_eq!(
+        projector::checkpoint(&client, &stream).await.unwrap(),
+        Some(state.seq())
+    );
+
+    // Replaying a stale page after the checkpoint advanced still does nothing.
+    let replay = projector::apply_page(&mut client, &stream, &rest)
+        .await
+        .unwrap();
+    assert_eq!(replay.applied_entries, 0);
+    assert_eq!(replay.checkpoint, state.seq());
+
+    let journal_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM ledger_journal WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    let entry_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM ledger_entries WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(journal_count, entries.len() as i64);
+    assert_eq!(entry_count, entries.len() as i64);
+
+    let snapshot = state.projection_snapshot();
+    let account_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM account_balances WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(account_count, snapshot.accounts.len() as i64);
+    let hold_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM holds WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(hold_count, snapshot.holds.len() as i64);
+    let order_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM ledger_orders WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(order_count, snapshot.orders.len() as i64);
+    let intent_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM order_intents WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(intent_count, snapshot.orders.len() as i64);
+    let outbox_count = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM dispatch_outbox WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    assert_eq!(outbox_count, snapshot.outbox.len() as i64);
+
+    // Exact 18-scale decimal and client-order-id round trip.
+    let exact = client
+        .query_one(
+            "SELECT count(*)::bigint FROM account_balances\n\
+             WHERE stream = $1 AND owner_kind = 0 AND owner_user = 8 AND asset_id = 1\n\
+               AND bucket = 0 AND balance = CAST($2::text AS numeric(39,18))",
+            &[&stream, &"998".to_string()],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    assert_eq!(exact, 1);
+    let fee_exact = client
+        .query_one(
+            "SELECT count(*)::bigint FROM account_balances\n\
+             WHERE stream = $1 AND owner_kind = 3 AND asset_id = 2 AND bucket = 0\n\
+               AND balance = CAST($2::text AS numeric(39,18))",
+            &[&stream, &"0.1".to_string()],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    assert_eq!(fee_exact, 1);
+    let client_id = client
+        .query_one(
+            "SELECT client_order_id FROM ledger_orders\n\
+             WHERE stream = $1 AND order_id = CAST($2::text AS numeric(39,0))",
+            &[&stream, &"10".to_string()],
+        )
+        .await
+        .unwrap()
+        .get::<_, Option<String>>(0);
+    assert_eq!(client_id.as_deref(), Some("buy-10"));
+
+    // Snapshot replacement on a fresh stream projects the full authoritative
+    // view and is idempotent when replayed.
+    let snapshot_stream = format!("test-snapshot-{suffix}");
+    let page = ProjectionFeedPage {
+        after_seq: 0,
+        head_seq: snapshot.seq,
+        floor_seq: snapshot.seq,
+        entries: Vec::new(),
+        snapshot: Some(snapshot.clone()),
+    };
+    let progress = projector::apply_page(&mut client, &snapshot_stream, &page)
+        .await
+        .unwrap();
+    assert!(progress.replaced);
+    assert_eq!(progress.checkpoint, snapshot.seq);
+    let replaced_accounts = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM account_balances WHERE stream = $1",
+        &snapshot_stream,
+    )
+    .await;
+    assert_eq!(replaced_accounts, snapshot.accounts.len() as i64);
+    let replay = projector::apply_page(&mut client, &snapshot_stream, &page)
+        .await
+        .unwrap();
+    assert!(!replay.did_work());
+    assert_eq!(replay.checkpoint, snapshot.seq);
+
+    // Malformed page / divergence is rejected without advancing the checkpoint.
+    let bad = ProjectionFeedPage {
+        after_seq: 0,
+        head_seq: 0,
+        floor_seq: 0,
+        entries: Vec::new(),
+        snapshot: Some(ProjectionSnapshot {
+            seq: snapshot.seq - 1,
+            ..snapshot.clone()
+        }),
+    };
+    let error = projector::apply_page(&mut client, &snapshot_stream, &bad)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("behind projection checkpoint"));
+    assert_eq!(
+        projector::checkpoint(&client, &snapshot_stream)
+            .await
+            .unwrap(),
+        Some(page.snapshot.as_ref().unwrap().seq)
+    );
+}

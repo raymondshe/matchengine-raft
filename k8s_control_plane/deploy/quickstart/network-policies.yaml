@@ -1,7 +1,8 @@
-# The rendered spot-ledger policy admits the order BFF, spot workers and the
-# perp bridge to the ledger API, but not the demo seed or the options bridge.
+# The rendered spot-ledger policies admit the order BFF, spot workers and the
+# perp bridge to each ledger API, but not the demo seed or the options bridge.
 # NetworkPolicies are additive, so this policy grants exactly those two
-# identities access to the spot ledger API without widening the rendered one.
+# identities access to both sharded spot ledger APIs without widening the
+# rendered ones.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -12,8 +13,13 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/instance: quick-spot-ledger
       app.kubernetes.io/name: match-ledger
+    matchExpressions:
+      - key: app.kubernetes.io/instance
+        operator: In
+        values:
+          - quick-spot-ledger
+          - quick-spot-ledger-1
   policyTypes:
     - Ingress
   ingress:
@@ -28,6 +34,8 @@ spec:
       ports:
         - protocol: TCP
           port: 7100
+        - protocol: TCP
+          port: 7110
 ---
 # OrbStack DNATs the Kubernetes API ClusterIP to a host port before the
 # NetworkPolicy is evaluated, so the rendered :443 discovery rule does not

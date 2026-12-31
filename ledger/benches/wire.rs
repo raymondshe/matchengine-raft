@@ -54,7 +54,7 @@ fn main() {
         },
     };
     let fill = LedgerCommand::SettleFill {
-        event: (1, 1_000_000, 0),
+        event: (1, 1, 1_000_000, 0),
         taker_order: 0x1234_5678_9abc_def0_1122_3344_5566_7788,
         maker_order: 0x9999_8888_7777_6666_5555_4444_3333_2222,
         price: Fixed::from_units(1_250),

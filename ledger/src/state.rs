@@ -22,6 +22,10 @@ use serde::Serialize;
 use crate::grid::GridPolicy;
 use crate::grid::GridStrategyRecord;
 use crate::grid::GridTransferRecord;
+use crate::projection::ProjectedOrder;
+use crate::projection::ProjectionDelta;
+use crate::projection::ProjectionEntry;
+use crate::projection::ProjectionSnapshot;
 use crate::types::AccountView;
 use crate::types::AssetId;
 use crate::types::ClientKey;
@@ -128,7 +132,7 @@ impl AccountKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
     pub id: HoldId,
     pub user: UserId,
@@ -173,6 +177,71 @@ pub struct CanonicalState {
     pub grid_symbol_ids: Vec<(u64, u32)>,
 }
 
+/// Legacy fill dedupe key from snapshots v4-v11:
+/// `(engine_id, log_index, ordinal)`. It omitted the target id, so a v11
+/// snapshot cannot be mapped safely to the target-scoped v12 key and its
+/// unscoped dedupe entries are dropped on load (the replicated engine
+/// cursors still prevent normal stream replay).
+pub(crate) type LegacyFillKey = (u64, u64, u32);
+
+/// Canonical state at snapshot v11, before the fill key gained the target id.
+/// Only the snapshot decoder uses this shape because postcard is positional
+/// and has no field defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV11 {
+    accounts: Vec<(AccountKey, Fixed)>,
+    holds: Vec<(HoldId, Hold)>,
+    orders: Vec<(OrderId, OrderIntent)>,
+    outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    seen_external: Vec<(u8, ExternalRef)>,
+    seen_fills: Vec<(LegacyFillKey, u64)>,
+    sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    engine_cursors: Vec<((TargetId, u64), EventId)>,
+    seen_settlements: Vec<(SettlementId, u64)>,
+    target_status: Vec<(TargetId, TargetStatus)>,
+    seq: u64,
+    terminal_watermark: u64,
+    client_order_ids: Vec<(OrderId, String)>,
+    grid_strategies: Vec<(u64, GridStrategyRecord)>,
+    grid_by_client: Vec<(String, u64)>,
+    grid_transfers: Vec<GridTransferRecord>,
+    grid_policy: GridPolicy,
+    strategy_holds: Vec<(HoldId, u64)>,
+    outbox_traffic_class: Vec<((OrderId, OutboxKind), u8)>,
+    next_strategy_id: u64,
+    grid_symbol_ids: Vec<(u64, u32)>,
+}
+
+impl From<CanonicalStateV11> for CanonicalState {
+    fn from(state: CanonicalStateV11) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: Vec::new(),
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: state.client_order_ids,
+            grid_strategies: state.grid_strategies,
+            grid_by_client: state.grid_by_client,
+            grid_transfers: state.grid_transfers,
+            grid_policy: state.grid_policy,
+            strategy_holds: state.strategy_holds,
+            outbox_traffic_class: state.outbox_traffic_class,
+            next_strategy_id: state.next_strategy_id,
+            grid_symbol_ids: state.grid_symbol_ids,
+        }
+    }
+}
+
 /// Canonical state before grid symbol ids (snapshot v10). Only the snapshot
 /// decoder uses this shape because postcard is positional and has no field
 /// defaults.
@@ -184,7 +253,7 @@ pub(crate) struct CanonicalStateV10 {
     outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
     outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
     seen_external: Vec<(u8, ExternalRef)>,
-    seen_fills: Vec<(FillKey, u64)>,
+    seen_fills: Vec<(LegacyFillKey, u64)>,
     sequence_orders: Vec<((TargetId, u64), OrderId)>,
     engine_cursors: Vec<((TargetId, u64), EventId)>,
     seen_settlements: Vec<(SettlementId, u64)>,
@@ -210,7 +279,7 @@ impl From<CanonicalStateV10> for CanonicalState {
             outbox: state.outbox,
             outbox_leases: state.outbox_leases,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -240,7 +309,7 @@ pub(crate) struct CanonicalStateV9 {
     outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
     outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
     seen_external: Vec<(u8, ExternalRef)>,
-    seen_fills: Vec<(FillKey, u64)>,
+    seen_fills: Vec<(LegacyFillKey, u64)>,
     sequence_orders: Vec<((TargetId, u64), OrderId)>,
     engine_cursors: Vec<((TargetId, u64), EventId)>,
     seen_settlements: Vec<(SettlementId, u64)>,
@@ -259,7 +328,7 @@ impl From<CanonicalStateV9> for CanonicalState {
             outbox: state.outbox,
             outbox_leases: state.outbox_leases,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -290,7 +359,7 @@ pub(crate) struct CanonicalStateV7 {
     outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
     outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
     seen_external: Vec<(u8, ExternalRef)>,
-    seen_fills: Vec<(FillKey, u64)>,
+    seen_fills: Vec<(LegacyFillKey, u64)>,
     sequence_orders: Vec<((TargetId, u64), OrderId)>,
     engine_cursors: Vec<((TargetId, u64), EventId)>,
     seen_settlements: Vec<(SettlementId, u64)>,
@@ -308,7 +377,7 @@ impl From<CanonicalStateV7> for CanonicalState {
             outbox: state.outbox,
             outbox_leases: state.outbox_leases,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -338,7 +407,7 @@ pub(crate) struct CanonicalStateV5 {
     orders: Vec<(OrderId, OrderIntent)>,
     outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
     seen_external: Vec<(u8, ExternalRef)>,
-    seen_fills: Vec<(FillKey, u64)>,
+    seen_fills: Vec<(LegacyFillKey, u64)>,
     sequence_orders: Vec<((TargetId, u64), OrderId)>,
     engine_cursors: Vec<((TargetId, u64), EventId)>,
     seen_settlements: Vec<(SettlementId, u64)>,
@@ -356,7 +425,7 @@ pub(crate) struct CanonicalStateV4 {
     orders: Vec<(OrderId, OrderIntent)>,
     outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
     seen_external: Vec<(u8, ExternalRef)>,
-    seen_fills: Vec<(FillKey, u64)>,
+    seen_fills: Vec<(LegacyFillKey, u64)>,
     sequence_orders: Vec<((TargetId, u64), OrderId)>,
     engine_cursors: Vec<((TargetId, u64), EventId)>,
     seen_settlements: Vec<(SettlementId, u64)>,
@@ -372,7 +441,7 @@ impl From<CanonicalStateV4> for CanonicalState {
             outbox: state.outbox,
             outbox_leases: Vec::new(),
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -401,7 +470,7 @@ impl From<CanonicalStateV5> for CanonicalState {
             outbox: state.outbox,
             outbox_leases: Vec::new(),
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -432,7 +501,7 @@ pub(crate) struct CanonicalStateV6 {
     outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
     outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
     seen_external: Vec<(u8, ExternalRef)>,
-    seen_fills: Vec<(FillKey, u64)>,
+    seen_fills: Vec<(LegacyFillKey, u64)>,
     sequence_orders: Vec<((TargetId, u64), OrderId)>,
     engine_cursors: Vec<((TargetId, u64), EventId)>,
     seen_settlements: Vec<(SettlementId, u64)>,
@@ -449,7 +518,7 @@ impl From<CanonicalStateV6> for CanonicalState {
             outbox: state.outbox,
             outbox_leases: state.outbox_leases,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -470,6 +539,42 @@ impl From<CanonicalStateV6> for CanonicalState {
 }
 
 #[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV11 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state
+                .seen_fills
+                .into_iter()
+                .map(|((_target, engine_id, log_index, ordinal), hash)| {
+                    ((engine_id, log_index, ordinal), hash)
+                })
+                .collect(),
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: state.terminal_watermark,
+            client_order_ids: state.client_order_ids,
+            grid_strategies: state.grid_strategies,
+            grid_by_client: state.grid_by_client,
+            grid_transfers: state.grid_transfers,
+            grid_policy: state.grid_policy,
+            strategy_holds: state.strategy_holds,
+            outbox_traffic_class: state.outbox_traffic_class,
+            next_strategy_id: state.next_strategy_id,
+            grid_symbol_ids: state.grid_symbol_ids,
+        }
+    }
+}
+
+#[cfg(test)]
 impl From<CanonicalState> for CanonicalStateV7 {
     fn from(state: CanonicalState) -> Self {
         Self {
@@ -479,7 +584,7 @@ impl From<CanonicalState> for CanonicalStateV7 {
             outbox: state.outbox,
             outbox_leases: state.outbox_leases,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -500,7 +605,7 @@ impl From<CanonicalState> for CanonicalStateV6 {
             outbox: state.outbox,
             outbox_leases: state.outbox_leases,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -519,7 +624,7 @@ impl From<CanonicalState> for CanonicalStateV4 {
             orders: state.orders,
             outbox: state.outbox,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -537,7 +642,7 @@ impl From<CanonicalState> for CanonicalStateV5 {
             orders: state.orders,
             outbox: state.outbox,
             seen_external: state.seen_external,
-            seen_fills: state.seen_fills,
+            seen_fills: Vec::new(),
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
@@ -598,6 +703,23 @@ pub struct LedgerState {
     next_strategy_id: u64,
     /// Engine symbol id for each strategy's child orders.
     grid_symbol_ids: FxHashMap<u64, u32>,
+    /// Whether `apply` should record projection deltas for the PostgreSQL
+    /// projector. Disabled for direct unit/bench tests that do not need it.
+    projection_enabled: bool,
+    /// Keys touched by the current command while projection capture is active.
+    projection_touched: Option<ProjectionTouched>,
+    /// Projection entries produced by the most recent `apply` call(s), drained
+    /// by the state machine after the Raft entry is applied.
+    pending_projection: Vec<ProjectionEntry>,
+}
+
+/// Keys whose final state is captured into one `ProjectionDelta`.
+#[derive(Debug, Clone, Default)]
+struct ProjectionTouched {
+    accounts: FxHashSet<AccountKey>,
+    holds: FxHashSet<HoldId>,
+    orders: FxHashSet<OrderId>,
+    outbox: FxHashSet<(OrderId, OutboxKind)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -756,6 +878,115 @@ pub struct LedgerStats {
 }
 
 impl LedgerState {
+    /// Enables projection delta capture for subsequent `apply` calls.
+    pub fn enable_projection_journal(&mut self) {
+        self.projection_enabled = true;
+    }
+
+    /// Drains projection entries produced since the last drain.
+    pub fn take_projection_entries(&mut self) -> Vec<ProjectionEntry> {
+        std::mem::take(&mut self.pending_projection)
+    }
+
+    /// Complete sorted projection rows at the current sequence.
+    pub fn projection_snapshot(&self) -> ProjectionSnapshot {
+        let mut accounts = self
+            .accounts
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect::<Vec<_>>();
+        accounts.sort_unstable_by_key(|(k, _)| *k);
+        let mut holds = self.holds.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>();
+        holds.sort_unstable_by_key(|(k, _)| *k);
+        let mut orders = self
+            .orders
+            .iter()
+            .map(|(id, intent)| {
+                (
+                    *id,
+                    ProjectedOrder {
+                        intent: *intent,
+                        client_order_id: self.client_order_ids.get(id).cloned(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        orders.sort_unstable_by_key(|(id, _)| *id);
+        let mut outbox = self
+            .outbox
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect::<Vec<_>>();
+        outbox.sort_unstable_by_key(|(k, _)| *k);
+        ProjectionSnapshot {
+            seq: self.seq,
+            accounts,
+            holds,
+            orders,
+            outbox,
+        }
+    }
+
+    fn projection_delta(&self, touched: ProjectionTouched) -> ProjectionDelta {
+        let accounts = touched
+            .accounts
+            .into_iter()
+            .map(|key| (key, self.accounts.get(&key).copied()))
+            .collect();
+        let holds = touched
+            .holds
+            .into_iter()
+            .map(|key| (key, self.holds.get(&key).copied()))
+            .collect();
+        let orders = touched
+            .orders
+            .into_iter()
+            .map(|key| {
+                (
+                    key,
+                    self.orders.get(&key).copied().map(|intent| ProjectedOrder {
+                        intent,
+                        client_order_id: self.client_order_ids.get(&key).cloned(),
+                    }),
+                )
+            })
+            .collect();
+        let outbox = touched
+            .outbox
+            .into_iter()
+            .map(|key| (key, self.outbox.get(&key).copied()))
+            .collect();
+        let mut delta = ProjectionDelta {
+            accounts,
+            holds,
+            orders,
+            outbox,
+        };
+        delta.sort();
+        delta
+    }
+
+    fn record_projection_entry(
+        &mut self,
+        command: &LedgerCommand,
+        response: &LedgerResponse,
+        touched: ProjectionTouched,
+    ) {
+        let delta = self.projection_delta(touched);
+        let mut command_payload = Vec::new();
+        let _ = crate::wire::encode_command(command, &mut command_payload);
+        let mut response_payload = Vec::new();
+        let _ = crate::wire::encode_response(response, &mut response_payload);
+        self.pending_projection.push(ProjectionEntry {
+            seq: response.seq,
+            entry_no: 0,
+            ok: !matches!(response.outcome, LedgerOutcome::Rejected { .. }),
+            command_payload,
+            response_payload,
+            delta,
+        });
+    }
+
     fn begin_batch_undo(&mut self) {
         debug_assert!(self.journal.is_none(), "nested batch undo");
         self.journal = Some(BatchJournal::default());
@@ -772,6 +1003,9 @@ impl LedgerState {
     }
 
     fn journal_account(&mut self, key: AccountKey) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.accounts.insert(key);
+        }
         let previous = self.accounts.get(&key).copied();
         if let Some(journal) = self.journal.as_mut() {
             journal.accounts.entry(key).or_insert(previous);
@@ -779,6 +1013,9 @@ impl LedgerState {
     }
 
     fn journal_hold(&mut self, key: HoldId) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.holds.insert(key);
+        }
         let previous = self.holds.get(&key).copied();
         if let Some(journal) = self.journal.as_mut() {
             journal.holds.entry(key).or_insert(previous);
@@ -786,6 +1023,9 @@ impl LedgerState {
     }
 
     fn journal_order(&mut self, key: OrderId) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.orders.insert(key);
+        }
         let previous = self.orders.get(&key).copied();
         if let Some(journal) = self.journal.as_mut() {
             journal.orders.entry(key).or_insert(previous);
@@ -800,6 +1040,9 @@ impl LedgerState {
     }
 
     fn journal_client_order_id(&mut self, key: OrderId) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.orders.insert(key);
+        }
         let previous = self.client_order_ids.get(&key).cloned();
         if let Some(journal) = self.journal.as_mut() {
             journal.client_order_ids.entry(key).or_insert(previous);
@@ -807,6 +1050,9 @@ impl LedgerState {
     }
 
     fn journal_outbox(&mut self, key: (OrderId, OutboxKind)) {
+        if let Some(touched) = self.projection_touched.as_mut() {
+            touched.outbox.insert(key);
+        }
         let previous = self.outbox.get(&key).copied();
         let lease = self.outbox_leases.get(&key).copied();
         if let Some(journal) = self.journal.as_mut() {
@@ -1321,6 +1567,7 @@ impl LedgerState {
         records
             .into_iter()
             .inspect(|record| {
+                self.journal_outbox((record.order_id, record.kind));
                 if let Some(stored) = self.outbox.get_mut(&(record.order_id, record.kind)) {
                     stored.attempts = stored.attempts.saturating_add(1);
                 }
@@ -1404,8 +1651,12 @@ impl LedgerState {
 
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        let capture = self.projection_enabled;
+        if capture {
+            self.projection_touched = Some(ProjectionTouched::default());
+        }
 
-        if let LedgerCommand::ClaimOutbox {
+        let response = if let LedgerCommand::ClaimOutbox {
             worker,
             now_ms,
             lease_ms,
@@ -1414,28 +1665,33 @@ impl LedgerState {
         } = command
         {
             let records = self.claim_outbox(*worker, *now_ms, *lease_ms, *limit as usize, targets);
-            return LedgerResponse {
+            LedgerResponse {
                 seq,
                 outcome: LedgerOutcome::OutboxClaimed,
                 records,
                 batch: Vec::new(),
-            };
+            }
+        } else {
+            match self.apply_inner(command, seq) {
+                Ok(outcome) => LedgerResponse {
+                    seq,
+                    outcome,
+                    records: Vec::new(),
+                    batch: Vec::new(),
+                },
+                Err(code) => LedgerResponse {
+                    seq,
+                    outcome: LedgerOutcome::Rejected { code },
+                    records: Vec::new(),
+                    batch: Vec::new(),
+                },
+            }
+        };
+        if capture {
+            let touched = self.projection_touched.take().unwrap_or_default();
+            self.record_projection_entry(command, &response, touched);
         }
-
-        match self.apply_inner(command, seq) {
-            Ok(outcome) => LedgerResponse {
-                seq,
-                outcome,
-                records: Vec::new(),
-                batch: Vec::new(),
-            },
-            Err(code) => LedgerResponse {
-                seq,
-                outcome: LedgerOutcome::Rejected { code },
-                records: Vec::new(),
-                batch: Vec::new(),
-            },
-        }
+        response
     }
 
     fn apply_inner(
@@ -1907,6 +2163,7 @@ impl LedgerState {
         {
             return Ok(self.intent_outcome(&order));
         }
+        self.journal_order(order_id);
         let Some(order) = self.orders.get_mut(&order_id) else {
             return Err(LedgerErrorCode::OrderNotFound);
         };
@@ -1914,6 +2171,7 @@ impl LedgerState {
         order.updated_seq = seq;
         let updated = *order;
         let outcome = self.intent_outcome(&updated);
+        self.journal_outbox((order_id, OutboxKind::Cancel));
         self.outbox_leases.remove(&(order_id, OutboxKind::Cancel));
         self.outbox.insert(
             (order_id, OutboxKind::Cancel),
@@ -1979,6 +2237,7 @@ impl LedgerState {
                 Bucket::Held,
                 delta_hold,
             )?;
+            self.journal_hold(order.hold_id);
             if let Some(hold) = self.holds.get_mut(&order.hold_id) {
                 let raw = hold
                     .remaining
@@ -1993,6 +2252,7 @@ impl LedgerState {
                 .ok_or(LedgerErrorCode::InvalidAmount)?;
         }
 
+        self.journal_order(order_id);
         let Some(order) = self.orders.get_mut(&order_id) else {
             return Err(LedgerErrorCode::OrderNotFound);
         };
@@ -2012,6 +2272,7 @@ impl LedgerState {
         order.updated_seq = seq;
         let updated = *order;
         let outcome = self.intent_outcome(&updated);
+        self.journal_outbox((order_id, OutboxKind::Amend));
         self.outbox_leases.remove(&(order_id, OutboxKind::Amend));
         self.outbox.insert(
             (order_id, OutboxKind::Amend),
@@ -2247,6 +2508,7 @@ impl LedgerState {
         if order.state.is_terminal() {
             return Err(LedgerErrorCode::InvalidState);
         }
+        self.journal_outbox((order_id, kind));
         let Some(record) = self.outbox.get_mut(&(order_id, kind)) else {
             return Err(LedgerErrorCode::InvalidState);
         };
@@ -2254,6 +2516,7 @@ impl LedgerState {
             return Err(LedgerErrorCode::InvalidState);
         }
         record.state = OutboxState::Quarantined;
+        self.journal_order(order_id);
         let Some(order) = self.orders.get_mut(&order_id) else {
             return Err(LedgerErrorCode::OrderNotFound);
         };
@@ -2545,8 +2808,12 @@ impl LedgerState {
         if taker.state.is_terminal() || maker.state.is_terminal() {
             return Err(LedgerErrorCode::OrderTerminal);
         }
-        if taker.engine_id.is_some_and(|bound| bound != event.0)
-            || maker.engine_id.is_some_and(|bound| bound != event.0)
+        let (event_target, engine_id, _, _) = event;
+        if taker.target != event_target || maker.target != event_target {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        if taker.engine_id.is_some_and(|bound| bound != engine_id)
+            || maker.engine_id.is_some_and(|bound| bound != engine_id)
         {
             return Err(LedgerErrorCode::InvalidFill);
         }
@@ -2718,7 +2985,7 @@ impl LedgerState {
             buyer_filled,
             buyer_state,
             buyer_quote_debit,
-            event.0,
+            engine_id,
             seq,
         )?;
         self.apply_fill_to_order(
@@ -2726,7 +2993,7 @@ impl LedgerState {
             seller_filled,
             seller_state,
             seller_base_debit,
-            event.0,
+            engine_id,
             seq,
         )?;
 
@@ -2896,7 +3163,12 @@ impl LedgerState {
                 let taker_fee_asset = fee_asset(&taker, event.taker_fee_leg);
                 let maker_fee_asset = fee_asset(&maker, event.maker_fee_leg);
                 self.settle_fill(
-                    (engine_id, event.event_id.log_index, event.event_id.ordinal),
+                    (
+                        target,
+                        engine_id,
+                        event.event_id.log_index,
+                        event.event_id.ordinal,
+                    ),
                     taker_order,
                     maker_order,
                     event.price,
@@ -3091,6 +3363,7 @@ impl LedgerState {
         let mut last_order = None;
         for posting in postings {
             let key = (
+                target,
                 engine_id,
                 posting.event_id.log_index,
                 posting.event_id.ordinal,
@@ -3156,6 +3429,7 @@ impl LedgerState {
             let mut last = previous_cursor;
             for posting in postings {
                 let key = (
+                    target,
                     engine_id,
                     posting.event_id.log_index,
                     posting.event_id.ordinal,
@@ -3208,6 +3482,7 @@ impl LedgerState {
         seq: u64,
     ) -> Result<(), LedgerErrorCode> {
         let key = (
+            target,
             engine_id,
             posting.event_id.log_index,
             posting.event_id.ordinal,
@@ -3719,6 +3994,7 @@ impl LedgerState {
             self.terminal_orders.iter().take(remove).copied().collect();
         for (seq, order_id) in victims {
             self.terminal_orders.remove(&(seq, order_id));
+            self.journal_order(order_id);
             let Some(order) = self.orders.remove(&order_id) else {
                 continue;
             };
@@ -3733,9 +4009,11 @@ impl LedgerState {
                     .remove(&(order.target, engine_sequence));
             }
             for kind in [OutboxKind::Submit, OutboxKind::Cancel, OutboxKind::Amend] {
+                self.journal_outbox((order_id, kind));
                 self.outbox.remove(&(order_id, kind));
                 self.outbox_leases.remove(&(order_id, kind));
             }
+            self.journal_client_order_id(order_id);
             self.client_order_ids.remove(&order_id);
             self.terminal_watermark = self.terminal_watermark.max(order.updated_seq);
         }
@@ -3835,6 +4113,7 @@ impl LedgerState {
         done.sort_unstable_by_key(|(seq, _)| *seq);
         let remove = done.len() - MAX_DONE_OUTBOX;
         for (_, key) in done.into_iter().take(remove) {
+            self.journal_outbox(key);
             self.outbox.remove(&key);
         }
     }
@@ -3972,6 +4251,7 @@ impl LedgerState {
                     neg(*amount),
                 )?;
                 self.post(AccountOwner::User(*user), *asset, Bucket::Held, *amount)?;
+                self.journal_hold(*hold_id);
                 self.holds.insert(
                     *hold_id,
                     Hold {
@@ -4413,6 +4693,9 @@ impl LedgerState {
             outbox_traffic_class: canonical.outbox_traffic_class.into_iter().collect(),
             next_strategy_id: canonical.next_strategy_id,
             grid_symbol_ids: canonical.grid_symbol_ids.into_iter().collect(),
+            projection_enabled: false,
+            projection_touched: None,
+            pending_projection: Vec::new(),
         };
         state.accounts.extend(canonical.accounts);
         state.holds.extend(canonical.holds);
@@ -4595,6 +4878,7 @@ fn settlement_hash(fills: &[FillInstruction]) -> u64 {
         mix(&fill.event.0.to_le_bytes());
         mix(&fill.event.1.to_le_bytes());
         mix(&fill.event.2.to_le_bytes());
+        mix(&fill.event.3.to_le_bytes());
         mix(&fill.taker_order.to_le_bytes());
         mix(&fill.maker_order.to_le_bytes());
         mix(&fill.price.raw().to_le_bytes());
@@ -5798,7 +6082,7 @@ mod tests {
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
 
-        let fill = settle(&mut state, (1, 10, 0), 100, 200, 100, 10, 0, 0);
+        let fill = settle(&mut state, (1, 1, 10, 0), 100, 200, 100, 10, 0, 0);
         assert!(
             matches!(fill.outcome, LedgerOutcome::Settled { .. }),
             "{fill}"
@@ -5817,7 +6101,7 @@ mod tests {
         assert!(!state.holds().contains_key(&1_100));
         state.validate().unwrap();
 
-        let duplicate = settle(&mut state, (1, 10, 0), 100, 200, 100, 10, 0, 0);
+        let duplicate = settle(&mut state, (1, 1, 10, 0), 100, 200, 100, 10, 0, 0);
         assert!(matches!(duplicate.outcome, LedgerOutcome::Settled { .. }));
         assert_eq!(state.available(7, BASE), Fixed::from_units(10));
         assert_eq!(state.available(8, QUOTE), Fixed::from_units(1_000));
@@ -5826,7 +6110,7 @@ mod tests {
         assert_eq!(intent_state(&replay), OrderState::Filled);
         assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
 
-        let conflicting = settle(&mut state, (1, 10, 0), 100, 200, 100, 9, 0, 0);
+        let conflicting = settle(&mut state, (1, 1, 10, 0), 100, 200, 100, 9, 0, 0);
         assert_eq!(
             conflicting.outcome,
             LedgerOutcome::Rejected {
@@ -5844,7 +6128,7 @@ mod tests {
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
 
-        settle(&mut state, (1, 11, 0), 100, 200, 100, 4, 0, 0);
+        settle(&mut state, (1, 1, 11, 0), 100, 200, 100, 4, 0, 0);
         assert_eq!(state.order(100).unwrap().state, OrderState::PartiallyFilled);
         assert_eq!(
             state.order(100).unwrap().filled_volume,
@@ -5855,7 +6139,7 @@ mod tests {
         assert_eq!(state.held(8, BASE), Fixed::from_units(6));
         state.validate().unwrap();
 
-        settle(&mut state, (1, 12, 0), 100, 200, 90, 6, 0, 0);
+        settle(&mut state, (1, 1, 12, 0), 100, 200, 90, 6, 0, 0);
         assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
         assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
         assert_eq!(state.available(7, BASE), Fixed::from_units(10));
@@ -5874,10 +6158,10 @@ mod tests {
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
 
-        settle(&mut state, (1, 21, 0), 100, 200, 100, 4, 0, 0);
+        settle(&mut state, (1, 1, 21, 0), 100, 200, 100, 4, 0, 0);
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
 
-        let fill = settle(&mut state, (1, 21, 1), 100, 200, 110, 6, 0, 0);
+        let fill = settle(&mut state, (1, 1, 21, 1), 100, 200, 110, 6, 0, 0);
         assert!(fill.is_ok(), "{fill}");
         assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
         assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
@@ -5899,8 +6183,8 @@ mod tests {
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
 
-        settle(&mut state, (1, 22, 0), 100, 200, 100, 4, 0, 0);
-        let short = settle(&mut state, (1, 22, 1), 100, 200, 110, 6, 0, 0);
+        settle(&mut state, (1, 1, 22, 0), 100, 200, 100, 4, 0, 0);
+        let short = settle(&mut state, (1, 1, 22, 1), 100, 200, 110, 6, 0, 0);
         assert_eq!(
             short.outcome,
             LedgerOutcome::Rejected {
@@ -5921,7 +6205,7 @@ mod tests {
         deposit(&mut state, 8, BASE, 10, 2);
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
-        settle(&mut state, (1, 20, 0), 100, 200, 100, 10, 0, 0);
+        settle(&mut state, (1, 1, 20, 0), 100, 200, 100, 10, 0, 0);
 
         // The engine write response can arrive after the fill event.
         let bound = state.apply(&LedgerCommand::BindOrder {
@@ -5959,7 +6243,7 @@ mod tests {
         deposit(&mut state, 8, BASE, 10, 2);
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
-        settle(&mut state, (1, 18, 0), 100, 200, 100, 4, 0, 0);
+        settle(&mut state, (1, 1, 18, 0), 100, 200, 100, 4, 0, 0);
         assert_eq!(state.order(100).unwrap().volume, Fixed::from_units(10));
         assert_eq!(
             state.order(100).unwrap().filled_volume,
@@ -5981,10 +6265,329 @@ mod tests {
         assert_eq!(order.hold_amount, Fixed::from_units(600));
         state.validate().unwrap();
 
-        settle(&mut state, (1, 19, 0), 100, 200, 100, 6, 0, 0);
+        settle(&mut state, (1, 1, 19, 0), 100, 200, 100, 6, 0, 0);
         assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
         assert_eq!(state.available(7, BASE), Fixed::from_units(10));
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn fill_dedupe_is_scoped_by_target_for_engine_events() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        deposit(&mut state, 9, QUOTE, 10_000, 3);
+        deposit(&mut state, 10, BASE, 10, 4);
+        let place = |state: &mut LedgerState,
+                     order_id: OrderId,
+                     key: ClientKey,
+                     user: UserId,
+                     target: TargetId,
+                     side: OrderSide,
+                     price: i128,
+                     volume: i128,
+                     hold_asset: AssetId,
+                     hold_amount: i128| {
+            let response = state.apply(&LedgerCommand::PlaceIntent {
+                order_id,
+                client_key: key,
+                user,
+                target,
+                side,
+                base_asset: BASE,
+                quote_asset: QUOTE,
+                price: Fixed::from_units(price),
+                volume: Fixed::from_units(volume),
+                hold_id: order_id + 1_000,
+                hold_asset,
+                hold_amount: Fixed::from_units(hold_amount),
+                engine_order: engine_order(side, price, volume),
+            });
+            assert!(response.is_ok(), "{response}");
+        };
+        // Two spot targets share engine_id 0 and the same engine event id.
+        place(
+            &mut state,
+            100,
+            900,
+            7,
+            1,
+            OrderSide::Buy,
+            100,
+            1,
+            QUOTE,
+            100,
+        );
+        place(&mut state, 200, 901, 8, 1, OrderSide::Sell, 100, 1, BASE, 1);
+        place(
+            &mut state,
+            300,
+            902,
+            9,
+            6,
+            OrderSide::Buy,
+            110,
+            1,
+            QUOTE,
+            110,
+        );
+        place(
+            &mut state,
+            400,
+            903,
+            10,
+            6,
+            OrderSide::Sell,
+            110,
+            1,
+            BASE,
+            1,
+        );
+        for (order_id, sequence) in [(100, 86), (200, 85), (300, 86), (400, 85)] {
+            let response = state.apply(&LedgerCommand::BindOrder {
+                order_id,
+                engine_id: 0,
+                engine_sequence: sequence,
+            });
+            assert!(response.is_ok(), "{response}");
+        }
+        let fill = |sequence: u64, maker: u64, price: i128, volume: i128| EngineEvent {
+            event_id: EventId {
+                log_index: 74,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Fill,
+            order_sequence: sequence,
+            counterparty_sequence: Some(maker),
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            notional: Fixed::from_units(price * volume),
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let target1 = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 0,
+            events: vec![fill(86, 85, 100, 1)],
+        });
+        assert!(
+            matches!(
+                target1.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{target1:?}"
+        );
+        let target6_event = fill(86, 85, 110, 1);
+        let target6 = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 6,
+            engine_id: 0,
+            events: vec![target6_event],
+        });
+        assert!(
+            matches!(
+                target6.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "cross-target fill collided with target 1: {target6:?}"
+        );
+        assert_eq!(
+            state.order(100).unwrap().state,
+            OrderState::Filled,
+            "target 1 fill"
+        );
+        assert_eq!(
+            state.order(300).unwrap().state,
+            OrderState::Filled,
+            "target 6 fill"
+        );
+        assert!(state.seen_fills.contains_key(&(1, 0, 74, 0)));
+        assert!(state.seen_fills.contains_key(&(6, 0, 74, 0)));
+        assert_eq!(state.seen_fills.len(), 2);
+        state.validate().unwrap();
+
+        // Replaying the same target's committed page stays idempotent.
+        let replay = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 6,
+            engine_id: 0,
+            events: vec![target6_event],
+        });
+        assert!(
+            matches!(
+                replay.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 0,
+                    skipped: 1,
+                    ..
+                }
+            ),
+            "{replay:?}"
+        );
+
+        // Direct settlement is idempotent for the same target/payload and
+        // conflicts only on a different payload for that same scoped key.
+        let direct = state.apply(&LedgerCommand::SettleFill {
+            event: (6, 0, 74, 0),
+            taker_order: 300,
+            maker_order: 400,
+            price: Fixed::from_units(110),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(110),
+            taker_fee: Fixed::ZERO,
+            taker_fee_asset: QUOTE,
+            maker_fee: Fixed::ZERO,
+            maker_fee_asset: QUOTE,
+        });
+        assert!(
+            matches!(direct.outcome, LedgerOutcome::Settled { .. }),
+            "{direct:?}"
+        );
+        let conflicting = state.apply(&LedgerCommand::SettleFill {
+            event: (6, 0, 74, 0),
+            taker_order: 300,
+            maker_order: 400,
+            price: Fixed::from_units(111),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(111),
+            taker_fee: Fixed::ZERO,
+            taker_fee_asset: QUOTE,
+            maker_fee: Fixed::ZERO,
+            maker_fee_asset: QUOTE,
+        });
+        assert_eq!(
+            conflicting.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::DuplicateEvent
+            }
+        );
+    }
+
+    #[test]
+    fn spot_posting_dedupe_is_scoped_by_target() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 9, QUOTE, 10_000, 2);
+        for (order_id, user, target, price, hold_id) in
+            [(100, 7, 1, 100, 1_100), (300, 9, 6, 200, 1_300)]
+        {
+            let response = state.apply(&LedgerCommand::PlaceIntent {
+                order_id,
+                client_key: order_id,
+                user,
+                target,
+                side: OrderSide::Buy,
+                base_asset: BASE,
+                quote_asset: QUOTE,
+                price: Fixed::from_units(price),
+                volume: Fixed::from_units(1),
+                hold_id,
+                hold_asset: QUOTE,
+                hold_amount: Fixed::from_units(price),
+                engine_order: engine_order(OrderSide::Buy, price, 1),
+            });
+            assert!(response.is_ok(), "{response}");
+            let bind = state.apply(&LedgerCommand::BindOrder {
+                order_id,
+                engine_id: 0,
+                engine_sequence: 10,
+            });
+            assert!(bind.is_ok(), "{bind}");
+        }
+        let posting = |price: i128| SpotPosting {
+            event_id: EventId {
+                log_index: 75,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Fill,
+            order_sequence: 10,
+            counterparty_sequence: Some(20),
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(price),
+            fee: Fixed::ZERO,
+            fee_leg: FeeLeg::Quote,
+            role: PostingRole::Taker,
+        };
+        let first = state.apply(&LedgerCommand::ApplySpotPostings {
+            target: 1,
+            engine_id: 0,
+            cursor: EventId {
+                log_index: 75,
+                ordinal: 0,
+            },
+            postings: vec![posting(100)],
+        });
+        assert!(
+            matches!(
+                first.outcome,
+                LedgerOutcome::PostingsIngested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        let second = state.apply(&LedgerCommand::ApplySpotPostings {
+            target: 6,
+            engine_id: 0,
+            cursor: EventId {
+                log_index: 75,
+                ordinal: 0,
+            },
+            postings: vec![posting(200)],
+        });
+        assert!(
+            matches!(
+                second.outcome,
+                LedgerOutcome::PostingsIngested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "cross-target posting collided with target 1: {second:?}"
+        );
+        assert!(state.seen_fills.contains_key(&(1, 0, 75, 0)));
+        assert!(state.seen_fills.contains_key(&(6, 0, 75, 0)));
+        assert_eq!(state.seen_fills.len(), 2);
+        assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
+        assert_eq!(state.order(300).unwrap().state, OrderState::Filled);
+        state.validate().unwrap();
+
+        let replay = state.apply(&LedgerCommand::ApplySpotPostings {
+            target: 1,
+            engine_id: 0,
+            cursor: EventId {
+                log_index: 75,
+                ordinal: 0,
+            },
+            postings: vec![posting(100)],
+        });
+        assert!(
+            matches!(
+                replay.outcome,
+                LedgerOutcome::PostingsIngested {
+                    applied: 0,
+                    skipped: 1,
+                    ..
+                }
+            ),
+            "{replay:?}"
+        );
     }
 
     #[test]
@@ -5995,7 +6598,7 @@ mod tests {
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_001);
         place_sell(&mut state, 200, 901, 8, 100, 10);
 
-        settle(&mut state, (1, 13, 0), 100, 200, 100, 10, 1, 0);
+        settle(&mut state, (1, 1, 13, 0), 100, 200, 100, 10, 1, 0);
         assert_eq!(state.available(7, BASE), Fixed::from_units(10));
         assert_eq!(state.available(8, QUOTE), Fixed::from_units(1_000));
         assert_eq!(
@@ -6014,7 +6617,7 @@ mod tests {
         place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
         place_sell(&mut state, 200, 901, 8, 100, 10);
 
-        let over = settle(&mut state, (1, 14, 0), 100, 200, 100, 11, 0, 0);
+        let over = settle(&mut state, (1, 1, 14, 0), 100, 200, 100, 11, 0, 0);
         assert_eq!(
             over.outcome,
             LedgerOutcome::Rejected {
@@ -6022,7 +6625,7 @@ mod tests {
             }
         );
         let wrong_notional = state.apply(&LedgerCommand::SettleFill {
-            event: (1, 15, 0),
+            event: (1, 1, 15, 0),
             taker_order: 100,
             maker_order: 200,
             price: Fixed::from_units(100),
@@ -6039,7 +6642,7 @@ mod tests {
                 code: LedgerErrorCode::InvalidFill
             }
         );
-        let unknown = settle(&mut state, (1, 16, 0), 100, 999, 100, 1, 0, 0);
+        let unknown = settle(&mut state, (1, 1, 16, 0), 100, 999, 100, 1, 0, 0);
         assert_eq!(
             unknown.outcome,
             LedgerOutcome::Rejected {
@@ -7488,7 +8091,7 @@ mod tests {
         };
         let batch = LedgerCommand::SettleBatch {
             settlement_id: 55,
-            fills: vec![fill((7, 1, 0), 4), fill((7, 2, 0), 6)],
+            fills: vec![fill((1, 7, 1, 0), 4), fill((1, 7, 2, 0), 6)],
         };
         let response = state.apply(&batch);
         assert!(matches!(
@@ -7516,7 +8119,7 @@ mod tests {
 
         let conflicting = state.apply(&LedgerCommand::SettleBatch {
             settlement_id: 55,
-            fills: vec![fill((7, 3, 0), 1)],
+            fills: vec![fill((1, 7, 3, 0), 1)],
         });
         assert_eq!(
             conflicting.outcome,
@@ -7538,7 +8141,7 @@ mod tests {
         bind(&mut state, 200, 7, 20);
 
         let valid = FillInstruction {
-            event: (7, 4, 0),
+            event: (1, 7, 4, 0),
             taker_order: 100,
             maker_order: 200,
             price: Fixed::from_units(100),
@@ -7550,7 +8153,7 @@ mod tests {
             maker_fee_asset: QUOTE,
         };
         let invalid = FillInstruction {
-            event: (7, 5, 0),
+            event: (1, 7, 5, 0),
             taker_order: 100,
             maker_order: 999,
             ..valid
@@ -7682,7 +8285,7 @@ mod tests {
                                     let taker_fee = if next() % 3 == 0 { 1 } else { 0 };
                                     let notional = price.raw() / 1_000_000_000_000_000_000 * volume;
                                     state.apply(&LedgerCommand::SettleFill {
-                                        event: (1, step, 0),
+                                        event: (1, 1, step, 0),
                                         taker_order: taker,
                                         maker_order: maker,
                                         price,

@@ -453,7 +453,7 @@ export function App() {
               : view === "options"
                 ? "options chain · order entry · pricer marks"
                 : view === "grid"
-                  ? "spot grid · GBP/USD and SPYI/USD ledger MVP"
+                  ? "spot grid · GBP/USD, SPYI/USD and XAU/USD ledger MVP"
                   : view === "wallet"
                     ? "wallet · spot, perpetual, delivery and options collateral"
                     : desk.reconnecting

@@ -1427,6 +1427,14 @@ door (`match-quickstart-frontdoor`) on loopback ports 8080 (terminal), 8099 (con
 18081 (order BFF); `scripts/quickstart-orbstack.sh` manages it from
 `deploy/quickstart/ingress.yaml` and rewrites `Host`/`Origin` per listener.
 
+The quickstart overlay also deploys a lab PostgreSQL read model and one projector per spot ledger
+shard (`deploy/quickstart/postgres.yaml`; streams `quick-spot-ledger` and `quick-spot-ledger-1`).
+The projectors write committed ledger batches and their checkpoint in one transaction; inspect
+progress with `kubectl -n match-quickstart exec deployment/quickstart-postgres -- psql -U
+matchengine -d matchengine_projection -c 'select stream, projected_seq from
+projector_checkpoint'`. The credentials are lab-only; production uses a real Secret and the
+#38b–#38e/#39c rebuild, metrics, reconciliation and failover drills.
+
 The front door publishes only plaintext HTTP. For the local demo, leave a market-data service's
 `spec.websocket.tlsSecret` empty; otherwise ingress-nginx redirects HTTP to HTTPS and the front
 door does not publish 443. The manager's **web ui** link uses `spec.websocket.ingress` (for example

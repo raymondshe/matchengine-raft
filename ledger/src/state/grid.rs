@@ -388,6 +388,7 @@ impl LedgerState {
             -hold_amount,
         )?;
         self.post_strategy(user, strategy_id, hold_asset, Bucket::Held, hold_amount)?;
+        self.journal_hold(hold_id);
         self.holds.insert(
             hold_id,
             Hold {
@@ -434,10 +435,12 @@ impl LedgerState {
             created_seq: seq,
             updated_seq: seq,
         };
+        self.journal_order(order_id);
         self.orders.insert(order_id, intent);
         self.client_orders
             .insert((user, record.target, order_id as ClientKey), order_id);
         let outbox_key = (order_id, OutboxKind::Submit);
+        self.journal_outbox(outbox_key);
         self.outbox.insert(
             outbox_key,
             OutboxRecord {
@@ -508,16 +511,31 @@ impl LedgerState {
                 core_types::Effect::CancelChildren { revision } => {
                     record.revision = *revision;
                     record.fence_target = crate::grid::FENCE_PAUSE;
-                    for order in self.orders.values_mut() {
-                        if self.strategy_holds.get(&order.hold_id) == Some(&record.strategy_id)
-                            && !order.state.is_terminal()
-                        {
-                            order.cancel_pending = true;
-                            let key = (order.id, OutboxKind::Cancel);
+                    let children: Vec<OrderId> = self
+                        .orders
+                        .iter()
+                        .filter(|(_, order)| {
+                            self.strategy_holds.get(&order.hold_id) == Some(&record.strategy_id)
+                                && !order.state.is_terminal()
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for order_id in children {
+                        let already_pending = self
+                            .outbox
+                            .get(&(order_id, OutboxKind::Cancel))
+                            .is_some_and(|record| record.state == OutboxState::Pending);
+                        if !already_pending {
+                            self.journal_order(order_id);
+                            if let Some(order) = self.orders.get_mut(&order_id) {
+                                order.cancel_pending = true;
+                            }
+                            let key = (order_id, OutboxKind::Cancel);
+                            self.journal_outbox(key);
                             self.outbox.insert(
                                 key,
                                 OutboxRecord {
-                                    order_id: order.id,
+                                    order_id,
                                     kind: OutboxKind::Cancel,
                                     state: OutboxState::Pending,
                                     attempts: 0,

@@ -27,6 +27,8 @@ use matchengine_ledger::api::pb::OutboxRequest;
 use matchengine_ledger::api::pb::OutboxResponse;
 use matchengine_ledger::api::pb::PendingAmendsRequest;
 use matchengine_ledger::api::pb::PendingAmendsResponse;
+use matchengine_ledger::api::pb::ProjectionFeedRequest;
+use matchengine_ledger::api::pb::ProjectionFeedResponse;
 use matchengine_ledger::api::pb::SequenceRequest;
 use matchengine_ledger::api::pb::StateDigestRequest;
 use matchengine_ledger::api::pb::StateDigestResponse;
@@ -146,6 +148,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<TargetStatusRequest>,
     ) -> Result<Response<TargetStatusResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn projection_feed(
+        &self,
+        _request: Request<ProjectionFeedRequest>,
+    ) -> Result<Response<ProjectionFeedResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -386,6 +395,13 @@ impl LedgerApi for Leader {
             payload: payload.into(),
             seq: 7,
         }))
+    }
+
+    async fn projection_feed(
+        &self,
+        _request: Request<ProjectionFeedRequest>,
+    ) -> Result<Response<ProjectionFeedResponse>, Status> {
+        Err(Status::unimplemented("projection_feed"))
     }
 
     async fn pending_outbox(

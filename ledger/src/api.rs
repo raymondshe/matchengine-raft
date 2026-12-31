@@ -73,6 +73,8 @@ use pb::OutboxRequest;
 use pb::OutboxResponse;
 use pb::PendingAmendsRequest;
 use pb::PendingAmendsResponse;
+use pb::ProjectionFeedRequest;
+use pb::ProjectionFeedResponse;
 use pb::SequenceRequest;
 use pb::StateDigestRequest;
 use pb::StateDigestResponse;
@@ -558,6 +560,25 @@ impl LedgerApi for LedgerApiService {
         let buffer = encode_value_pooled(&digest, &self.buffers)
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(StateDigestResponse { payload: buffer }))
+    }
+
+    async fn projection_feed(
+        &self,
+        request: Request<ProjectionFeedRequest>,
+    ) -> Result<Response<ProjectionFeedResponse>, Status> {
+        let request = request.get_ref();
+        let limit = if request.limit == 0 {
+            512
+        } else {
+            (request.limit as usize).clamp(1, 4096)
+        };
+        let page = self
+            .state_machine
+            .projection_feed(request.after_seq, limit)
+            .await;
+        let buffer = encode_value_pooled(&page, &self.buffers)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ProjectionFeedResponse { payload: buffer }))
     }
 
     async fn pending_outbox(

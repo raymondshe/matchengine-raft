@@ -183,7 +183,7 @@ fn main() {
     let command = LedgerCommand::SettleBatch {
         settlement_id: 1,
         fills: vec![FillInstruction {
-            event: (7, 3, 0),
+            event: (1, 7, 3, 0),
             taker_order: taker,
             maker_order: maker,
             price: Fixed::from_units(100),
