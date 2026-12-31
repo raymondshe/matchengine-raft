@@ -1521,6 +1521,9 @@ async fn malformed_items_from_every_source_use_the_same_resync_path() {
             tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@trade", running.addr))
                 .await
                 .expect("connect");
+        // Wait for the connect-time subscription before publishing; otherwise
+        // the trade can be broadcast before the session registers its receiver.
+        wait_for_streams(&running.addr, 1).await;
         tx.send(Ok(trade(11))).await.unwrap();
         assert_eq!("trade", next_json(&mut ws).await["e"]);
 
