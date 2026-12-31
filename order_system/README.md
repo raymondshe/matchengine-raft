@@ -748,7 +748,9 @@ submits the revisioned TP/SL/range edit with `target`, `user_id` and `expected_r
 omitted fields stay unchanged and explicit `null` clears. Every spot voter must run the appended
 ledger command before BFF replicas accept this route. The existing
 `POST /api/v1/grids/{strategy_id}/reconcile` action rebuilds `working_children` and a cancelled
-quantity floor from retained child orders, fences active grids with missing children, completes
+quantity floor from retained child orders, advances the deterministic child-slice allocator past
+retained children, clears legacy dormant marks caused by managed pre-submit cancellations,
+fences active grids whose total working children are below the non-dormant level count, completes
 stopping drains, and clears a resolved child-missing pause/halt so the normal resume path can
 place a fresh ladder. It never places orders itself.
 The options stream adds `afterSeq`/`cursor` reconnect

@@ -332,7 +332,7 @@ Base path: `http://<bff>/api/v1`. Mutations require the action header (`X-Demo-A
 | `GET` | `/grids/{strategy_id}/transfers?target=…&user_id=…` | Parent↔strategy add/take transfer history separate from trading PnL, cursor-paged by `before_seq` |
 | `POST` | `/grids` | Create and immediately activate a spot grid or arm a start-triggered grid (ledger `CreateGrid`) |
 | `POST` | `/grids/policy` | Operator/lab: update the replicated grid policy and kill switch on every shard of the target cell |
-| `POST` | `/grids/{strategy_id}/{action}` | Grid lifecycle fence: `action` is `pause`, `resume`, `stop` or `close`; body `{target, user_id, client_command_id?}`. `action=reconcile` deterministically repairs stale child-order counters and resolved child-missing pauses from the retained orders |
+| `POST` | `/grids/{strategy_id}/{action}` | Grid lifecycle fence: `action` is `pause`, `resume`, `stop` or `close`; body `{target, user_id, client_command_id?}`. `action=reconcile` deterministically repairs stale child-order counters, stale child-slice allocation and resolved child-missing pauses from the retained orders |
 | `POST` | `/grids/{strategy_id}/funds/{direction}` | Live parent↔strategy transfer: `direction` is `add` or `take`; body `{target, user_id, asset, amount, client_transfer_id?, expected_revision?}` |
 | `PATCH` | `/grids/{strategy_id}` | Revisioned TP/SL/range-action edit for an armed or active grid; body `{target, user_id, expected_revision, take_profit_price?, stop_loss_price?, range_action?}` with omitted = unchanged and explicit `null` = clear; returns the updated grid |
 | `GET` | `/health`, `/ready` (BFF root, not `/api/v1`) | BFF liveness/readiness |
@@ -363,12 +363,18 @@ ledger; reads are scoped to the user's ledger shard. Full paths:
 - `POST /api/v1/grids/{strategy_id}/{action}` — `pause`, `resume`, `stop`, `close`.
   `action=reconcile` repairs legacy child-order bookkeeping: it rebuilds `working_children`
   from the actual non-terminal child intents, raises `cancelled_qty` to the retained
-  cancelled/rejected quantity floor, fences an active grid with missing children to pause
-  with `child_missing`, completes an already-stopping drain when possible, and clears a
-  resolved child-missing pause/halt once no live children remain so `resume` can place a
-  fresh ladder. It is idempotent, never places orders, and does not reconstruct historical
-  filled quantity or PnL. The body is `{target, user_id}`; `client_command_id` is ignored
-  for this action.
+  cancelled/rejected quantity floor, advances `next_slice` beyond every retained child so
+  legacy snapshots whose children all used slice 1 can place fresh children, and fences an
+  active grid when its working children are below the recorded count or below `grid_count`
+  minus dormant levels. A filled level and its replenishment can share or move between
+  levels; the repair checks the total, not whether every level has a child. It also removes
+  legacy dormant marks created when a fence cancelled an unsubmitted child (identified by a
+  retained cancel outbox), fences to pause with `child_missing`, completes an
+  already-stopping drain when possible, and clears a resolved child-missing pause/halt once
+  no live children remain so `resume` can place a fresh ladder. Genuine post-only dormancy
+  is preserved. The command is idempotent, never places orders, and does not reconstruct
+  historical filled quantity or PnL. The body is `{target, user_id}`; `client_command_id`
+  is ignored for this action.
 - `POST /api/v1/grids/{strategy_id}/funds/{direction}` — `add` or `take` parent↔strategy funds
   (`asset` is the target's base/quote code); pass `client_transfer_id` to retry idempotently.
 - `PATCH /api/v1/grids/{strategy_id}` — update mutable risk fields on an `armed` or `active`

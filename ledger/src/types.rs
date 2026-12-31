@@ -690,10 +690,13 @@ pub enum LedgerCommand {
         expected_revision: u64,
     },
     /// Deterministic repair of child-order bookkeeping after a missed
-    /// terminal event. Recomputes the working-child count and cancelled
-    /// quantity from the retained child orders, fences an active grid with
-    /// missing children, completes an already-draining grid where possible,
-    /// and acknowledges a resolved child-missing pause so it can be resumed.
+    /// terminal event or legacy allocator state. Recomputes the working-child
+    /// count and cancelled quantity from retained child orders, advances the
+    /// child-slice allocator beyond retained children, removes legacy dormant
+    /// marks from managed pre-submit cancellations, fences an active grid
+    /// below its non-dormant child count, completes an already-draining grid
+    /// where possible, and acknowledges a resolved child-missing pause so it
+    /// can be resumed.
     /// Appended last so existing postcard command indices stay stable.
     ReconcileGridChildren { user: UserId, strategy_id: u64 },
 }

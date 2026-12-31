@@ -492,9 +492,18 @@ new schema version; the release is additive at the end of the command enum.
 child-order bookkeeping; it also leaves spot wire **v10** and snapshot **v14** unchanged. It
 rebuilds the working-child count from the retained non-terminal child intents and raises
 `cancelled_qty` to the sum of unfilled volume on retained terminal cancelled/expired/rejected
-children (a floor; already-accounted and pruned history is preserved). An active grid with fewer
-working children than recorded is fenced to pause with a `child_missing` pending action and its
-remaining children are cancelled. An already-stopping grid completes its pause/stop/close drain
+children (a floor; already-accounted and pruned history is preserved). It advances the
+deterministic child-slice allocator beyond every retained child intent of the strategy, so a
+snapshot that persisted `next_slice = 1` while all children also used slice 1 can place a fresh
+ladder instead of treating each deterministic id as a duplicate. The same scan runs before
+ordinary placement and replenishment, preventing future child-id collisions. An active grid is
+fenced to pause with a `child_missing` pending action when its working children are below the
+recorded count or below `grid_count` minus dormant levels; its remaining children are cancelled.
+The total is intentional: after a fill, replacement can move to an adjacent level so a
+particular level can legitimately have no child. It also drops legacy dormant marks for levels
+whose retained rejected children were all managed pre-submit cancellations (identified by a
+retained cancel outbox), while preserving genuine post-only rejections. Managed cancellations
+no longer mark a level dormant. An already-stopping grid completes its pause/stop/close drain
 when possible. Once a grid is paused with no live children, the command acknowledges and clears
 its child-missing pending action/halt so the ordinary `ResumeGrid` path can place a fresh ladder;
 the command itself never places orders and does not reconstruct historical fills or PnL. It is
