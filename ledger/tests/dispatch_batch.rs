@@ -35,6 +35,7 @@ use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::order_book::SymbolConfig;
 use matchengine_raft::order_book::TimeInForce;
 use openraft::async_runtime::WatchReceiver;
+use openraft::storage::RaftStateMachine;
 
 const ENGINE_ADDR: &str = "127.0.0.1:21992";
 const STALL_ENGINE_ADDR: &str = "127.0.0.1:21997";
@@ -73,6 +74,23 @@ async fn wait_engine_leader(client: &MatchEngineClient<MatchEngineTypeConfig>) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("engine did not elect itself");
+}
+
+/// Reads the applied index at the same seam that acknowledges a client write.
+///
+/// OpenRaft's state-machine worker resolves the caller's response immediately
+/// after applying an entry, but RaftCore republishes the `last_applied` metric
+/// later. Reading the in-process metrics watcher here can therefore lag one
+/// entry behind a write that has already committed. `applied_state` is updated
+/// inside `apply` before the response is sent, so it is the authoritative
+/// observation for entry-count assertions.
+async fn applied_ledger_index(state_machine: &mut LedgerStateMachine) -> u64 {
+    state_machine
+        .applied_state()
+        .await
+        .expect("read ledger applied state")
+        .0
+        .map_or(0, |id| id.index())
 }
 
 fn intent_order(price: i128, tif: TimeInForce) -> Order {
@@ -140,7 +158,7 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
     let log =
         LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
             .unwrap();
-    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let mut state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
     let config = openraft::Config {
         cluster_name: "ledger-dispatch-batch".to_string(),
         election_timeout_min: 100,
@@ -212,11 +230,7 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
         "GetOrders preserves unknown order slots"
     );
 
-    let applied_before = raft
-        .metrics()
-        .borrow_watched()
-        .last_applied
-        .map_or(0, |id| id.index);
+    let applied_before = applied_ledger_index(&mut state_machine).await;
     let engine_before = engine_client
         .metrics()
         .await
@@ -253,10 +267,7 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
     // The per-record path would need one entry per intent. (The state `seq`
     // advances once per sub-command, so the Raft log is the entry count.)
     assert_eq!(
-        raft.metrics()
-            .borrow_watched()
-            .last_applied
-            .map_or(0, |id| id.index),
+        applied_ledger_index(&mut state_machine).await,
         applied_before + 2,
         "the page must commit as one ledger Batch entry"
     );
@@ -306,11 +317,7 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
     assert!(orders.iter().any(|order| order.sequence == second_sequence));
 
     // A second pass is a no-op: nothing is re-sent or re-bound.
-    let applied_after = raft
-        .metrics()
-        .borrow_watched()
-        .last_applied
-        .map_or(0, |id| id.index);
+    let applied_after = applied_ledger_index(&mut state_machine).await;
     let engine_after = engine_client
         .metrics()
         .await
@@ -319,10 +326,7 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
         .unwrap_or(0);
     assert_eq!(dispatcher.run_once().await.unwrap(), 0);
     assert_eq!(
-        raft.metrics()
-            .borrow_watched()
-            .last_applied
-            .map_or(0, |id| id.index),
+        applied_ledger_index(&mut state_machine).await,
         applied_after
     );
     assert_eq!(
