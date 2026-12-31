@@ -538,11 +538,17 @@ formatting and time-axis helpers used by the spot/perp/options pages.
 Selecting **Details** on a strategy opens per-strategy detail with ladder levels, working/terminal
 managed child orders, projected fill history with exact fees/notional and replay PnL, PnL
 (realized/unrealized/total/gross, fees, funding, matched cycles, inventory and average entry) and
-parent↔strategy transfer history. The workspace subscribes to the existing private desk stream for
-live order/asset refresh triggers (dedicated `GRID_*` frames remain #69d), coalesces bursts into a
-REST re-read and falls back to polling when disconnected; transfer retries reuse the same
-`client_transfer_id`. Selected-detail reads are tab-scoped and single-flight: a refresh wave starts
-at most one request and queues one trailing read for the newest context. Shared bot widgets
+parent↔strategy transfer history. It also shows drain/close progress and strategy alerts, and
+offers a revisioned TP/SL/range-action editor whose exact-decimal validation covers tick alignment,
+long/short orientation and explicit clears; saving sends `expected_revision` and applies the
+returned grid. The workspace subscribes to an opt-in `GRID_*` projection on the existing private
+desk socket (`grid=1&grid_limit=500`): the connect/resync `GRID_SNAPSHOT` replaces the list and
+alerts, `GRID_UPDATE`/`GRID_ALERT` patch them by cursor, and reconnects resume with `afterSeq`.
+A grid `resync` drops the cursor until the fresh snapshot, including when a reconnect lands on a
+different BFF replica or the bounded replay is trimmed; when no stream is ready the page keeps a
+1.5 s delayed polling fallback on a 5 s interval and once live reconciles with REST every 60 s. Selected-detail reads
+remain tab-scoped and single-flight: a stream wave starts at most one request and queues one
+trailing read for the newest context. Transfer retries reuse the same `client_transfer_id`. Shared bot widgets
 (`src/components/bots/BotWidgets.tsx`) provide status pills, range meters, metric grids and empty
 states with product labels for spot, perpetual and delivery bot views.
 

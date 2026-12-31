@@ -5,7 +5,7 @@ directory-discovered cases in [`tests/api/`](../tests/api/README.md) against the
 (`http://127.0.0.1:8080`, fixed user `1000`; see also [`TESTING.md`](./TESTING.md)): foundation
 `API-CON-01`–`07`, smoke `API-SMOKE-01`, spot `API-SPT-01`–`11`, perpetual `API-PER-01`–`08`,
 delivery `API-DLV-01`–`07`, options `API-OPT-01`–`08` and cross-product `API-X-01`–`04`. The
-142-route manifest reports 125 implemented, 11 planned (`/api/v1/grids*`), 6 explicit exclusions
+143-route manifest reports 125 implemented, 12 planned (`/api/v1/grids*`), 6 explicit exclusions
 and 0 unowned routes. Fixture or lifecycle gaps that the shared quickstart lab cannot exercise
 without destructive clock/mark or worker-restart control are pinned explicitly in tests and
 `routes.json.known_gaps` (43 gaps).

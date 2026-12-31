@@ -45,6 +45,8 @@ export interface GridView {
   revision: number;
   take_profit_price: string | null;
   stop_loss_price: string | null;
+  start_trigger_price: string | null;
+  start_trigger_direction: string | null;
   range_action: string | null;
   working_children: number;
   filled_qty: string;
@@ -216,6 +218,61 @@ export interface GridListResponse {
   seq: number;
 }
 
+/** Additive private-stream alert projected by the BFF grid hub. */
+export interface GridAlert {
+  strategyId: number;
+  alertId: string;
+  kind: string;
+  severity: string;
+  message: string;
+  revision: number;
+  seq: number;
+  data?: Record<string, unknown>;
+}
+
+export type GridAlertsByStrategy = Record<number, GridAlert[]>;
+
+export interface GridStreamSnapshot {
+  e: "GRID_SNAPSHOT";
+  E: number;
+  target: string;
+  user_id: number;
+  gridSeq: number;
+  cursor: number;
+  ledgerSeq: number;
+  policy: GridPolicy;
+  gridTarget: GridTarget | null;
+  grids: GridView[];
+  alerts?: GridAlert[];
+}
+
+export interface GridStreamUpdate {
+  e: "GRID_UPDATE";
+  E: number;
+  target: string;
+  user_id: number;
+  gridSeq: number;
+  cursor: number;
+  ledgerSeq: number;
+  strategyId: number;
+  revision: number;
+  seq: number;
+  kind: string;
+  changes: string[];
+  grid: GridView | null;
+  alerts?: GridAlert[];
+}
+
+export interface GridStreamAlert extends GridAlert {
+  e: "GRID_ALERT";
+  E: number;
+  target: string;
+  user_id: number;
+  gridSeq: number;
+  cursor: number;
+  ledgerSeq: number;
+}
+
 export interface GridFormValues {
   lowerPrice: string;
   upperPrice: string;
@@ -232,6 +289,27 @@ export interface GridRules {
   priceDecimals: number;
   quantityStep: string;
   quantityDecimals: number;
+}
+
+export interface GridRiskFormValues {
+  takeProfitPrice: string;
+  stopLossPrice: string;
+  rangeAction: "" | "pause" | "close";
+}
+
+export interface GridRiskUpdateBody {
+  target: string;
+  user_id: number;
+  expected_revision: number;
+  take_profit_price: string | null;
+  stop_loss_price: string | null;
+  range_action: "pause" | "close" | null;
+}
+
+export interface GridDrainStatus {
+  label: string;
+  detail: string;
+  active: boolean;
 }
 
 export const EMPTY_GRID_FORM: GridFormValues = {
@@ -441,6 +519,99 @@ export function gridIsLiveStatus(status: string): boolean {
   return status === "active" || status === "armed" || status === "paused" || status === "stopping";
 }
 
+/** Authoritative drain/close progress for a grid batch. */
+export function gridDrainStatus(
+  grid: Pick<GridView, "status" | "fence_target" | "working_children">,
+): GridDrainStatus | null {
+  if (grid.status === "stopping") {
+    const label =
+      grid.fence_target === "close"
+        ? "Closing"
+        : grid.fence_target === "stop"
+          ? "Stopping"
+          : "Pausing";
+    const children = grid.working_children;
+    return {
+      label,
+      detail: `draining ${children} working ${children === 1 ? "child" : "children"}`,
+      active: true,
+    };
+  }
+  if (grid.status === "completed") {
+    return { label: "Closed", detail: "position is flat", active: false };
+  }
+  return null;
+}
+
+export function groupGridAlerts(alerts: readonly GridAlert[]): GridAlertsByStrategy {
+  const grouped: GridAlertsByStrategy = {};
+  for (const alert of alerts) {
+    const list = grouped[alert.strategyId] ?? [];
+    const index = list.findIndex((row) => row.alertId === alert.alertId);
+    if (index >= 0) list[index] = alert;
+    else list.push(alert);
+    grouped[alert.strategyId] = list;
+  }
+  return grouped;
+}
+
+export function applyGridAlertList(
+  current: GridAlertsByStrategy,
+  strategyId: number,
+  alerts: readonly GridAlert[],
+): GridAlertsByStrategy {
+  const next = { ...current };
+  if (alerts.length === 0) delete next[strategyId];
+  else next[strategyId] = [...alerts];
+  return next;
+}
+
+export function upsertGridAlert(
+  current: GridAlertsByStrategy,
+  alert: GridAlert,
+): GridAlertsByStrategy {
+  const list = current[alert.strategyId] ?? [];
+  const index = list.findIndex((row) => row.alertId === alert.alertId);
+  const next = [...list];
+  if (index >= 0) next[index] = alert;
+  else next.push(alert);
+  return { ...current, [alert.strategyId]: next };
+}
+
+export function gridListFromSnapshot(snapshot: GridStreamSnapshot): GridListResponse {
+  return {
+    policy: snapshot.policy,
+    target: snapshot.gridTarget,
+    grids: [...snapshot.grids],
+    seq: snapshot.ledgerSeq,
+  };
+}
+
+export function replaceGridInList(
+  current: GridListResponse,
+  grid: GridView,
+): GridListResponse {
+  const grids = current.grids.filter((row) => row.strategy_id !== grid.strategy_id);
+  grids.push(grid);
+  grids.sort((left, right) => left.strategy_id - right.strategy_id);
+  return { ...current, grids };
+}
+
+export function applyGridUpdate(
+  current: GridListResponse,
+  update: Pick<GridStreamUpdate, "grid" | "ledgerSeq" | "strategyId">,
+): GridListResponse {
+  const next = update.grid
+    ? replaceGridInList(current, update.grid)
+    : {
+        ...current,
+        grids: current.grids.filter(
+          (row) => row.strategy_id !== update.strategyId,
+        ),
+      };
+  return { ...next, seq: update.ledgerSeq };
+}
+
 export interface GridCreateBody {
   target: string;
   user_id: number;
@@ -589,6 +760,111 @@ export function buildGridCreateBody(
   if (form.takeProfitPrice.trim()) body.take_profit_price = form.takeProfitPrice.trim();
   if (form.stopLossPrice.trim()) body.stop_loss_price = form.stopLossPrice.trim();
   return body;
+}
+
+/** The editable risk fields for one live strategy. */
+export function gridRiskDraftFrom(grid: GridView): GridRiskFormValues {
+  return {
+    takeProfitPrice: grid.take_profit_price ?? "",
+    stopLossPrice: grid.stop_loss_price ?? "",
+    rangeAction:
+      grid.range_action === "close"
+        ? "close"
+        : grid.range_action === "pause"
+          ? "pause"
+          : "",
+  };
+}
+
+function sameOptionalDecimal(left: string, right: string | null): boolean {
+  const a = left.trim();
+  const b = (right ?? "").trim();
+  if (!a || !b) return !a && !b;
+  return compareDecimalStrings(a, b) === 0;
+}
+
+/** Whether the edit form still matches the authoritative grid. */
+export function gridRiskDraftMatches(
+  draft: GridRiskFormValues,
+  grid: GridView,
+): boolean {
+  return (
+    sameOptionalDecimal(draft.takeProfitPrice, grid.take_profit_price) &&
+    sameOptionalDecimal(draft.stopLossPrice, grid.stop_loss_price) &&
+    (draft.rangeAction || null) === (grid.range_action ?? null)
+  );
+}
+
+export interface GridRiskValidation {
+  ok: boolean;
+  errors: Partial<Record<"takeProfitPrice" | "stopLossPrice" | "rangeAction", string>>;
+}
+
+/** Exact client-side validation for editable TP/SL fields. */
+export function validateGridRiskDraft(
+  draft: GridRiskFormValues,
+  rules: GridRules,
+  referencePrice: string | null,
+  mode: "long" | "short" | "neutral" = "long",
+): GridRiskValidation {
+  const errors: GridRiskValidation["errors"] = {};
+  const reference = referencePrice?.trim() || null;
+  const short = mode === "short";
+  const takeProfit = draft.takeProfitPrice.trim();
+  if (takeProfit) {
+    if (!priceOk(takeProfit, rules)) {
+      errors.takeProfitPrice = `take profit must align to the ${rules.priceTick} tick`;
+    } else if (
+      reference &&
+      (short
+        ? compareDecimalStrings(takeProfit, reference) >= 0
+        : compareDecimalStrings(takeProfit, reference) <= 0)
+    ) {
+      errors.takeProfitPrice = short
+        ? "take profit must be below the reference price for a short grid"
+        : "take profit must be above the reference price for a long grid";
+    }
+  }
+  const stopLoss = draft.stopLossPrice.trim();
+  if (stopLoss) {
+    if (!priceOk(stopLoss, rules)) {
+      errors.stopLossPrice = `stop loss must align to the ${rules.priceTick} tick`;
+    } else if (
+      reference &&
+      (short
+        ? compareDecimalStrings(stopLoss, reference) <= 0
+        : compareDecimalStrings(stopLoss, reference) >= 0)
+    ) {
+      errors.stopLossPrice = short
+        ? "stop loss must be above the reference price for a short grid"
+        : "stop loss must be below the reference price for a long grid";
+    }
+  }
+  if (draft.rangeAction && draft.rangeAction !== "pause" && draft.rangeAction !== "close") {
+    errors.rangeAction = "range action must be pause, close or disabled";
+  }
+  return { ok: Object.keys(errors).length === 0, errors };
+}
+
+export function gridRiskReference(grid: GridView): string | null {
+  return grid.reference_price ?? grid.start_trigger_price ?? null;
+}
+
+/** JSON body for `PATCH /api/v1/grids/{id}`; blank fields explicitly clear. */
+export function buildGridRiskUpdateBody(
+  target: string,
+  userId: number,
+  grid: GridView,
+  draft: GridRiskFormValues,
+): GridRiskUpdateBody {
+  return {
+    target,
+    user_id: userId,
+    expected_revision: grid.revision,
+    take_profit_price: draft.takeProfitPrice.trim() || null,
+    stop_loss_price: draft.stopLossPrice.trim() || null,
+    range_action: draft.rangeAction || null,
+  };
 }
 
 export function gridStatusLabel(status: string): string {
@@ -749,9 +1025,8 @@ export function nudgeGridRange(
 }
 
 /**
- * Existing private desk stream frames that invalidate grid state. Dedicated
- * GRID_* frames remain #69d; until then order/account/asset pushes trigger a
- * coalesced REST re-read.
+ * Legacy detector for generic private desk frames that invalidate grid state.
+ * The Grid workspace now consumes the dedicated GRID_* projection.
  */
 export function gridLiveFrameAction(frame: unknown): "refresh" | "ignore" {
   if (!frame || typeof frame !== "object") return "ignore";
@@ -846,6 +1121,17 @@ export function runGridAction(
   return postGridJSON<GridView>(`/api/v1/grids/${strategyId}/${action}`, {
     target,
     user_id: userId,
+  });
+}
+
+export function updateGridRisk(
+  strategyId: number,
+  body: GridRiskUpdateBody,
+): Promise<GridView> {
+  return requestJSON<GridView>(`/api/v1/grids/${strategyId}`, {
+    method: "PATCH",
+    headers: { "X-Demo-Action": "submit" },
+    body: JSON.stringify(body),
   });
 }
 

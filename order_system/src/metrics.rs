@@ -7,6 +7,7 @@ use actix_web::get;
 use actix_web::web;
 
 use crate::event_hub::EventHub;
+use crate::grid_stream::GridStreamHub;
 use crate::load_shed::LoadShed;
 use crate::private_assets::AssetHub;
 use crate::private_limits::PrivateSocketLimiter;
@@ -18,12 +19,14 @@ pub async fn metrics(
     app: web::Data<DemoApp>,
     asset_hub: web::Data<AssetHub>,
     event_hub: web::Data<EventHub>,
+    grid_hub: web::Data<GridStreamHub>,
     limiter: web::Data<PrivateSocketLimiter>,
     load_shed: web::Data<LoadShed>,
     user_data: web::Data<UserDataState>,
 ) -> HttpResponse {
     let assets = asset_hub.stats();
     let events = event_hub.stats();
+    let grids = grid_hub.stats();
     let sockets = limiter.stats();
     let shed = load_shed.stats();
     let health = app.health_state();
@@ -66,6 +69,18 @@ pub async fn metrics(
          # HELP order_private_event_subscribers Registered match-event push sockets.\n\
          # TYPE order_private_event_subscribers gauge\n\
          order_private_event_subscribers {}\n\
+         # HELP order_private_grid_accounts Distinct (target, user) grid-stream keys retained.\n\
+         # TYPE order_private_grid_accounts gauge\n\
+         order_private_grid_accounts {}\n\
+         # HELP order_private_grid_subscribers Registered grid-stream push sockets.\n\
+         # TYPE order_private_grid_subscribers gauge\n\
+         order_private_grid_subscribers {}\n\
+         # HELP order_private_grid_polls_total Shared grid-stream ledger polls executed.\n\
+         # TYPE order_private_grid_polls_total counter\n\
+         order_private_grid_polls_total {}\n\
+         # HELP order_private_grid_frames_total Grid snapshot/update/alert frames emitted.\n\
+         # TYPE order_private_grid_frames_total counter\n\
+         order_private_grid_frames_total {}\n\
          # HELP order_private_sockets Active private WebSocket connections.\n\
          # TYPE order_private_sockets gauge\n\
          order_private_sockets {}\n\
@@ -144,6 +159,10 @@ pub async fn metrics(
         events.targets,
         events.watching,
         events.subscribers,
+        grids.accounts,
+        grids.subscribers,
+        grids.polls,
+        grids.frames,
         sockets.active,
         sockets.users,
         sockets.max_connections,

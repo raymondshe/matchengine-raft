@@ -3,6 +3,7 @@
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::get;
+use actix_web::patch;
 use actix_web::post;
 use actix_web::web::Data;
 use actix_web::web::Json;
@@ -15,6 +16,7 @@ use crate::api::api_error;
 use crate::grid::GridActionRequest;
 use crate::grid::GridCreateRequest;
 use crate::grid::GridPolicyRequest;
+use crate::grid::GridRiskUpdateRequest;
 use crate::grid::GridTransferRequest;
 use crate::state::ApiError;
 use crate::state::DemoApp;
@@ -153,6 +155,27 @@ pub async fn grid_levels(
         .await
     {
         Ok(levels) => HttpResponse::Ok().json(levels),
+        Err(error) => api_error(error),
+    }
+}
+
+#[patch("/api/v1/grids/{strategy_id}")]
+pub async fn grid_update_risk(
+    app: Data<DemoApp>,
+    request: HttpRequest,
+    path: Path<u64>,
+    body: Json<GridRiskUpdateRequest>,
+) -> HttpResponse {
+    if !action_headers_ok(&request) {
+        return api_error(ApiError::bad_request(
+            "missing X-Demo-Action header or cross-origin request",
+        ));
+    }
+    let strategy_id = path.into_inner();
+    let body = body.into_inner();
+    let target = body.target.clone();
+    match app.grid_update_risk(&target, strategy_id, body).await {
+        Ok(grid) => HttpResponse::Ok().json(grid),
         Err(error) => api_error(error),
     }
 }

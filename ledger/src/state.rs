@@ -2411,6 +2411,25 @@ impl LedgerState {
                 Some(evidence.as_str()),
                 seq,
             ),
+            LedgerCommand::UpdateGridRisk {
+                user,
+                strategy_id,
+                take_profit,
+                stop_loss,
+                range_action,
+                expected_revision,
+            } => self.apply_update_grid_risk(
+                *user,
+                *strategy_id,
+                *take_profit,
+                *stop_loss,
+                *range_action,
+                *expected_revision,
+                seq,
+            ),
+            LedgerCommand::ReconcileGridChildren { user, strategy_id } => {
+                self.apply_reconcile_grid_children(*user, *strategy_id, seq)
+            }
             // `apply` expands batches before dispatching here.
             LedgerCommand::Batch { .. } => Ok(LedgerOutcome::Batch { applied: 0 }),
             _ => {

@@ -474,6 +474,33 @@ ledger voters and coupled workers (`order-system`, `dispatcher`/router, `project
 upgraded together because the wire envelope is v10. Wire v9/snapshot v12 remain the historical
 fill-key release below.
 
+`UpdateGridRisk` is appended at the end of `LedgerCommand` for the #69d TP/SL/range editor; it
+does **not** change spot wire **v10** or snapshot **v14**. For `take_profit` and `stop_loss`,
+`Option<Option<i128>>` distinguishes omitted (`None`), clear (`Some(None)`) and set
+(`Some(Some(raw))`); `range_action` uses the same shape with code `0` = pause and `1` = close.
+The command requires the owning user, the exact `expected_revision` and live status `armed` or
+`active`. It rejects an empty update, non-positive or non-tick TP/SL, a TP/SL on the wrong side of
+the reference or armed trigger price, an unknown range action and concentration-cap violations
+(recomputed fingerprint and changed TP/SL buckets, excluding the strategy itself). An unchanged
+risk edit is an idempotent no-op returning the current revision. Because postcard command indices
+are append-only, an older voter cannot decode this new variant: upgrade **every spot voter** and
+the coupled dispatcher/router/projector workers before starting BFF replicas or terminal builds
+that use `PATCH /api/v1/grids/{strategy_id}`. Existing wire-v10/snapshot-v14 readers do not gain a
+new schema version; the release is additive at the end of the command enum.
+
+`ReconcileGridChildren` is appended after `UpdateGridRisk` for deterministic repair of legacy
+child-order bookkeeping; it also leaves spot wire **v10** and snapshot **v14** unchanged. It
+rebuilds the working-child count from the retained non-terminal child intents and raises
+`cancelled_qty` to the sum of unfilled volume on retained terminal cancelled/expired/rejected
+children (a floor; already-accounted and pruned history is preserved). An active grid with fewer
+working children than recorded is fenced to pause with a `child_missing` pending action and its
+remaining children are cancelled. An already-stopping grid completes its pause/stop/close drain
+when possible. Once a grid is paused with no live children, the command acknowledges and clears
+its child-missing pending action/halt so the ordinary `ResumeGrid` path can place a fresh ladder;
+the command itself never places orders and does not reconstruct historical fills or PnL. It is
+idempotent. As with any appended command, upgrade every spot voter before starting BFF replicas
+or other producers that call `POST /api/v1/grids/{strategy_id}/reconcile`.
+
 ## ↔️ Fill-key compatibility (wire v9 / snapshot v12)
 
 `FillKey` is `(target, engine_id, log_index, ordinal)`. The v8 wire payload and

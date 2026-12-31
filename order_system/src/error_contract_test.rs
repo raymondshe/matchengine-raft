@@ -559,6 +559,7 @@ async fn metrics_reports_targets_and_request_shedding_counters() {
     let data = app_data();
     let assets = AssetHub::new(data.clone());
     let events = EventHub::new(data.clone(), Some(assets.clone()));
+    let grids = crate::grid_stream::GridStreamHub::new(data.clone());
     let limiter = PrivateSocketLimiter::new(8, 2);
     let shed = LoadShed::new(1);
     let keys = std::sync::Arc::new(crate::options_private::ListenKeyStore::new());
@@ -568,6 +569,7 @@ async fn metrics_reports_targets_and_request_shedding_counters() {
             .app_data(data)
             .app_data(web::Data::from(assets))
             .app_data(web::Data::from(events))
+            .app_data(web::Data::from(grids))
             .app_data(web::Data::from(limiter))
             .app_data(web::Data::from(shed))
             .app_data(web::Data::new(user_data))
@@ -591,6 +593,10 @@ async fn metrics_reports_targets_and_request_shedding_counters() {
         "{text}"
     );
     assert!(text.contains("order_http_shed_requests_total 0"), "{text}");
+    assert!(text.contains("order_private_grid_accounts 0"), "{text}");
+    assert!(text.contains("order_private_grid_subscribers 0"), "{text}");
+    assert!(text.contains("order_private_grid_polls_total 0"), "{text}");
+    assert!(text.contains("order_private_grid_frames_total 0"), "{text}");
     assert!(
         text.contains("order_private_socket_max_connections 8"),
         "{text}"

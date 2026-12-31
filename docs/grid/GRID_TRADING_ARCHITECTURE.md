@@ -918,12 +918,12 @@ The public API is defined in the functional spec. Architecturally:
 - **No new database:** list/detail/orders/fills/PnL/levels are built from paged ledger reads and
   aggregates. Terminal history retention applies; a future PostgreSQL projection may serve older
   history but is never an order-path authority and cannot change strategy state.
-- **Private stream:** product ledgers already emit bounded per-user event rings/`StreamUserEvents`;
-  add additive grid update events carrying `strategy_id`, `revision`, `grid_seq`, changed section
-  and reason. The BFF's existing desk socket/hub projects them as `GRID_UPDATE`/`GRID_ALERT` and
-  the connect `GRID_SNAPSHOT`; reconnect uses the existing cursor/backfill/`RESYNC` machinery.
-  Grid updates never include full balance/order histories per tick; the client can fetch scoped
-  detail on demand.
+- **Private stream:** the spot BFF projects the authoritative ledger grid list over the existing
+  desk socket. One shared watcher per `(target,user)` diffs bounded list reads, is woken by
+  matching match-event pages and keeps a bounded frame ring. The client opts in with `grid=1` and
+  receives the connect `GRID_SNAPSHOT`, then `GRID_UPDATE`/`GRID_ALERT`; reconnect uses the grid
+  cursor with backfill and a lowercase `resync` followed by a fresh snapshot on a gap. Grid frames
+  never include full balance/order histories per tick; the client fetches scoped detail on demand.
 - **Rate limits/order counts:** public grid writes are subject to the same identity rate limiter.
   Ledger-created child orders are bounded by per-strategy/user caps and reported in order-count
   telemetry so a strategy cannot create an unlimited side door around order limits; policy for how
@@ -1266,6 +1266,5 @@ The main risks to keep visible are the three-ledger schema/release coordination,
 capacity consumption, observer/market-data dependency for triggers, and customer misunderstanding
 of leveraged grid liquidation/expiry risk; the mitigations are bounded caps/retention, staged
 product flags, replicated fences/tests, and explicit UI/API warnings.
-
 
 

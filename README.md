@@ -40,8 +40,9 @@ service, or virtual-currency trading solution**.
 > implementing a Grid trading service: product-ledger-native strategy sub-accounts, the pure
 > deterministic `grid-core` state machine, BFF `/api/v1/grids` routes and a Spot Grid terminal
 > workspace. The ledger/BFF/terminal MVP is live on existing spot targets (GBP/USD, SPYI/USD and XAU/USD);
-> fill-driven replenishment, replicated admission controls, the stateless grid observer and the
-> terminal parity workspace (#69g) are live, while dedicated private-stream grid frames (#69d) remain in progress.
+> fill-driven replenishment, replicated admission controls, the stateless grid observer, the
+> dedicated `GRID_*` private stream and the terminal parity workspace (#69g) are live; control-plane
+> rollout/limits (#69e) and public grid API assurance (#69f) remain in progress.
 > See the [Grid trading functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md) and the
 > [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
 
@@ -109,7 +110,7 @@ container. The control plane, lifecycle and operations are declarative and cloud
 
 | | 🚚 **Delivery futures service** | 📈 **Options service** | ♾️ **Perpetual service** | 💱 **Spot service** | 🧮 **Grid trading service** *(design + implementation)* |
 |---|---|---|---|---|---|
-| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement | Spot grid strategies on existing spot targets (GBP/USD, SPYI/USD, XAU/USD): arithmetic price ladder, isolated strategy sub-account, TP/SL, live add/take funds. **Status: ledger/BFF/terminal MVP plus fill-driven replenishment, admission controls, grid observer and terminal parity live; dedicated private-stream frames in progress** |
+| **Product** | Dated, cash-settled inverse (coin-margined) quarterly futures, current + next quarter for BTC/ETH | European, cash-settled single-leg options on a liquid ETF/fiat underlying (QQQ/USD reference) | USDT-margined linear perpetuals with isolated margin and mark-price risk | Spot trading with pre-trade holds, maker/taker fees and asset-aware settlement | Spot grid strategies on existing spot targets (GBP/USD, SPYI/USD, XAU/USD): arithmetic price ladder, isolated strategy sub-account, TP/SL, live add/take funds. **Status: ledger/BFF/terminal MVP plus fill-driven replenishment, admission controls, grid observer, dedicated `GRID_*` private stream, revisioned TP/SL editing and terminal parity live; control-plane rollout and public grid API assurance remain** |
 | **Ledger** | [`delivery_ledger/`](./delivery_ledger/README.md) — separate OpenRaft group, wire **v1**, snapshot **v1** (`MRDLVSNAP`) | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire **v3**, snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire **v8**, snapshot **v9** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v10**, snapshot **v14** | [`grid-core/`](./grid-core/README.md) pure state machine + [`ledger/`](./ledger/README.md) strategy sub-accounts, fill-driven grid lifecycle and admission controls (wire **v10**, snapshot **v14**) |
 | **Order path** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → inverse position | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → strategy sub-account + child intents in the spot ledger → dispatcher → engine (post-only ladder); atomic fill settlement + replenishment + traffic-class dispatch |
 | **Risk model** | Isolated base-coin margin, no funding, mark-price liquidation/ADL, close-only cutoff, expiry window settlement and insurance/shortfall | Stress IM/MM, 5×/8× writer caps, close-only and forced liquidation | Isolated margin, leverage tiers, mark, funding, liquidation/ADL/insurance | Pre-trade holds, exact fee deduction, no position risk | Isolated strategy account, base/quote funding envelope, deterministic `required_reserve`/`takeable`, target tick/lot rules, replicated policy and kill switch |
@@ -496,8 +497,9 @@ routes and the Spot Grid terminal workspace (`?view=grid`) are live for existing
 grid-level overlay, a numbered create ticket with indicative profit/order-size previews, and a
 filterable **My Grids** portfolio with lifecycle actions and live add/take funds. Fill-driven
 replenishment, replicated admission controls, the stateless grid observer, interactive chart range
-handles, per-strategy orders/fills/PnL/transfers detail and shared bot widgets are implemented;
-dedicated private-stream grid frames remain in progress; see the
+handles, per-strategy orders/fills/PnL/transfers detail, dedicated `GRID_*` stream frames,
+revisioned TP/SL editing, drain/close alerts and shared bot widgets are implemented; control-plane
+rollout (#69e) and public grid API assurance (#69f) remain in progress; see the
 [functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md),
 [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and
 [implementation plan](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md).
@@ -978,7 +980,7 @@ bridge for engine/market-data `/metrics`. Installation, verification and the oth
 - [Options ledger acceptance](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) — 100k/1M-position scale, snapshot, read/apply, BFF cold-cache and worker-roll evidence.
 - [Options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — V1 component architecture, contract-family supervisor, separate ledger, pricing/risk and expiry settlement.
 - [Options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — condensed market/feature survey, design principles, reuse map and decisions O1–O12.
-- [Grid trading — design and implementation in progress](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP-first plan and current status (ledger/BFF/terminal MVP plus fill hook, admission controls, observer and terminal parity live; dedicated private-stream frames pending); see the [functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md), [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and [decision record](./docs/grid/GRID_TRADING_DECISIONS.md).
+- [Grid trading — design and implementation in progress](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP-first plan and current status (ledger/BFF/terminal MVP plus fill hook, admission controls, observer, dedicated `GRID_*` private stream and terminal interaction controls live; control-plane rollout and public API assurance remain); see the [functional spec](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md), [architecture design](./docs/grid/GRID_TRADING_ARCHITECTURE.md) and [decision record](./docs/grid/GRID_TRADING_DECISIONS.md).
 
 **Shared platform**
 - [Engine README](./match_engine/README.md) — build/run, configuration and internals.

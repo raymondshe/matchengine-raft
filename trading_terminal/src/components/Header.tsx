@@ -200,7 +200,7 @@ export function Header({
   };
 
   return (
-    <header className="terminal-header">
+    <header className={`terminal-header${tradeView ? " trade-header" : ""}`}>
       <div className="brand">
         <span className="brand-mark">match</span>
         <span className="brand-rest">terminal</span>

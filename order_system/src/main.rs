@@ -11,6 +11,7 @@ mod exchange_api;
 mod freeze;
 mod grid;
 mod grid_api;
+mod grid_stream;
 mod grpc_runtime;
 mod health;
 mod history_projection;
@@ -956,8 +957,12 @@ async fn main() -> anyhow::Result<()> {
     // One shared match-event watcher per target. N desk sockets do not each
     // run an engine `/events` long-poll; match events also wake the shared
     // asset poller immediately.
-    let event_hub: web::Data<event_hub::EventHub> =
-        web::Data::from(event_hub::EventHub::new(app.clone(), Some(asset_hub_arc)));
+    let grid_stream_arc = grid_stream::GridStreamHub::new(app.clone());
+    let grid_stream: web::Data<grid_stream::GridStreamHub> =
+        web::Data::from(grid_stream_arc.clone());
+    let event_hub_arc = event_hub::EventHub::new(app.clone(), Some(asset_hub_arc));
+    event_hub_arc.set_grid_stream(grid_stream_arc);
+    let event_hub: web::Data<event_hub::EventHub> = web::Data::from(event_hub_arc);
     let api_state = web::Data::new(api_state);
     let load_shed = web::Data::from(load_shed::LoadShed::new(opt.max_inflight_requests));
     // Lazy private ledger feed per BFF replica: started on the first admitted
@@ -984,6 +989,7 @@ async fn main() -> anyhow::Result<()> {
             .app_data(app.clone())
             .app_data(asset_hub.clone())
             .app_data(event_hub.clone())
+            .app_data(grid_stream.clone())
             .app_data(private_limits.clone())
             .app_data(api_state.clone())
             .app_data(private_state.clone())
@@ -1000,6 +1006,7 @@ async fn main() -> anyhow::Result<()> {
             .service(grid_api::create_grid)
             .service(grid_api::grid_policy)
             .service(grid_api::grid_detail)
+            .service(grid_api::grid_update_risk)
             .service(grid_api::grid_levels)
             .service(grid_api::grid_orders)
             .service(grid_api::grid_fills)

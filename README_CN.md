@@ -36,8 +36,9 @@ Matchengine Raft 是一个用 Rust 编写的**通用撮合、账本与清算基�
 > **网格交易——设计与实现中。** 平台正在设计和实现网格交易服务：产品账本原生策略子账户、纯确定性
 > `grid-core` 状态机、BFF `/api/v1/grids` 路由与 Spot Grid 终端工作区。账本/BFF/终端 MVP 已在现有
 > 现货标的（GBP/USD、SPYI/USD、XAU/USD）上线；成交驱动补单、复制准入控制与无状态网格 observer 已上线，
-> 终端完整对齐（#69g：交互式图表区间、策略订单/成交/PnL/划转明细与共享 bot 组件）已上线，
-> 专用私有流网格推送（#69d）仍在实现中。
+> 终端完整对齐（#69g：交互式图表区间、策略订单/成交/PnL/划转明细与共享 bot 组件）、专用网格
+> 私有流推送、修订式 TP/SL 编辑与 drain/close 告警已上线；控制面接入（#69e）与公共网格 API
+> 保障（#69f）仍在推进中。
 > 详见 [网格交易功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md) 与
 > [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md)。
 
@@ -94,7 +95,7 @@ Matchengine Raft 按 Kubernetes 原生平台构建，而不是把一组进程简
 
 | | 🚚 **交割合约服务** | 📈 **期权服务** | ♾️ **永续服务** | 💱 **现货服务** | 🧮 **网格交易服务** *(设计与实现中)* |
 |---|---|---|---|---|---|
-| **产品** | 带到期日、现金交割的反向（币本位保证金）季度合约，BTC/ETH 当季 + 次季 | 面向高流动性 ETF/法币标的（参考 QQQ/USD）的欧式现金交割单腿期权 | USDT 本位线性永续，逐仓保证金与 mark price 风险 | 现货交易，预冻结、maker/taker 手续费与按资产结算 | 基于现有现货标的（GBP/USD、SPYI/USD、XAU/USD）的现货网格策略：等差价格阶梯、独立策略子账户、TP/SL、运行中追加/提取资金。**状态：账本/BFF/终端 MVP 与成交驱动补单、准入控制、网格 observer、终端完整对齐已上线；专用私有流推送仍在实现中** |
+| **产品** | 带到期日、现金交割的反向（币本位保证金）季度合约，BTC/ETH 当季 + 次季 | 面向高流动性 ETF/法币标的（参考 QQQ/USD）的欧式现金交割单腿期权 | USDT 本位线性永续，逐仓保证金与 mark price 风险 | 现货交易，预冻结、maker/taker 手续费与按资产结算 | 基于现有现货标的（GBP/USD、SPYI/USD、XAU/USD）的现货网格策略：等差价格阶梯、独立策略子账户、TP/SL、运行中追加/提取资金。**状态：账本/BFF/终端 MVP 与成交驱动补单、准入控制、网格 observer、专用私有流、TP/SL 编辑与终端完整对齐已上线；控制面接入与公共 API 保障仍在推进中** |
 | **核心账本** | [`delivery_ledger/`](./delivery_ledger/README.md) — 独立 OpenRaft group，wire **v1**、snapshot **v1**（`MRDLVSNAP`） | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire **v3**、snapshot **v5** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire **v8**、snapshot **v9** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v10**、snapshot **v14** | [`grid-core/`](./grid-core/README.md) 纯状态机 + [`ledger/`](./ledger/README.md) 策略子账户、成交驱动网格生命周期与准入控制（wire **v10**、snapshot **v14**） |
 | **下单链路** | `PlaceDeliveryIntent` → `delivery-dispatcher` → engine → `delivery-ingestor` → 反向仓位 | `PlaceOptionIntent` → dispatcher → engine → ingestor → position | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `CreateGrid`/`FenceGrid`/`TransferStrategyFund` → 现货账本策略子账户与子订单 intent → dispatcher → engine（post-only 阶梯）；成交回补钩子待接入 |
 | **风险模型** | 逐仓币本位保证金、无 funding、mark 触发强平/ADL、close-only 截止、到期窗口结算与保险/短缺 | 压力 IM/MM、5×/8× 卖方上限、close-only 与强制平仓 | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 独立策略账户、base/quote 资金包络、确定性 `required_reserve`/`takeable`、标的 tick/lot 规则、复制策略与 kill switch |
@@ -438,7 +439,8 @@ maker/taker 手续费。
 （`?view=grid`）已在现有现货标的（GBP/USD、SPYI/USD、XAU/USD）上线：终端采用主流现货网格工作流，提供
 实时 5m K 线与网格价位覆盖、带指示性收益/单格下单量预览的分步创建票据，以及可筛选的 **My Grids**
 策略组合、生命周期操作和运行中追加/提取资金。成交驱动补单、复制准入控制、无状态网格 observer、
-交互式图表区间控制、策略订单/成交/PnL/划转明细与共享 bot 组件已实现；专用私有流网格推送仍在推进中；详见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、
+交互式图表区间控制、策略订单/成交/PnL/划转明细、专用网格私有流、修订式 TP/SL 编辑、drain/close
+告警与共享 bot 组件已实现；控制面接入与公共 API 保障仍在推进中；详见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、
 [架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和
 [实施计划](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md)。
 
@@ -858,7 +860,7 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 - [期权账本验收](./docs/options/OPTIONS_LEDGER_ACCEPTANCE.md) — 100k/1M 仓位规模、快照、读/apply、BFF 冷缓存和 worker 滚动证据。
 - [期权系统设计](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — V1 组件架构、contract-family supervisor、独立账本、定价/风险和到期结算。
 - [期权调研](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — 精简的市场/功能调研、设计原则、复用映射和决策 O1–O12。
-- [网格交易——设计与实现中](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP 优先的实施计划与当前状态（账本/BFF/终端 MVP、成交补单钩子、准入控制、observer 与终端对齐已上线；专用私有流推送仍在实现中）；另见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、[架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和 [决策记录](./docs/grid/GRID_TRADING_DECISIONS.md)。
+- [网格交易——设计与实现中](./docs/grid/GRID_TRADING_IMPLEMENTATION_PLAN.md) — MVP 优先的实施计划与当前状态（账本/BFF/终端 MVP、成交补单钩子、准入控制、observer、专用 `GRID_*` 私有流与终端交互控制已上线；控制面接入与公共 API 保障仍在推进中）；另见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、[架构设计](./docs/grid/GRID_TRADING_ARCHITECTURE.md) 和 [决策记录](./docs/grid/GRID_TRADING_DECISIONS.md)。
 
 **共享平台**
 - [引擎 README](./match_engine/README_CN.md) — 构建/运行、引擎配置和内部结构。

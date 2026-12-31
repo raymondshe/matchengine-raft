@@ -607,7 +607,7 @@ scoping, exact-decimal JSON, error envelope and pagination conventions as
 | `POST /api/v1/grids` | Create/activate an immediate grid or arm a start-triggered grid; idempotent by `client_strategy_id`; returns `202` with strategy id/status URL (an asynchronous activation failure is visible on the strategy as `failed`) |
 | `GET /api/v1/grids` | List the user's grids, filter by product/status/symbol, cursor-paginated newest-first |
 | `GET /api/v1/grids/{id}` | Strategy detail: state, revision, params, account summary, inventory/position, margin/liquidation, PnL, trigger/stop status, blocked reason |
-| `PATCH /api/v1/grids/{id}` | Update risk fields (and start trigger while armed) with `expected_revision`, or (Phase 3) edit a paused strategy; returns `202` and a revision status |
+| `PATCH /api/v1/grids/{id}` | Update mutable risk fields on an armed/active strategy with `expected_revision`; omitted fields stay unchanged, explicit `null` clears, and the response is the updated grid after the ledger commits. Editing a paused strategy or the start trigger remains future work. |
 | `POST /api/v1/grids/{id}/pause` · `/resume` · `/stop` · `/close` | Idempotent lifecycle commands with `client_command_id`; `close` accepts optional `exit_slippage_bps` within the product cap |
 | `GET /api/v1/grids/{id}/orders` | Working and terminal managed children, filter by level/side/state, cursor-paginated; includes engine sequence/intent/error |
 | `GET /api/v1/grids/{id}/fills` | Fill history with price, quantity, fee, fee asset, realized PnL, funding attribution and engine IDs |
@@ -630,19 +630,26 @@ authorization boundary.
 
 ### 8.2 Private stream
 
-Add additive grid frames to the existing private desk socket/snapshot, using the same listen-key,
-cursor and backfill mechanisms as order events:
+The spot MVP adds opt-in grid frames to the existing private desk socket (`grid=1`), using the
+same listen key, socket limiter and bounded backfill style as order events, with its own grid
+cursor:
 
-- `GRID_SNAPSHOT` — bounded summary of the user's active/armed/paused grids and strategy accounts
-  on connect, with a cursor.
-- `GRID_UPDATE` — state/revision, ladder/child/fill/PnL changes after ledger apply, with
-  `strategyId`, `revision`, `seq` and a change kind.
-- `GRID_ALERT` — margin/liquidation warning, stale-mark block, close blocked, expiry countdown
-  threshold, child-missing or order-limit backlog.
+- `GRID_SNAPSHOT` — bounded summary of the user's grids plus the replicated policy, grid target
+  metadata and current alerts on connect or resync, with `gridSeq`/`cursor` and `ledgerSeq`.
+- `GRID_UPDATE` — replacement grid view after a ledger change, with `strategyId`, `revision`,
+  `seq`, a leading `kind`, the `changes` tags and the grid's complete current alert list. A
+  removed strategy carries `grid: null`.
+- `GRID_ALERT` — a changed alert for one strategy. The spot MVP emits `pending_action`,
+  `close_blocked`, `drain`, `failed`, `risk_exit` and `dormant`. Derivative margin/liquidation,
+  stale-mark and expiry-countdown alerts remain adapter work.
 
-Clients reconnect with `afterSeq`/cursor; a gap returns `RESYNC` followed by a fresh
-`GRID_SNAPSHOT`. Polling `GET /api/v1/grids` remains the fallback; the stream is not a substitute
-for reading authoritative detail before a write.
+`grid_limit` bounds cursor replay. A client reconnects with `afterSeq`/`cursor`; a valid cursor
+backfills retained frames, while too large a page, a cursor outside the retained window or an
+expired watcher produces a lowercase `{"type":"resync"}` followed by a fresh `GRID_SNAPSHOT`.
+The replay ring is process-local to a BFF replica, so a reconnect that lands on another replica
+also resyncs safely.
+Polling `GET /api/v1/grids` remains the fallback and slow reconciliation; the stream is not a
+substitute for reading authoritative detail before a write.
 
 ### 8.3 Error model
 
@@ -680,8 +687,8 @@ reconciles the status URL, never with a new key for the same strategy.
   grids, showing per-asset `free`, `reserved`, `takeable`, a preview of post-transfer reserve and
   any blocked reason, with explicit confirmation and the exact `client_transfer_id` retry flow.
 - Strategy account view within Wallet showing parent vs each strategy sub-account and transfers;
-  terminal starts from the private `SNAPSHOT`, patches from `GRID_UPDATE` and uses scoped REST
-  after writes/errors/reconciliation.
+  the grid terminal starts from the private `GRID_SNAPSHOT`, applies `GRID_UPDATE`/`GRID_ALERT`
+  and uses scoped REST after writes/errors/reconciliation.
 - Delivery view displays contract countdown/cutoff/settlement status and expiry warning; perp view
   displays funding, margin and mark freshness; spot view displays market-hours/close-only state.
 - Responsive accessibility and exact decimal formatting consistent with the existing terminal.
@@ -850,5 +857,3 @@ and may change. Internal links are authoritative for this repository.
   [Futures Grid tutorial](https://www.gate.com/help/bots/futures-grid/36142/futures-grid-trading-tutorial),
   [Trailing Grid](https://www.gate.com/help/bots/futures-grid/45378/trailing-grid-explained),
   [Margin Grid](https://www.gate.com/help/bots/tutorial/36153/margin-grid-trading-tutorial).
-
-

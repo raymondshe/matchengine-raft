@@ -20,6 +20,7 @@ use serde_json::json;
 
 use crate::event_hub::EventHub;
 use crate::freeze::Product;
+use crate::grid_stream::GridStreamHub;
 use crate::options_private::OptionsPrivateState;
 use crate::options_private::listen_key_store_error_response;
 use crate::options_private::same_origin;
@@ -57,6 +58,11 @@ pub struct PrivateStreamQuery {
     #[serde(default, alias = "afterSeq", alias = "cursor")]
     pub after_seq: Option<u64>,
     pub limit: Option<usize>,
+    /// A non-zero value asks the desk socket to include the additive
+    /// `GRID_SNAPSHOT`/`GRID_UPDATE`/`GRID_ALERT` frames.
+    pub grid: Option<u8>,
+    #[serde(default, alias = "gridLimit")]
+    pub grid_limit: Option<usize>,
 }
 
 struct StreamContext {
@@ -65,6 +71,7 @@ struct StreamContext {
     options: web::Data<OptionsPrivateState>,
     assets: web::Data<AssetHub>,
     events: web::Data<EventHub>,
+    grid: web::Data<GridStreamHub>,
     limiter: web::Data<PrivateSocketLimiter>,
 }
 
@@ -234,6 +241,20 @@ async fn serve_desk_stream(
     if start_watcher {
         crate::event_hub::EventHub::spawn_watch(ctx.events.clone(), event_key.clone());
     }
+    let grid_supported = query.grid.is_some_and(|enabled| enabled != 0)
+        && ctx
+            .app
+            .backend(&target)
+            .is_ok_and(|backend| backend.product == Product::Spot && backend.grid_ledger().is_ok());
+    let grid_subscription = grid_supported.then(|| {
+        ctx.grid.subscribe(
+            target.clone(),
+            user_id,
+            query.after_seq,
+            query.grid_limit.unwrap_or(500).clamp(1, 1_000),
+            tx.clone(),
+        )
+    });
     drop(tx);
     let DeskSocketInbox {
         mut frames,
@@ -243,6 +264,7 @@ async fn serve_desk_stream(
     let platform = ctx.platform.clone();
     let assets = ctx.assets.clone();
     let events = ctx.events.clone();
+    let grid = ctx.grid.clone();
     let key = listen_key.clone();
 
     actix_web::rt::spawn(async move {
@@ -394,6 +416,9 @@ async fn serve_desk_stream(
         }
         assets.unsubscribe(&asset_key, asset_id);
         events.unsubscribe(&event_key, event_id);
+        if let Some((grid_key, grid_id)) = grid_subscription {
+            grid.unsubscribe(&grid_key, grid_id);
+        }
         if let Some((key, id)) = key_registration {
             platform.desk_keys.unregister(&key, id);
         }
@@ -412,6 +437,7 @@ pub async fn private_stream(
     options: web::Data<OptionsPrivateState>,
     assets: web::Data<AssetHub>,
     events: web::Data<EventHub>,
+    grid: web::Data<GridStreamHub>,
     limiter: web::Data<PrivateSocketLimiter>,
 ) -> Result<HttpResponse, actix_web::Error> {
     route_stream(
@@ -426,6 +452,7 @@ pub async fn private_stream(
             options,
             assets,
             events,
+            grid,
             limiter,
         },
     )
@@ -443,6 +470,7 @@ pub async fn unified_private_stream(
     options: web::Data<OptionsPrivateState>,
     assets: web::Data<AssetHub>,
     events: web::Data<EventHub>,
+    grid: web::Data<GridStreamHub>,
     limiter: web::Data<PrivateSocketLimiter>,
 ) -> Result<HttpResponse, actix_web::Error> {
     route_stream(
@@ -457,6 +485,7 @@ pub async fn unified_private_stream(
             options,
             assets,
             events,
+            grid,
             limiter,
         },
     )
@@ -475,6 +504,7 @@ pub async fn unified_stream_alias(
     options: web::Data<OptionsPrivateState>,
     assets: web::Data<AssetHub>,
     events: web::Data<EventHub>,
+    grid: web::Data<GridStreamHub>,
     limiter: web::Data<PrivateSocketLimiter>,
 ) -> Result<HttpResponse, actix_web::Error> {
     route_stream(
@@ -489,6 +519,7 @@ pub async fn unified_stream_alias(
             options,
             assets,
             events,
+            grid,
             limiter,
         },
     )
@@ -548,5 +579,11 @@ mod tests {
         assert_eq!(parsed.product.as_deref(), Some("options"));
         assert_eq!(parsed.user_id, Some(9));
         assert_eq!(parsed.listen_key.as_deref(), Some("k"));
+        let parsed: PrivateStreamQuery =
+            serde_urlencoded::from_str("target=gbpusd&user_id=7&grid=1&gridLimit=500&afterSeq=42")
+                .unwrap();
+        assert_eq!(parsed.grid, Some(1));
+        assert_eq!(parsed.grid_limit, Some(500));
+        assert_eq!(parsed.after_seq, Some(42));
     }
 }

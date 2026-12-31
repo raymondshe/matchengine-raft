@@ -14,6 +14,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -34,6 +35,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::freeze::Product;
+use crate::grid_stream::GridStreamHub;
 use crate::private_assets::AssetHub;
 use crate::private_limits::DeskSocketTx;
 use crate::state::ApiError;
@@ -128,6 +130,7 @@ pub struct EventHub {
     fetch: EventFetch,
     app: Option<web::Data<DemoApp>>,
     assets: Option<Arc<AssetHub>>,
+    grids: OnceLock<Arc<GridStreamHub>>,
     inner: Mutex<HubInner>,
     next: AtomicU64,
     idle_grace: Duration,
@@ -164,6 +167,7 @@ impl EventHub {
             fetch,
             app,
             assets,
+            grids: OnceLock::new(),
             inner: Mutex::new(HubInner::default()),
             next: AtomicU64::new(1),
             idle_grace,
@@ -183,6 +187,12 @@ impl EventHub {
                 watch(hub, target).await;
             });
         }
+    }
+
+    /// Lets match-event pages wake grid streams for the same target. This is
+    /// only a hint: the grid stream still reads and diffs the ledger list.
+    pub fn set_grid_stream(&self, hub: Arc<GridStreamHub>) {
+        let _ = self.grids.set(hub);
     }
 
     #[cfg(test)]
@@ -602,6 +612,9 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
                         if let Some(assets) = &hub.assets {
                             assets.refresh_target(&target);
                         }
+                        if let Some(grids) = hub.grids.get() {
+                            grids.refresh_target(&target);
+                        }
                         continue;
                     }
                     if !page.events.is_empty() {
@@ -696,6 +709,9 @@ pub async fn watch(hub: web::Data<EventHub>, target: String) {
                     }
                     if let Some(assets) = &hub.assets {
                         assets.refresh_target(&target);
+                    }
+                    if let Some(grids) = hub.grids.get() {
+                        grids.refresh_target(&target);
                     }
                 }
             }

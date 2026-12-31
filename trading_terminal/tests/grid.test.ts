@@ -6,30 +6,48 @@ import { test } from "node:test";
 import {
   EMPTY_GRID_FORM,
   adjustGridRange,
+  applyGridAlertList,
+  applyGridUpdate,
   buildGridCreateBody,
+  buildGridRiskUpdateBody,
   canRunGridAction,
   defaultsForTarget,
   formatGridPrice,
   formatGridPriceText,
+  gridDrainStatus,
   gridBandPreview,
   gridIsLiveStatus,
+  gridListFromSnapshot,
   gridLiveFrameAction,
   gridOrderIsTerminal,
   gridOrderStateLabel,
   gridRangePercent,
+  gridRiskDraftFrom,
+  gridRiskDraftMatches,
+  gridRiskReference,
   gridRules,
   gridStatusLabel,
   gridStatusTone,
   gridValuesPreview,
+  groupGridAlerts,
   newGridTransferId,
   nudgeGridRange,
   parseGridKlines,
   pnlTone,
+  replaceGridInList,
   shortGridId,
   snapGridPrice,
+  updateGridRisk,
+  upsertGridAlert,
   validateGridForm,
+  validateGridRiskDraft,
+  type GridAlert,
   type GridFormValues,
+  type GridPolicy,
+  type GridRiskFormValues,
+  type GridStreamSnapshot,
   type GridTarget,
+  type GridView,
 } from "../src/lib/grid";
 import { BOT_PRODUCTS, botProductLabel } from "../src/components/bots/BotWidgets";
 import { parseStoredView } from "../src/lib/persistence";
@@ -72,6 +90,78 @@ const SPYI_TARGET: GridTarget = {
   suggested_reference: "51.05",
   suggested_quantity: "1",
 };
+
+const POLICY: GridPolicy = {
+  enabled: true,
+  max_grids_per_user: 10,
+  max_children_per_grid: 200,
+  max_active_grids: 10_000,
+  max_grids_per_symbol: 200,
+  max_same_fingerprint: 32,
+  max_trigger_bucket: 64,
+  max_tp_sl_bucket: 64,
+  price_bucket_ticks: 100,
+  max_grid_children_per_user: 2_000,
+  max_grid_children_per_symbol: 1_000,
+  reserved_risk_slots: 8,
+  entries_enabled: true,
+};
+
+function gridView(overrides: Partial<GridView> = {}): GridView {
+  return {
+    strategy_id: 1,
+    user_id: 7,
+    target: "gbpusd",
+    ledger_target: 1,
+    client_strategy_id: "g1",
+    symbol: "GBPUSD",
+    base_asset: "GBP",
+    quote_asset: "USD",
+    product: "spot",
+    mode: "long",
+    spacing: "arithmetic",
+    lower_price: "1.29800",
+    upper_price: "1.30200",
+    grid_count: 8,
+    quantity_per_grid: "7.69",
+    leverage: 1,
+    reference_price: "1.30000",
+    status: "active",
+    fence_target: "none",
+    stop_reason: null,
+    revision: 1,
+    take_profit_price: null,
+    stop_loss_price: null,
+    start_trigger_price: null,
+    start_trigger_direction: null,
+    range_action: null,
+    working_children: 8,
+    filled_qty: "0",
+    cancelled_qty: "0",
+    dormant_levels: [],
+    pending_action: null,
+    last_decision_id: null,
+    config_fingerprint: "fingerprint",
+    funds: [],
+    created_ts_ms: 1,
+    updated_seq: 10,
+    terminal_seq: null,
+    ...overrides,
+  };
+}
+
+function gridAlert(overrides: Partial<GridAlert> = {}): GridAlert {
+  return {
+    strategyId: 1,
+    alertId: "1:10:pending_action",
+    kind: "pending_action",
+    severity: "warning",
+    message: "pending action",
+    revision: 1,
+    seq: 10,
+    ...overrides,
+  };
+}
 
 function form(overrides: Partial<GridFormValues> = {}): GridFormValues {
   return { ...defaultsForTarget(GBPUSD_TARGET), ...overrides };
@@ -278,6 +368,275 @@ test("live frame filter refresh triggers and order labels cover detail views", (
   assert.equal(formatGridPriceText("bad", 2), "bad");
   const id = newGridTransferId(7);
   assert.ok(id.startsWith("grid-7-"));
+});
+
+test("grid snapshots and GRID_UPDATE frames drive the list and ledger sequence", () => {
+  const first = gridView({ strategy_id: 1 });
+  const second = gridView({ strategy_id: 2, status: "paused" });
+  const snapshot: GridStreamSnapshot = {
+    e: "GRID_SNAPSHOT",
+    E: 1,
+    target: "gbpusd",
+    user_id: 7,
+    gridSeq: 3,
+    cursor: 3,
+    ledgerSeq: 41,
+    policy: POLICY,
+    gridTarget: GBPUSD_TARGET,
+    grids: [second, first],
+    alerts: [gridAlert()],
+  };
+  const list = gridListFromSnapshot(snapshot);
+  assert.equal(list.seq, 41);
+  assert.deepEqual(list.policy, POLICY);
+  assert.deepEqual(list.grids, [second, first]);
+  assert.notEqual(list.grids, snapshot.grids);
+
+  const replaced = applyGridUpdate(list, {
+    strategyId: 1,
+    grid: gridView({ strategy_id: 1, revision: 2, filled_qty: "3" }),
+    ledgerSeq: 42,
+  });
+  assert.equal(replaced.seq, 42);
+  assert.equal(replaced.grids.find((grid) => grid.strategy_id === 1)?.revision, 2);
+  assert.equal(replaced.grids.length, 2);
+
+  const added = applyGridUpdate(replaced, {
+    strategyId: 3,
+    grid: gridView({ strategy_id: 3, status: "armed" }),
+    ledgerSeq: 43,
+  });
+  assert.deepEqual(
+    added.grids.map((grid) => grid.strategy_id),
+    [1, 2, 3],
+  );
+  assert.equal(added.grids[2].status, "armed");
+
+  const removed = applyGridUpdate(added, {
+    strategyId: 2,
+    grid: null,
+    ledgerSeq: 44,
+  });
+  assert.deepEqual(
+    removed.grids.map((grid) => grid.strategy_id),
+    [1, 3],
+  );
+  assert.equal(removed.seq, 44);
+
+  const direct = replaceGridInList(list, gridView({ strategy_id: 2, revision: 5 }));
+  assert.equal(direct.grids.length, 2);
+  assert.equal(direct.grids.find((grid) => grid.strategy_id === 2)?.revision, 5);
+  assert.equal(direct.seq, list.seq);
+});
+
+test("grid alerts group by strategy and update by stable alert id", () => {
+  const first = gridAlert();
+  const second = gridAlert({
+    strategyId: 2,
+    alertId: "2:5:drain",
+    kind: "drain",
+    severity: "warning",
+  });
+  const updated = gridAlert({ message: "pending action moved" });
+  const grouped = groupGridAlerts([first, second, updated]);
+  assert.equal(grouped[1].length, 1);
+  assert.equal(grouped[1][0].message, "pending action moved");
+  assert.equal(grouped[2].length, 1);
+
+  const one = upsertGridAlert({}, first);
+  const same = upsertGridAlert(one, updated);
+  assert.equal(same[1].length, 1);
+  assert.equal(same[1][0].message, "pending action moved");
+  assert.equal(one[1][0].message, "pending action");
+
+  const both = upsertGridAlert(same, second);
+  assert.equal(both[1].length, 1);
+  assert.equal(both[2].length, 1);
+
+  const replaced = applyGridAlertList(both, 1, [first]);
+  assert.equal(replaced[1].length, 1);
+  assert.equal(replaced[1][0].message, "pending action");
+  const cleared = applyGridAlertList(both, 1, []);
+  assert.equal(1 in cleared, false);
+  assert.equal(1 in both, true);
+});
+
+test("grid drain status reflects fence intent and terminal completion", () => {
+  assert.deepEqual(
+    gridDrainStatus(gridView({ status: "stopping", fence_target: "close", working_children: 2 })),
+    { label: "Closing", detail: "draining 2 working children", active: true },
+  );
+  assert.deepEqual(
+    gridDrainStatus(gridView({ status: "stopping", fence_target: "stop", working_children: 1 })),
+    { label: "Stopping", detail: "draining 1 working child", active: true },
+  );
+  assert.deepEqual(
+    gridDrainStatus(gridView({ status: "stopping", fence_target: "pause", working_children: 0 })),
+    { label: "Pausing", detail: "draining 0 working children", active: true },
+  );
+  assert.deepEqual(
+    gridDrainStatus(gridView({ status: "completed", working_children: 0 })),
+    { label: "Closed", detail: "position is flat", active: false },
+  );
+  assert.equal(gridDrainStatus(gridView()), null);
+  assert.equal(gridDrainStatus(gridView({ status: "failed" })), null);
+});
+
+test("risk validation enforces ticks, orientation, clears and explicit-null bodies", () => {
+  const rules = gridRules(GBPUSD_TARGET)!;
+  const grid = gridView({
+    take_profit_price: "1.31000",
+    stop_loss_price: "1.29000",
+    range_action: "pause",
+  });
+  const draft = gridRiskDraftFrom(grid);
+  assert.deepEqual(draft, {
+    takeProfitPrice: "1.31000",
+    stopLossPrice: "1.29000",
+    rangeAction: "pause",
+  });
+  assert.equal(gridRiskDraftMatches(draft, grid), true);
+  // The same exact decimal in a shorter form is not a pending edit.
+  assert.equal(gridRiskDraftMatches({ ...draft, takeProfitPrice: "1.31" }, grid), true);
+  assert.equal(gridRiskDraftMatches({ ...draft, stopLossPrice: "1.28000" }, grid), false);
+  assert.equal(gridRiskDraftMatches({ ...draft, rangeAction: "" }, grid), false);
+  assert.equal(
+    gridRiskDraftFrom(gridView({ take_profit_price: null, stop_loss_price: null })).rangeAction,
+    "",
+  );
+
+  assert.deepEqual(validateGridRiskDraft(draft, rules, "1.30000"), { ok: true, errors: {} });
+  assert.ok(
+    validateGridRiskDraft({ ...draft, takeProfitPrice: "1.310001" }, rules, "1.30000").errors
+      .takeProfitPrice,
+  );
+  assert.ok(
+    validateGridRiskDraft({ ...draft, takeProfitPrice: "not-a-price" }, rules, "1.30000").errors
+      .takeProfitPrice,
+  );
+  assert.ok(
+    validateGridRiskDraft({ ...draft, takeProfitPrice: "1.30000" }, rules, "1.30000").errors
+      .takeProfitPrice,
+  );
+  assert.ok(
+    validateGridRiskDraft({ ...draft, stopLossPrice: "1.30000" }, rules, "1.30000").errors
+      .stopLossPrice,
+  );
+  assert.ok(
+    validateGridRiskDraft(
+      { ...draft, rangeAction: "trail" as unknown as GridRiskFormValues["rangeAction"] },
+      rules,
+      "1.30000",
+    ).errors.rangeAction,
+  );
+  assert.deepEqual(
+    validateGridRiskDraft(
+      { takeProfitPrice: "", stopLossPrice: "", rangeAction: "" },
+      rules,
+      "1.30000",
+    ),
+    { ok: true, errors: {} },
+  );
+
+  const shortDraft: GridRiskFormValues = {
+    takeProfitPrice: "1.29000",
+    stopLossPrice: "1.31000",
+    rangeAction: "close",
+  };
+  assert.equal(validateGridRiskDraft(shortDraft, rules, "1.30000", "short").ok, true);
+  assert.ok(
+    validateGridRiskDraft({ ...shortDraft, takeProfitPrice: "1.31000" }, rules, "1.30000", "short")
+      .errors.takeProfitPrice,
+  );
+  assert.ok(
+    validateGridRiskDraft({ ...shortDraft, stopLossPrice: "1.29000" }, rules, "1.30000", "short")
+      .errors.stopLossPrice,
+  );
+  assert.equal(
+    validateGridRiskDraft({ ...shortDraft, takeProfitPrice: "1.29" }, rules, null).ok,
+    true,
+  );
+
+  assert.equal(
+    gridRiskReference(gridView({ reference_price: null, start_trigger_price: "1.30500" })),
+    "1.30500",
+  );
+  assert.equal(
+    gridRiskReference(gridView({ reference_price: null, start_trigger_price: null })),
+    null,
+  );
+
+  assert.deepEqual(buildGridRiskUpdateBody("gbpusd", 7, grid, draft), {
+    target: "gbpusd",
+    user_id: 7,
+    expected_revision: 1,
+    take_profit_price: "1.31000",
+    stop_loss_price: "1.29000",
+    range_action: "pause",
+  });
+  assert.deepEqual(
+    buildGridRiskUpdateBody("gbpusd", 7, grid, {
+      takeProfitPrice: " ",
+      stopLossPrice: "",
+      rangeAction: "",
+    }),
+    {
+      target: "gbpusd",
+      user_id: 7,
+      expected_revision: 1,
+      take_profit_price: null,
+      stop_loss_price: null,
+      range_action: null,
+    },
+  );
+});
+
+test("risk PATCH targets one grid with the demo-action header and expected revision", async () => {
+  const calls: Array<{
+    url: string;
+    method?: string;
+    headers: Record<string, string>;
+    body: unknown;
+  }> = [];
+  const original = globalThis.fetch;
+  const updated = gridView({
+    strategy_id: 9,
+    revision: 2,
+    take_profit_price: null,
+    stop_loss_price: "1.29000",
+    range_action: null,
+  });
+  globalThis.fetch = (async (input, init) => {
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+    });
+    return new Response(JSON.stringify(updated), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    const body = {
+      target: "gbpusd",
+      user_id: 7,
+      expected_revision: 1,
+      take_profit_price: null,
+      stop_loss_price: "1.29000",
+      range_action: null,
+    };
+    assert.deepEqual(await updateGridRisk(9, body), updated);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/v1/grids/9");
+    assert.equal(calls[0].method, "PATCH");
+    assert.equal(calls[0].headers["Content-Type"], "application/json");
+    assert.equal(calls[0].headers["X-Demo-Action"], "submit");
+    assert.deepEqual(calls[0].body, body);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("shared bot widgets advertise all three product terminals", () => {

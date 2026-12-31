@@ -1728,6 +1728,314 @@ impl LedgerState {
         })
     }
 
+    /// Updates mutable TP/SL/range-exit fields under a revision CAS. The
+    /// reassignment must also fit the replicated concentration caps, since
+    /// fingerprint and TP/SL buckets are admission-controlled while live.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_update_grid_risk(
+        &mut self,
+        user: UserId,
+        strategy_id: u64,
+        take_profit: Option<Option<i128>>,
+        stop_loss: Option<Option<i128>>,
+        range_action: Option<Option<u8>>,
+        expected_revision: u64,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let mut record = self.owned_grid(user, strategy_id)?;
+        if record.revision != expected_revision
+            || !matches!(record.status, STATUS_ARMED | STATUS_ACTIVE)
+        {
+            return Err(LedgerErrorCode::GridState);
+        }
+        if take_profit.is_none() && stop_loss.is_none() && range_action.is_none() {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
+        let mut risk = record.risk;
+        if let Some(price) = take_profit {
+            risk.take_profit = price;
+        }
+        if let Some(price) = stop_loss {
+            risk.stop_loss = price;
+        }
+        if let Some(action) = range_action {
+            if action.is_some_and(|code| code > crate::grid::RANGE_ACTION_CLOSE) {
+                return Err(LedgerErrorCode::GridInvalid);
+            }
+            risk.range_action = action;
+        }
+        if risk.take_profit.is_some_and(|price| price <= 0)
+            || risk.stop_loss.is_some_and(|price| price <= 0)
+        {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
+        let tick = record.params.price_tick;
+        if tick <= 0
+            || risk.take_profit.is_some_and(|price| price % tick != 0)
+            || risk.stop_loss.is_some_and(|price| price % tick != 0)
+        {
+            return Err(LedgerErrorCode::GridInvalid);
+        }
+        if let Some(reference) = record
+            .reference
+            .or(record.trigger.map(|trigger| trigger.price))
+        {
+            let short = record.params.mode == 1;
+            if risk.take_profit.is_some_and(|price| {
+                if short {
+                    price >= reference
+                } else {
+                    price <= reference
+                }
+            }) || risk.stop_loss.is_some_and(|price| {
+                if short {
+                    price <= reference
+                } else {
+                    price >= reference
+                }
+            }) {
+                return Err(LedgerErrorCode::GridInvalid);
+            }
+        }
+        if risk == record.risk {
+            return Ok(LedgerOutcome::Grid {
+                strategy_id,
+                revision: record.revision,
+            });
+        }
+        let fingerprint = config_fingerprint(&record.params, &risk);
+        let live: Vec<&GridStrategyRecord> = self
+            .grid_strategies
+            .values()
+            .filter(|other| {
+                other.strategy_id != strategy_id
+                    && other.target == record.target
+                    && is_live_grid_status(other.status)
+            })
+            .collect();
+        let bucket_ticks = self.grid_policy.price_bucket_ticks;
+        if fingerprint != record.config_fingerprint
+            && live
+                .iter()
+                .filter(|other| other.config_fingerprint == fingerprint)
+                .count() as u32
+                >= self.grid_policy.max_same_fingerprint
+        {
+            return Err(LedgerErrorCode::GridCrowding);
+        }
+        if risk.take_profit != record.risk.take_profit
+            && let Some(price) = risk.take_profit
+        {
+            let bucket = grid_price_bucket(price, tick, bucket_ticks);
+            if live
+                .iter()
+                .filter(|other| {
+                    other.risk.take_profit.is_some_and(|existing| {
+                        grid_price_bucket(existing, tick, bucket_ticks) == bucket
+                    })
+                })
+                .count() as u32
+                >= self.grid_policy.max_tp_sl_bucket
+            {
+                return Err(LedgerErrorCode::GridCrowding);
+            }
+        }
+        if risk.stop_loss != record.risk.stop_loss
+            && let Some(price) = risk.stop_loss
+        {
+            let bucket = grid_price_bucket(price, tick, bucket_ticks);
+            if live
+                .iter()
+                .filter(|other| {
+                    other.risk.stop_loss.is_some_and(|existing| {
+                        grid_price_bucket(existing, tick, bucket_ticks) == bucket
+                    })
+                })
+                .count() as u32
+                >= self.grid_policy.max_tp_sl_bucket
+            {
+                return Err(LedgerErrorCode::GridCrowding);
+            }
+        }
+        self.journal_grid_strategy(strategy_id);
+        record.risk = risk;
+        record.config_fingerprint = fingerprint;
+        record.revision = record.revision.saturating_add(1);
+        record.updated_seq = seq;
+        let revision = record.revision;
+        self.grid_strategies.insert(strategy_id, record);
+        Ok(LedgerOutcome::Grid {
+            strategy_id,
+            revision,
+        })
+    }
+
+    /// Rebuilds child-order bookkeeping from the retained order intents.
+    ///
+    /// Missing terminal events can leave `working_children` (and the
+    /// cancelled-quantity lower bound) stale after an older ledger binary is
+    /// upgraded. This command repairs those counters deterministically:
+    /// an active grid with missing children is fenced to pause, an existing
+    /// drain completes when its last child is reconciled, and a paused
+    /// child-missing block is acknowledged once no live children remain so
+    /// the user can resume through the normal command path.
+    pub(crate) fn apply_reconcile_grid_children(
+        &mut self,
+        user: UserId,
+        strategy_id: u64,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let mut record = self.owned_grid(user, strategy_id)?;
+        let (working_children, cancelled_qty, missing_child) =
+            self.reconcile_grid_child_orders(strategy_id, record.cancelled_qty)?;
+        let count_changed = record.working_children != working_children;
+        let cancelled_changed = cancelled_qty > record.cancelled_qty;
+        let pending_child_missing = record
+            .pending_action
+            .as_ref()
+            .is_some_and(|pending| pending.kind == PENDING_CHILD_MISSING);
+        let halted_child_missing =
+            record.halt_reason == Some(reason_code(core_types::StopReason::ChildMissing));
+        let acknowledgement_ready = record.status == STATUS_PAUSED
+            && record.fence_target == crate::grid::FENCE_NONE
+            && working_children == 0
+            && (pending_child_missing || halted_child_missing);
+        if !count_changed && !cancelled_changed && !acknowledgement_ready {
+            return Ok(LedgerOutcome::Grid {
+                strategy_id,
+                revision: record.revision,
+            });
+        }
+
+        let fence_effects = if record.status == STATUS_ACTIVE
+            && working_children < record.working_children
+        {
+            let state = self.grid_core_state(&record)?;
+            let child_key = missing_child.map_or(core_types::ChildKey(0), |order| {
+                core_types::ChildKey(order.id as u64)
+            });
+            Some((
+                core_machine::on_external_child_missing(&state, child_key).map_err(core_error)?,
+                missing_child,
+            ))
+        } else {
+            None
+        };
+        let pending_revision = record.revision;
+        self.journal_grid_strategy(strategy_id);
+        if let Some((effects, missing)) = fence_effects {
+            self.apply_grid_status_effects(
+                &effects,
+                &mut record,
+                seq,
+                Some(crate::grid::FENCE_PAUSE),
+            );
+            record.halt_reason = Some(reason_code(core_types::StopReason::ChildMissing));
+            let (level, side, qty, price) = match missing {
+                Some(order) => (
+                    decode_grid_order_id(order.id).map(|(_, level, _)| level),
+                    Some(pending_side_code(order.side)),
+                    order.volume.raw(),
+                    order.price.raw(),
+                ),
+                None => (None, None, 0, 0),
+            };
+            record.pending_action = Some(GridPendingAction {
+                key: core::keys::pending_key(
+                    core_types::StrategyId(strategy_id),
+                    pending_revision,
+                    core_types::PendingKind::ChildMissing,
+                ),
+                kind: PENDING_CHILD_MISSING,
+                reason: reason_code(core_types::StopReason::ChildMissing),
+                revision: pending_revision,
+                level,
+                side,
+                qty,
+                price,
+                fill_seq: record.last_fill_seq,
+            });
+        }
+
+        record.working_children = working_children;
+        if cancelled_changed {
+            record.cancelled_qty = cancelled_qty;
+        }
+        record.updated_seq = seq;
+        self.maybe_complete_grid_drain(&mut record, seq);
+
+        // Reconciliation is the explicit acknowledgement of a child-missing
+        // halt. Clearing here only happens after the drain check above has
+        // proved the grid is paused with no live children, which is exactly
+        // the resume precondition in grid-core.
+        let pending_child_missing = record
+            .pending_action
+            .as_ref()
+            .is_some_and(|pending| pending.kind == PENDING_CHILD_MISSING);
+        let halted_child_missing =
+            record.halt_reason == Some(reason_code(core_types::StopReason::ChildMissing));
+        if record.status == STATUS_PAUSED
+            && record.fence_target == crate::grid::FENCE_NONE
+            && record.working_children == 0
+            && (pending_child_missing || halted_child_missing)
+        {
+            if pending_child_missing {
+                record.pending_action = None;
+            }
+            if halted_child_missing {
+                record.halt_reason = None;
+            }
+            record.updated_seq = seq;
+        }
+
+        let revision = record.revision;
+        self.grid_strategies.insert(strategy_id, record);
+        Ok(LedgerOutcome::Grid {
+            strategy_id,
+            revision,
+        })
+    }
+
+    fn reconcile_grid_child_orders(
+        &self,
+        strategy_id: u64,
+        current_cancelled_qty: i128,
+    ) -> Result<(u32, i128, Option<OrderIntent>), LedgerErrorCode> {
+        let mut working_children = 0u32;
+        let mut retained_cancelled_qty = Fixed::ZERO;
+        let mut first_missing: Option<OrderIntent> = None;
+        for order in self.orders.values() {
+            if self.strategy_holds.get(&order.hold_id) != Some(&strategy_id) {
+                continue;
+            }
+            if !order.state.is_terminal() {
+                working_children = working_children.saturating_add(1);
+                continue;
+            }
+            if matches!(
+                order.state,
+                OrderState::Cancelled | OrderState::Expired | OrderState::Rejected
+            ) {
+                retained_cancelled_qty = add_fixed(
+                    retained_cancelled_qty,
+                    sub_fixed(order.volume, order.filled_volume)?,
+                )?;
+            }
+            if matches!(order.state, OrderState::Cancelled | OrderState::Expired)
+                && first_missing.as_ref().is_none_or(|first| {
+                    (order.updated_seq, order.id) < (first.updated_seq, first.id)
+                })
+            {
+                first_missing = Some(*order);
+            }
+        }
+        Ok((
+            working_children,
+            retained_cancelled_qty.raw().max(current_cancelled_qty),
+            first_missing,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_grid_observation(
         &mut self,
@@ -2708,6 +3016,65 @@ mod tests {
         })
     }
 
+    fn cancel_grid_children(
+        state: &mut LedgerState,
+        strategy_id: u64,
+        count: usize,
+        first_sequence: u64,
+    ) -> Vec<OrderIntent> {
+        let mut children: Vec<OrderIntent> = state
+            .orders
+            .values()
+            .filter(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&strategy_id)
+                    && !order.state.is_terminal()
+            })
+            .copied()
+            .collect();
+        children.sort_by_key(|order| order.id);
+        assert!(children.len() >= count);
+        children.truncate(count);
+        for (index, child) in children.iter().enumerate() {
+            let engine_sequence = first_sequence + index as u64;
+            let bound = state.apply(&LedgerCommand::BindOrder {
+                order_id: child.id,
+                engine_id: 1,
+                engine_sequence,
+            });
+            assert!(matches!(
+                bound.outcome,
+                LedgerOutcome::Applied { .. } | LedgerOutcome::Intent { .. }
+            ));
+            let response = state.apply(&LedgerCommand::ApplyEngineEvents {
+                target: 42,
+                engine_id: 1,
+                events: vec![crate::types::EngineEvent {
+                    event_id: matchengine_raft::match_result::EventId {
+                        log_index: engine_sequence,
+                        ordinal: 0,
+                    },
+                    kind: crate::types::EngineEventKind::Cancelled,
+                    order_sequence: engine_sequence,
+                    counterparty_sequence: None,
+                    previous_sequence: None,
+                    side: OrderSide::Buy,
+                    price: Fixed::ZERO,
+                    volume: Fixed::ZERO,
+                    notional: Fixed::ZERO,
+                    taker_fee: Fixed::ZERO,
+                    taker_fee_leg: crate::types::FeeLeg::Quote,
+                    maker_fee: Fixed::ZERO,
+                    maker_fee_leg: crate::types::FeeLeg::Quote,
+                }],
+            });
+            assert!(
+                matches!(response.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+                "{response:?}"
+            );
+        }
+        children
+    }
+
     #[test]
     fn fill_settlement_replenishes_opposite_child_with_fee_lot_rounding() {
         let mut state = enabled_state();
@@ -2977,6 +3344,287 @@ mod tests {
         assert_eq!(drained.fence_target, crate::grid::FENCE_NONE);
         assert_eq!(drained.cancelled_qty, SCALE * 769 / 100 * 8);
         assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn grid_child_reconcile_repairs_fully_cancelled_children_and_is_idempotent() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let baseline = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(baseline.working_children, 8);
+        let cancelled = cancel_grid_children(&mut state, 1, 8, 1);
+        let expected_cancelled_qty = state.grid_strategies.get(&1).unwrap().cancelled_qty;
+        // Recreate the pre-reconciliation record: the orders are terminal,
+        // but the grid still carries its activation counters and no fence.
+        state.grid_strategies.insert(1, baseline.clone());
+
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: baseline.revision + 1
+            }
+        );
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_PAUSED);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(record.working_children, 0);
+        assert_eq!(record.cancelled_qty, expected_cancelled_qty);
+        assert_eq!(record.pending_action, None);
+        assert_eq!(record.halt_reason, None);
+        assert_eq!(
+            record.stop_reason,
+            Some(reason_code(core_types::StopReason::ChildMissing))
+        );
+        assert_eq!(record.updated_seq, state.seq);
+        assert!(cancelled.iter().all(|child| {
+            state
+                .orders
+                .get(&child.id)
+                .is_some_and(|order| order.state == OrderState::Cancelled)
+        }));
+        assert_eq!(state.orders.len(), 8);
+        assert_eq!(state.validate(), Ok(()));
+
+        let revision = record.revision;
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision
+            }
+        );
+        assert_eq!(state.grid_strategies.get(&1).unwrap(), &record);
+        assert_eq!(
+            state
+                .apply(&LedgerCommand::ReconcileGridChildren {
+                    user: 8,
+                    strategy_id: 1,
+                })
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridInvalid
+            }
+        );
+
+        let resumed = state.apply(&LedgerCommand::ResumeGrid {
+            user: 7,
+            strategy_id: 1,
+            client_command_id: "resume-after-reconcile".to_string(),
+        });
+        assert_eq!(
+            resumed.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: baseline.revision + 2
+            }
+        );
+        let resumed = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(resumed.status, STATUS_ACTIVE);
+        assert_eq!(resumed.working_children, 8);
+        assert_eq!(resumed.pending_action, None);
+        assert_eq!(resumed.halt_reason, None);
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn grid_child_reconcile_fences_partial_loss_and_acknowledges_after_drain() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let baseline = state.grid_strategies.get(&1).unwrap().clone();
+        let cancelled = cancel_grid_children(&mut state, 1, 3, 1);
+        state.grid_strategies.insert(1, baseline.clone());
+
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: baseline.revision + 1
+            }
+        );
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.fence_target, crate::grid::FENCE_PAUSE);
+        assert_eq!(record.working_children, 5);
+        let pending = record.pending_action.expect("child-missing pending");
+        assert_eq!(pending.kind, PENDING_CHILD_MISSING);
+        assert_eq!(pending.revision, baseline.revision);
+        assert_eq!(
+            pending.level,
+            decode_grid_order_id(cancelled[0].id).map(|(_, level, _)| level)
+        );
+        assert_eq!(pending.side, Some(pending_side_code(cancelled[0].side)));
+        assert_eq!(pending.qty, cancelled[0].volume.raw());
+        assert_eq!(pending.price, cancelled[0].price.raw());
+        let queued_cancels = state
+            .outbox
+            .iter()
+            .filter(|((order_id, kind), outbox)| {
+                *kind == OutboxKind::Cancel
+                    && outbox.state == OutboxState::Pending
+                    && state
+                        .orders
+                        .get(order_id)
+                        .is_some_and(|order| !order.state.is_terminal())
+            })
+            .count();
+        assert_eq!(queued_cancels, 5);
+
+        let remaining = cancel_grid_children(&mut state, 1, 5, 4);
+        assert_eq!(remaining.len(), 5);
+        let drained = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(drained.status, STATUS_PAUSED);
+        assert_eq!(drained.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(drained.working_children, 0);
+        assert_eq!(
+            drained.pending_action.as_ref().map(|pending| pending.kind),
+            Some(PENDING_CHILD_MISSING)
+        );
+        assert_eq!(
+            drained.halt_reason,
+            Some(reason_code(core_types::StopReason::ChildMissing))
+        );
+
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: drained.revision
+            }
+        );
+        let acknowledged = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(acknowledged.status, STATUS_PAUSED);
+        assert_eq!(acknowledged.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(acknowledged.working_children, 0);
+        assert_eq!(acknowledged.pending_action, None);
+        assert_eq!(acknowledged.halt_reason, None);
+        assert_eq!(acknowledged.revision, drained.revision);
+        assert_eq!(acknowledged.updated_seq, state.seq);
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn grid_child_reconcile_repairs_undercount_without_fencing() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let baseline = state.grid_strategies.get(&1).unwrap().clone();
+        state.grid_strategies.get_mut(&1).unwrap().working_children = 0;
+
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: baseline.revision
+            }
+        );
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.working_children, baseline.working_children);
+        assert_eq!(record.status, STATUS_ACTIVE);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(record.pending_action, None);
+        assert_eq!(record.revision, baseline.revision);
+        assert!(
+            state
+                .outbox
+                .keys()
+                .all(|(_, kind)| *kind != OutboxKind::Cancel)
+        );
+        assert_eq!(state.validate(), Ok(()));
+
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: baseline.revision
+            }
+        );
+        assert_eq!(state.grid_strategies.get(&1).unwrap(), &record);
+    }
+
+    #[test]
+    fn grid_child_reconcile_completes_legacy_stopping_drain() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let fence = state.apply(&LedgerCommand::FenceGrid {
+            user: 7,
+            strategy_id: 1,
+            fence_target: crate::grid::FENCE_STOP,
+            reason: reason_code(core_types::StopReason::UserStop),
+            client_command_id: "stop-stale-drain".to_string(),
+        });
+        assert!(matches!(fence.outcome, LedgerOutcome::Grid { .. }));
+        let stopping = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(stopping.status, STATUS_STOPPING);
+        assert_eq!(stopping.working_children, 8);
+        let cancelled = cancel_grid_children(&mut state, 1, 8, 1);
+        let expected_cancelled_qty = state.grid_strategies.get(&1).unwrap().cancelled_qty;
+        // The current event path would already have stopped this grid. Put
+        // back the post-fence record while keeping the terminal children.
+        state.grid_strategies.insert(1, stopping.clone());
+
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: stopping.revision
+            }
+        );
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_STOPPED);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(record.working_children, 0);
+        assert_eq!(record.cancelled_qty, expected_cancelled_qty);
+        assert_eq!(record.pending_action, None);
+        assert_eq!(record.halt_reason, None);
+        assert_eq!(record.terminal_seq, Some(state.seq));
+        assert!(cancelled.iter().all(|child| {
+            state
+                .orders
+                .get(&child.id)
+                .is_some_and(|order| order.state == OrderState::Cancelled)
+        }));
+        assert_eq!(state.validate(), Ok(()));
+
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: stopping.revision
+            }
+        );
+        assert_eq!(state.grid_strategies.get(&1).unwrap(), &record);
     }
 
     #[test]
@@ -3961,5 +4609,267 @@ mod tests {
                 .get(&(1, transfer_hash(1, "durable-idempotency-key"))),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn grid_risk_update_is_revisioned_clears_fields_and_is_idempotent() {
+        let mut state = enabled_state();
+        assert_eq!(
+            state
+                .apply(&create_command(Some(gbpusd_reference())))
+                .outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 1
+            }
+        );
+        let before = state.grid_strategies[&1].config_fingerprint;
+        let new_take_profit = SCALE * 130_300 / 100_000;
+        let update = LedgerCommand::UpdateGridRisk {
+            user: 7,
+            strategy_id: 1,
+            take_profit: Some(Some(new_take_profit)),
+            stop_loss: Some(None),
+            range_action: Some(Some(crate::grid::RANGE_ACTION_CLOSE)),
+            expected_revision: 1,
+        };
+        let response = state.apply(&update);
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 2
+            }
+        );
+        let record = &state.grid_strategies[&1];
+        assert_eq!(record.risk.take_profit, Some(new_take_profit));
+        assert_eq!(record.risk.stop_loss, None);
+        assert_eq!(
+            record.risk.range_action,
+            Some(crate::grid::RANGE_ACTION_CLOSE)
+        );
+        assert_eq!(record.revision, 2);
+        assert_eq!(record.updated_seq, response.seq);
+        assert_ne!(record.config_fingerprint, before);
+        assert_eq!(state.validate(), Ok(()));
+
+        // Repeating the same values at the committed revision is a no-op and
+        // does not allocate another revision.
+        let noop = state.apply(&LedgerCommand::UpdateGridRisk {
+            user: 7,
+            strategy_id: 1,
+            take_profit: Some(Some(new_take_profit)),
+            stop_loss: Some(None),
+            range_action: Some(Some(crate::grid::RANGE_ACTION_CLOSE)),
+            expected_revision: 2,
+        });
+        assert_eq!(
+            noop.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 2
+            }
+        );
+        assert_eq!(state.grid_strategies[&1].revision, 2);
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn grid_risk_update_requires_current_revision_live_state_and_valid_levels() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let revision = state.grid_strategies[&1].revision;
+        let risk = state.grid_strategies[&1].risk;
+        assert_eq!(
+            state
+                .apply(&LedgerCommand::UpdateGridRisk {
+                    user: 7,
+                    strategy_id: 1,
+                    take_profit: Some(Some(SCALE * 130_300 / 100_000)),
+                    stop_loss: None,
+                    range_action: None,
+                    expected_revision: revision + 1,
+                })
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridState
+            }
+        );
+        assert_eq!(state.grid_strategies[&1].revision, revision);
+        assert_eq!(state.grid_strategies[&1].risk, risk);
+        // Non-tick TP, wrong-side TP, an unknown range action and an empty
+        // update are rejected without changing the strategy.
+        for command in [
+            LedgerCommand::UpdateGridRisk {
+                user: 7,
+                strategy_id: 1,
+                take_profit: Some(Some(SCALE * 130_200 / 100_000 + 1)),
+                stop_loss: None,
+                range_action: None,
+                expected_revision: revision,
+            },
+            LedgerCommand::UpdateGridRisk {
+                user: 7,
+                strategy_id: 1,
+                take_profit: Some(Some(SCALE * 129_900 / 100_000)),
+                stop_loss: None,
+                range_action: None,
+                expected_revision: revision,
+            },
+            LedgerCommand::UpdateGridRisk {
+                user: 7,
+                strategy_id: 1,
+                take_profit: None,
+                stop_loss: None,
+                range_action: Some(Some(9)),
+                expected_revision: revision,
+            },
+            LedgerCommand::UpdateGridRisk {
+                user: 7,
+                strategy_id: 1,
+                take_profit: None,
+                stop_loss: None,
+                range_action: None,
+                expected_revision: revision,
+            },
+        ] {
+            assert_eq!(
+                state.apply(&command).outcome,
+                LedgerOutcome::Rejected {
+                    code: LedgerErrorCode::GridInvalid
+                }
+            );
+        }
+        assert_eq!(state.grid_strategies[&1].revision, revision);
+        assert_eq!(state.grid_strategies[&1].risk, risk);
+
+        // A fenced, non-live strategy cannot change risk until it is paused/
+        // resumed through the normal lifecycle.
+        let fenced = state.apply(&LedgerCommand::FenceGrid {
+            user: 7,
+            strategy_id: 1,
+            fence_target: crate::grid::FENCE_CLOSE,
+            reason: reason_code(core_types::StopReason::UserClose),
+            client_command_id: "close-before-risk-edit".to_string(),
+        });
+        let revision = state.grid_strategies[&1].revision;
+        assert!(matches!(fenced.outcome, LedgerOutcome::Grid { .. }));
+        assert_eq!(
+            state
+                .apply(&LedgerCommand::UpdateGridRisk {
+                    user: 7,
+                    strategy_id: 1,
+                    take_profit: Some(Some(SCALE * 130_300 / 100_000)),
+                    stop_loss: None,
+                    range_action: None,
+                    expected_revision: revision,
+                })
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridState
+            }
+        );
+    }
+
+    #[test]
+    fn grid_risk_update_enforces_fingerprint_and_tp_bucket_caps() {
+        let risk = GridRisk {
+            take_profit: Some(SCALE * 131_200 / 100_000),
+            stop_loss: Some(SCALE * 128_800 / 100_000),
+            range_action: Some(crate::grid::RANGE_ACTION_PAUSE),
+            exit_slippage_bps: 50,
+        };
+        let params = gbpusd_params();
+
+        // TP bucket cap: both grids are admitted in separate buckets, then
+        // editing the first into the second's bucket is rejected.
+        let mut state = enabled_state();
+        state.apply(&admission_policy_command(1, 1_000));
+        state.apply(&create_command(Some(gbpusd_reference())));
+        assert_eq!(
+            state
+                .apply(&custom_create(
+                    "second-tp-bucket",
+                    params.clone(),
+                    risk,
+                    Some(gbpusd_reference()),
+                    None,
+                ))
+                .outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 2,
+                revision: 1
+            }
+        );
+        let revision = state.grid_strategies[&1].revision;
+        assert_eq!(
+            state
+                .apply(&LedgerCommand::UpdateGridRisk {
+                    user: 7,
+                    strategy_id: 1,
+                    take_profit: Some(Some(SCALE * 131_250 / 100_000)),
+                    stop_loss: None,
+                    range_action: None,
+                    expected_revision: revision,
+                })
+                .outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridCrowding
+            }
+        );
+        assert_eq!(state.grid_strategies[&1].revision, revision);
+        assert_eq!(state.grid_strategies[&1].risk, default_risk());
+
+        // Fingerprint cap: with a larger TP/SL bucket budget, the same edit is
+        // rejected because it would duplicate the second grid's full config.
+        let mut state = enabled_state();
+        state.apply(&LedgerCommand::SetGridAdmissionPolicy {
+            enabled: true,
+            max_grids_per_user: 10,
+            max_children_per_grid: 8,
+            max_active_grids: 100,
+            max_grids_per_symbol: 10,
+            max_same_fingerprint: 1,
+            max_trigger_bucket: 10,
+            max_tp_sl_bucket: 10,
+            price_bucket_ticks: 1_000,
+            max_grid_children_per_user: 100,
+            max_grid_children_per_symbol: 100,
+            reserved_risk_slots: 2,
+            entries_enabled: true,
+        });
+        state.apply(&create_command(Some(gbpusd_reference())));
+        assert_eq!(
+            state
+                .apply(&custom_create(
+                    "second-fingerprint",
+                    params,
+                    risk,
+                    Some(gbpusd_reference()),
+                    None,
+                ))
+                .outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 2,
+                revision: 1
+            }
+        );
+        let revision = state.grid_strategies[&1].revision;
+        let duplicate = LedgerCommand::UpdateGridRisk {
+            user: 7,
+            strategy_id: 1,
+            take_profit: Some(Some(risk.take_profit.unwrap())),
+            stop_loss: Some(Some(risk.stop_loss.unwrap())),
+            range_action: Some(Some(crate::grid::RANGE_ACTION_PAUSE)),
+            expected_revision: revision,
+        };
+        assert_eq!(
+            state.apply(&duplicate).outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::GridCrowding
+            }
+        );
+        assert_eq!(state.grid_strategies[&1].revision, revision);
+        assert_eq!(state.validate(), Ok(()));
     }
 }

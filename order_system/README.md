@@ -735,6 +735,22 @@ bind/confirm entry to become visible (adaptive 250 µs→1 ms through the bind w
 2/5/10 ms, up to ~28 ms; amended events
 probe both the new and previous sequence) before falling back to a fresh engine-book owner read;
 that book-only fallback leaves `clientOrderId`/`intentId` empty rather than fabricating `"0"`.
+Spot grid pages opt into an additive `GRID_SNAPSHOT`/`GRID_UPDATE`/`GRID_ALERT` projection on the
+same desk socket with `grid=1` (spot targets with a grid ledger only). `grid_limit` bounds cursor
+replay and `afterSeq` is the grid cursor; one shared poll per `(target,user)` diffs the ledger
+grid list on an adaptive 1–5 s cadence, is woken by `EventHub` pages, retains state for 30 s after
+the last subscriber and keeps the most recent 512 frames. Too large a replay, a trimmed or
+out-of-range cursor, or an expired watcher sends lowercase `resync` (`grid_gap`/`grid_trimmed`)
+followed by a fresh snapshot. `GRID_UPDATE` replaces one grid on the list and carries its
+`changes` tags and complete current alerts; the spot MVP alert kinds are `pending_action`,
+`close_blocked`, `drain`, `failed`, `risk_exit` and `dormant`. `PATCH /api/v1/grids/{strategy_id}`
+submits the revisioned TP/SL/range edit with `target`, `user_id` and `expected_revision`;
+omitted fields stay unchanged and explicit `null` clears. Every spot voter must run the appended
+ledger command before BFF replicas accept this route. The existing
+`POST /api/v1/grids/{strategy_id}/reconcile` action rebuilds `working_children` and a cancelled
+quantity floor from retained child orders, fences active grids with missing children, completes
+stopping drains, and clears a resolved child-missing pause/halt so the normal resume path can
+place a fresh ladder. It never places orders itself.
 The options stream adds `afterSeq`/`cursor` reconnect
 replay over a bounded per-user ring (`seq`/`fid` dedupe; `RESYNC` + `SNAPSHOT` when the cursor is
 out of range). Every desk and options private socket shares one limiter: the global ceiling
@@ -751,6 +767,8 @@ drain. `GET /metrics` exposes shared-poll/event-hub/subscriber/rejection gauges 
 `order_http_rejected_draining_total`, `order_private_socket_drain_total`,
 `order_private_socket_shared_cap_backend{backend="nats"|"local"}`,
 `order_private_socket_shared_cap_degraded_total`,
+`order_private_grid_accounts`, `order_private_grid_subscribers`, `order_private_grid_polls_total`,
+`order_private_grid_frames_total`,
 `order_listen_key_backend{backend="nats"|"local"}`, `order_listen_key_errors_total`,
 `order_rate_limit_backend{backend="nats"|"local"}`, `order_rate_limit_degraded_total`,
 `order_latency_nanoseconds{hop,quantile}`, `order_latency_max_nanoseconds{hop}` and

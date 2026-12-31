@@ -130,9 +130,9 @@ The runner never asserts on internal/legacy routes, internal ledger gRPC, operat
 
 ## Manifest, profile and Phase 0–3 coverage
 
-- `manifests/routes.json` contains all **131** public product/stream routes extracted from
+- `manifests/routes.json` contains all **143** public product/stream routes extracted from
   `order_system/src/*.rs` (4 internal `/health`, `/ready`, `/metrics` and `/latency/status`
-  routes excluded): **125 implemented, 11 planned, 6 excluded, 0 unowned**. Every route has at least
+  routes excluded): **125 implemented, 12 planned, 6 excluded, 0 unowned**. Every route has at least
   one case ID or an explicit exclusion reason and sorted `implemented_case_ids`. WebSocket stream
   routes and the operator `/api/v1/symbol` route are excluded with reasons. `API-CON-01` and
   `--check-contract` (`./tests/api/run-all.sh contract`) fail if source and manifest diverge. The

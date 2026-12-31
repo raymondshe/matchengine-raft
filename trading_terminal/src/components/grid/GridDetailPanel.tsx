@@ -8,20 +8,30 @@ import { formatAmount } from "../../lib/format";
 import { createSingleFlight, type SingleFlight } from "../../lib/refresh";
 import { formatLocalDateTime } from "../../lib/time";
 import {
+  buildGridRiskUpdateBody,
   getGridDetail,
   getGridFills,
   getGridOrders,
   getGridPnl,
+  gridDrainStatus,
+  gridRiskDraftFrom,
+  gridRiskDraftMatches,
+  gridRiskReference,
   formatGridPriceText,
   getGridTransfers,
   gridOrderIsTerminal,
   gridOrderStateLabel,
   pnlTone,
   shortGridId,
+  updateGridRisk,
+  validateGridRiskDraft,
+  type GridAlert,
   type GridDetail,
   type GridFillPage,
   type GridOrderPage,
   type GridPnl,
+  type GridRiskFormValues,
+  type GridRules,
   type GridTransferPage,
   type GridView,
 } from "../../lib/grid";
@@ -33,10 +43,11 @@ interface Props {
   priceDecimals: number;
   baseAsset: string;
   quoteAsset: string;
+  rules: GridRules | null;
   refreshNonce: number;
+  alerts: GridAlert[];
   onClose: () => void;
-  onError: (message: string | null) => void;
-  onChanged: () => Promise<void>;
+  onGridUpdated: (grid: GridView) => void;
 }
 
 type DetailTab = "orders" | "fills" | "pnl" | "transfers" | "ladder";
@@ -72,10 +83,11 @@ export function GridDetailPanel({
   priceDecimals,
   baseAsset,
   quoteAsset,
+  rules,
   refreshNonce,
+  alerts,
   onClose,
-  onError,
-  onChanged,
+  onGridUpdated,
 }: Props) {
   const strategyId = grid.strategy_id;
   const [tab, setTab] = useState<DetailTab>("orders");
@@ -88,10 +100,34 @@ export function GridDetailPanel({
   const [loading, setLoading] = useState(false);
   const [moreBusy, setMoreBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [riskDraft, setRiskDraft] = useState<GridRiskFormValues>(() =>
+    gridRiskDraftFrom(grid),
+  );
+  const [riskErrors, setRiskErrors] = useState<
+    Partial<Record<"takeProfitPrice" | "stopLossPrice" | "rangeAction", string>>
+  >({});
+  const [riskBusy, setRiskBusy] = useState(false);
+  const [riskMessage, setRiskMessage] = useState<string | null>(null);
   const latestRequest = useRef(0);
   const requestContext = useRef({ target, userId, strategyId, tab, orderFilter });
   requestContext.current = { target, userId, strategyId, tab, orderFilter };
   const loaderRef = useRef<SingleFlight<GridDetailRequest> | null>(null);
+  const riskDirtyRef = useRef(false);
+
+  const drain = gridDrainStatus(grid);
+  const riskReference = gridRiskReference(grid);
+  const riskMode =
+    grid.mode === "short" ? "short" : grid.mode === "neutral" ? "neutral" : "long";
+  const riskValidation = useMemo(
+    () =>
+      rules
+        ? validateGridRiskDraft(riskDraft, rules, riskReference, riskMode)
+        : { ok: false, errors: {} },
+    [riskDraft, riskReference, riskMode, rules],
+  );
+  const riskUnchanged = gridRiskDraftMatches(riskDraft, grid);
+  const riskEditable =
+    (grid.status === "active" || grid.status === "armed") && rules !== null;
   if (!loaderRef.current) {
     loaderRef.current = createSingleFlight<GridDetailRequest>(async (request) => {
       const current = () => request.token === latestRequest.current;
@@ -140,6 +176,41 @@ export function GridDetailPanel({
     void loaderRef.current?.run(request);
   }, []);
 
+  const setRiskField = (field: keyof GridRiskFormValues, value: string) => {
+    riskDirtyRef.current = true;
+    setRiskDraft((current) => ({ ...current, [field]: value }) as GridRiskFormValues);
+    setRiskErrors((current) => ({ ...current, [field]: undefined }));
+    setRiskMessage(null);
+  };
+
+  const resetRisk = () => {
+    riskDirtyRef.current = false;
+    setRiskDraft(gridRiskDraftFrom(grid));
+    setRiskErrors({});
+    setRiskMessage(null);
+  };
+
+  const saveRisk = async () => {
+    if (!rules || riskBusy || riskUnchanged || !riskValidation.ok) return;
+    setRiskBusy(true);
+    setRiskMessage(null);
+    setRiskErrors({});
+    try {
+      const updated = await updateGridRisk(
+        strategyId,
+        buildGridRiskUpdateBody(target, userId, grid, riskDraft),
+      );
+      riskDirtyRef.current = false;
+      setRiskDraft(gridRiskDraftFrom(updated));
+      setRiskMessage("Risk controls saved.");
+      onGridUpdated(updated);
+    } catch (caught) {
+      setRiskMessage(messageOf(caught));
+    } finally {
+      setRiskBusy(false);
+    }
+  };
+
   // Drop the previous strategy's rows as soon as the selection changes.
   useEffect(() => {
     setDetail(null);
@@ -153,6 +224,14 @@ export function GridDetailPanel({
   useEffect(() => {
     load();
   }, [tab, orderFilter, strategyId, target, userId, grid.updated_seq, grid.revision, refreshNonce, load]);
+
+  // Follow stream/PATCH updates while the editor is untouched, but never
+  // overwrite a draft the user has already changed.
+  useEffect(() => {
+    if (riskDirtyRef.current) return;
+    setRiskDraft(gridRiskDraftFrom(grid));
+    setRiskErrors({});
+  }, [grid.take_profit_price, grid.stop_loss_price, grid.range_action]);
 
   const loadMoreOrders = async () => {
     if (!orders?.has_more || orders.next_before_seq === null || moreBusy || loading) return;
@@ -265,8 +344,16 @@ export function GridDetailPanel({
             {grid.symbol} · Grid #{grid.strategy_id}
           </h3>
           <p>
-            {grid.spacing} · rev {grid.revision} · ref{" "}
-            {grid.reference_price ? formatAmount(grid.reference_price) : "awaiting trigger"} · created{" "}
+            {grid.spacing} · rev {grid.revision} ·{" "}
+            {grid.reference_price
+              ? `ref ${formatGridPriceText(grid.reference_price, priceDecimals)}`
+              : grid.start_trigger_price
+                ? `trigger ${grid.start_trigger_direction ?? "above"} ${formatGridPriceText(
+                    grid.start_trigger_price,
+                    priceDecimals,
+                  )}`
+                : "awaiting trigger"}{" "}
+            · created{" "}
             {formatLocalDateTime(grid.created_ts_ms)}
           </p>
         </div>
@@ -275,6 +362,26 @@ export function GridDetailPanel({
           {actions}
         </div>
       </header>
+
+      {drain ? (
+        <div
+          className={`grid-drain-status ${drain.active ? "active" : "done"}`}
+          role="status"
+        >
+          <strong>{drain.label}</strong>
+          <span>{drain.detail}</span>
+        </div>
+      ) : null}
+      {alerts.length > 0 ? (
+        <ul className="grid-alerts" aria-label="Grid alerts">
+          {alerts.map((alert) => (
+            <li key={alert.alertId} className={`grid-alert ${alert.severity}`}>
+              <strong>{alert.kind.replaceAll("_", " ")}</strong>
+              <span>{alert.message}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
 
       {grid.pending_action ? (
         <div className="grid-detail-alert" role="status">
@@ -285,10 +392,117 @@ export function GridDetailPanel({
               ? ` · level ${grid.pending_action.level}`
               : ""}
             {grid.pending_action.side ? ` · ${grid.pending_action.side}` : ""}
-            {` · qty ${formatAmount(grid.pending_action.qty)} · price ${formatAmount(grid.pending_action.price)}`}
+            {` · qty ${formatAmount(grid.pending_action.qty)} · price ${formatGridPriceText(
+              grid.pending_action.price,
+              priceDecimals,
+            )}`}
           </span>
         </div>
       ) : null}
+
+      <details className="grid-risk-editor" open>
+        <summary>
+          <span>TP/SL &amp; range controls</span>
+          <span className="grid-risk-current">
+            {grid.take_profit_price
+              ? `TP ${formatGridPriceText(grid.take_profit_price, priceDecimals)}`
+              : "No TP"}{" "}
+            ·{" "}
+            {grid.stop_loss_price
+              ? `SL ${formatGridPriceText(grid.stop_loss_price, priceDecimals)}`
+              : "No SL"}{" "}
+            · {grid.range_action ?? "no range exit"}
+          </span>
+        </summary>
+        {riskEditable ? (
+          <form
+            className="grid-risk-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveRisk();
+            }}
+          >
+            <label htmlFor={`grid-tp-${strategyId}`}>
+              Take profit
+              <input
+                id={`grid-tp-${strategyId}`}
+                value={riskDraft.takeProfitPrice}
+                onChange={(event) => setRiskField("takeProfitPrice", event.target.value)}
+                inputMode="decimal"
+                placeholder="Optional exact price"
+                aria-invalid={Boolean(riskErrors.takeProfitPrice)}
+              />
+            </label>
+            {riskErrors.takeProfitPrice ? (
+              <small className="grid-risk-error" role="alert">
+                {riskErrors.takeProfitPrice}
+              </small>
+            ) : null}
+            <label htmlFor={`grid-sl-${strategyId}`}>
+              Stop loss
+              <input
+                id={`grid-sl-${strategyId}`}
+                value={riskDraft.stopLossPrice}
+                onChange={(event) => setRiskField("stopLossPrice", event.target.value)}
+                inputMode="decimal"
+                placeholder="Optional exact price"
+                aria-invalid={Boolean(riskErrors.stopLossPrice)}
+              />
+            </label>
+            {riskErrors.stopLossPrice ? (
+              <small className="grid-risk-error" role="alert">
+                {riskErrors.stopLossPrice}
+              </small>
+            ) : null}
+            <label htmlFor={`grid-range-${strategyId}`}>
+              Range exit
+              <select
+                id={`grid-range-${strategyId}`}
+                value={riskDraft.rangeAction}
+                onChange={(event) => setRiskField("rangeAction", event.target.value)}
+              >
+                <option value="">Disabled</option>
+                <option value="pause">Pause</option>
+                <option value="close">Close</option>
+              </select>
+            </label>
+            {riskErrors.rangeAction ? (
+              <small className="grid-risk-error" role="alert">
+                {riskErrors.rangeAction}
+              </small>
+            ) : null}
+            <div className="grid-risk-actions">
+              <button
+                type="submit"
+                className="grid-action-btn primary"
+                disabled={riskBusy || riskUnchanged || !riskValidation.ok || !rules}
+              >
+                {riskBusy ? "Saving…" : "Save risk controls"}
+              </button>
+              <button
+                type="button"
+                className="grid-ghost-btn"
+                disabled={riskBusy || riskUnchanged}
+                onClick={resetRisk}
+              >
+                Reset
+              </button>
+            </div>
+            {riskMessage ? (
+              <p
+                className={`grid-risk-message ${riskMessage === "Risk controls saved." ? "good" : "bad"}`}
+                role="status"
+              >
+                {riskMessage}
+              </p>
+            ) : null}
+          </form>
+        ) : (
+          <p className="grid-risk-readonly">
+            Risk controls are editable while the strategy is active or armed.
+          </p>
+        )}
+      </details>
 
       <div className="grid-detail-summary">
         <div>
@@ -548,10 +762,7 @@ export function GridDetailPanel({
                   type="button"
                   className="grid-ghost-btn"
                   disabled={loading}
-                  onClick={() => {
-                    onError(null);
-                    void onChanged();
-                  }}
+                  onClick={load}
                 >
                   Refresh PnL
                 </button>

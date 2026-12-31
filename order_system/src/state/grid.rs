@@ -17,6 +17,7 @@ use crate::grid::GridOrderPage;
 use crate::grid::GridPnlJson;
 use crate::grid::GridPolicyJson;
 use crate::grid::GridPolicyRequest;
+use crate::grid::GridRiskUpdateRequest;
 use crate::grid::GridSymbolView;
 use crate::grid::GridTargetJson;
 use crate::grid::GridTransferPage;
@@ -176,7 +177,7 @@ async fn grid_mid_price(backend: &EngineBackend) -> Option<Fixed> {
 
 impl EngineBackend {
     /// The spot ledger handle used by spot grid commands.
-    fn grid_ledger(&self) -> Result<&LedgerEnforcement, ApiError> {
+    pub(crate) fn grid_ledger(&self) -> Result<&LedgerEnforcement, ApiError> {
         if self.product != Product::Spot {
             return Err(ApiError::bad_request("grid MVP supports only spot targets"));
         }
@@ -669,7 +670,51 @@ impl DemoApp {
             .await
     }
 
-    /// Pause/resume/stop/close a grid strategy owned by the user.
+    fn grid_action_command(
+        action: &str,
+        user: u64,
+        strategy_id: u64,
+        command_id: String,
+    ) -> Result<LedgerCommand, ApiError> {
+        let command = match action {
+            "pause" => LedgerCommand::FenceGrid {
+                user,
+                strategy_id,
+                fence_target: 1,
+                reason: 3,
+                client_command_id: command_id,
+            },
+            "stop" => LedgerCommand::FenceGrid {
+                user,
+                strategy_id,
+                fence_target: 2,
+                reason: 4,
+                client_command_id: command_id,
+            },
+            "close" => LedgerCommand::FenceGrid {
+                user,
+                strategy_id,
+                fence_target: 3,
+                reason: 5,
+                client_command_id: command_id,
+            },
+            "resume" => LedgerCommand::ResumeGrid {
+                user,
+                strategy_id,
+                client_command_id: command_id,
+            },
+            "reconcile" => LedgerCommand::ReconcileGridChildren { user, strategy_id },
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unknown grid action {other:?}; expected pause, resume, stop, close or reconcile"
+                )));
+            }
+        };
+        Ok(command)
+    }
+
+    /// Pause/resume/stop/close a grid strategy owned by the user, or reconcile
+    /// its child-order bookkeeping after missed terminal events.
     pub async fn grid_action(
         &self,
         target: &str,
@@ -699,40 +744,136 @@ impl DemoApp {
             .client_command_id
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| format!("grid-{action}-{strategy_id}-{}", now_ms()));
-        let command = match action {
-            "pause" => LedgerCommand::FenceGrid {
-                user: request.user_id,
-                strategy_id,
-                fence_target: 1,
-                reason: 3,
-                client_command_id: command_id,
-            },
-            "stop" => LedgerCommand::FenceGrid {
-                user: request.user_id,
-                strategy_id,
-                fence_target: 2,
-                reason: 4,
-                client_command_id: command_id,
-            },
-            "close" => LedgerCommand::FenceGrid {
-                user: request.user_id,
-                strategy_id,
-                fence_target: 3,
-                reason: 5,
-                client_command_id: command_id,
-            },
-            "resume" => LedgerCommand::ResumeGrid {
-                user: request.user_id,
-                strategy_id,
-                client_command_id: command_id,
-            },
-            other => {
-                return Err(ApiError::bad_request(format!(
-                    "unknown grid action {other:?}; expected pause, resume, stop or close"
-                )));
+        let command = Self::grid_action_command(action, request.user_id, strategy_id, command_id)?;
+        ledger.grid_submit(request.user_id, command).await?;
+        self.grid_find(&info, ledger, request.user_id, strategy_id)
+            .await
+    }
+
+    /// Revisioned TP/SL/range-action edit. Omitted fields stay unchanged and
+    /// an explicit `null` clears a field; the ledger validates the rest.
+    pub async fn grid_update_risk(
+        &self,
+        target: &str,
+        strategy_id: u64,
+        request: GridRiskUpdateRequest,
+    ) -> Result<GridJson, ApiError> {
+        if request.take_profit_price.is_none()
+            && request.stop_loss_price.is_none()
+            && request.range_action.is_none()
+        {
+            return Err(ApiError::bad_request(
+                "at least one of take_profit_price, stop_loss_price or range_action is required",
+            ));
+        }
+        let (backend, info, current) = self
+            .grid_lookup(target, request.user_id, strategy_id)
+            .await?;
+        let ledger = backend.grid_ledger()?;
+        let tick = info.price_tick.raw();
+        let take_profit = request
+            .take_profit_price
+            .map(|value| value.map(|price| price.raw()));
+        let stop_loss = request
+            .stop_loss_price
+            .map(|value| value.map(|price| price.raw()));
+        let range_action = match request.range_action {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(name)) => {
+                let code = match name.trim().to_ascii_lowercase().as_str() {
+                    "pause" => 0,
+                    "close" => 1,
+                    _ => {
+                        return Err(ApiError::bad_request(format!(
+                            "unsupported range_action {name:?}; expected pause, close or null"
+                        )));
+                    }
+                };
+                Some(Some(code))
             }
         };
-        ledger.grid_submit(request.user_id, command).await?;
+        let mut effective = current.risk;
+        if let Some(value) = take_profit {
+            effective.take_profit = value;
+        }
+        if let Some(value) = stop_loss {
+            effective.stop_loss = value;
+        }
+        if let Some(value) = range_action {
+            effective.range_action = value;
+        }
+        for (label, value) in [
+            ("take_profit_price", effective.take_profit),
+            ("stop_loss_price", effective.stop_loss),
+        ] {
+            let Some(price) = value else {
+                continue;
+            };
+            if price <= 0 {
+                return Err(ApiError::bad_request(format!("{label} must be positive")));
+            }
+            if tick <= 0 || price % tick != 0 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "grid_precision",
+                    format!("{label} must align to the {} price tick", info.price_tick),
+                ));
+            }
+        }
+        if let Some(reference) = current
+            .reference
+            .or(current.trigger.map(|trigger| trigger.price))
+        {
+            let short = current.params.mode == 1;
+            if effective.take_profit.is_some_and(|price| {
+                if short {
+                    price >= reference
+                } else {
+                    price <= reference
+                }
+            }) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "grid_invalid",
+                    if short {
+                        "take_profit_price must be below the reference for a short grid"
+                    } else {
+                        "take_profit_price must be above the reference for a long grid"
+                    },
+                ));
+            }
+            if effective.stop_loss.is_some_and(|price| {
+                if short {
+                    price <= reference
+                } else {
+                    price >= reference
+                }
+            }) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "grid_invalid",
+                    if short {
+                        "stop_loss_price must be above the reference for a short grid"
+                    } else {
+                        "stop_loss_price must be below the reference for a long grid"
+                    },
+                ));
+            }
+        }
+        ledger
+            .grid_submit(
+                request.user_id,
+                LedgerCommand::UpdateGridRisk {
+                    user: request.user_id,
+                    strategy_id,
+                    take_profit,
+                    stop_loss,
+                    range_action,
+                    expected_revision: request.expected_revision,
+                },
+            )
+            .await?;
         self.grid_find(&info, ledger, request.user_id, strategy_id)
             .await
     }
@@ -834,5 +975,50 @@ impl DemoApp {
             .await?;
         let (view, _) = ledger.grid_list(user).await?;
         Ok(GridPolicyJson::from(&view.policy))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_action_commands_cover_lifecycle_and_reconcile() {
+        assert!(matches!(
+            DemoApp::grid_action_command("pause", 7, 3, "pause-1".into()),
+            Ok(LedgerCommand::FenceGrid {
+                fence_target: 1,
+                reason: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            DemoApp::grid_action_command("stop", 7, 3, "stop-1".into()),
+            Ok(LedgerCommand::FenceGrid {
+                fence_target: 2,
+                reason: 4,
+                ..
+            })
+        ));
+        assert!(matches!(
+            DemoApp::grid_action_command("close", 7, 3, "close-1".into()),
+            Ok(LedgerCommand::FenceGrid {
+                fence_target: 3,
+                reason: 5,
+                ..
+            })
+        ));
+        assert!(matches!(
+            DemoApp::grid_action_command("resume", 7, 3, "resume-1".into()),
+            Ok(LedgerCommand::ResumeGrid { .. })
+        ));
+        assert_eq!(
+            DemoApp::grid_action_command("reconcile", 7, 3, "unused".into()).unwrap(),
+            LedgerCommand::ReconcileGridChildren {
+                user: 7,
+                strategy_id: 3
+            }
+        );
+        assert!(DemoApp::grid_action_command("bogus", 7, 3, "bad".into()).is_err());
     }
 }

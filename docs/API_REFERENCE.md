@@ -18,7 +18,7 @@ Deep dives:
 
 The engine's internal Actix/gRPC API is documented separately in [`API.md`](./API.md). The product APIs below are the browser/partner-facing surface and never require direct access to an engine or ledger port.
 
-Status: current implementation, 2026-12-17. Spot/perp publish balances, match events and normalized `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames over the unified `/api/v1/private/stream` or `/private/stream` product aliases (`/api/v1/private/assets` remains the wallet-only balance socket); options uses the same aliases and listen-key store. All three products share one process-local or NATS JetStream KV listen-key store and local revocation hooks: `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/listenKey` and the native `/options/v1/private/listen-key` routes create, keepalive and delete keys that validate on any product's private socket, and revocation sends `listenKeyExpired` and closes matching sockets. Options reconnect replays a bounded per-user ring after `afterSeq`/`cursor` with per-frame `seq`/`fid` dedupe and `RESYNC` on a gap; the desk sockets share one adaptive asset poll per `(target,user)`, one match-event watcher per target with exact-once `after_log_index`/`after_ordinal` backfill, and a per-user socket limiter. The options stream sends a bounded 50-order `SNAPSHOT` once then changed-section `OVERVIEW_PATCH` frames with a 4,096-byte single-order regression ceiling. The BFF `/metrics` exposes the private-hub gauges. A page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) and one private socket; only the live browser tab holds them. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
+Status: current implementation, 2026-12-31. Spot/perp publish balances, match events and normalized `executionReport`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` frames over the unified `/api/v1/private/stream` or `/private/stream` product aliases (`/api/v1/private/assets` remains the wallet-only balance socket); spot grid pages can opt into additive `GRID_SNAPSHOT`/`GRID_UPDATE`/`GRID_ALERT` frames on the same desk socket; options uses the same aliases and listen-key store. All three products share one process-local or NATS JetStream KV listen-key store and local revocation hooks: `/api/v3/userDataStream`, `/fapi/v1/listenKey`, `/eapi/v1/listenKey` and the native `/options/v1/private/listen-key` routes create, keepalive and delete keys that validate on any product's private socket, and revocation sends `listenKeyExpired` and closes matching sockets. Options reconnect replays a bounded per-user ring after `afterSeq`/`cursor` with per-frame `seq`/`fid` dedupe and `RESYNC` on a gap; the desk sockets share one adaptive asset poll per `(target,user)`, one match-event watcher per target with exact-once `after_log_index`/`after_ordinal` backfill, and a per-user socket limiter. The grid projection adds one shared ledger-list poll per grid `(target,user)`, a bounded frame ring and cursor/resync handling. The options stream sends a bounded 50-order `SNAPSHOT` once then changed-section `OVERVIEW_PATCH` frames with a 4,096-byte single-order regression ceiling. The BFF `/metrics` exposes the private-hub gauges. A page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) and one private socket; only the live browser tab holds them. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
 
 Contents: [Topology](#1-topology-and-target-selection) · [Conventions](#2-common-conventions) · [Spot](#3-spot-bff) · [Perpetual](#4-perpetual-bff) · [Options](#5-options-bff) · [Public WS](#6-public-market-data-websocket) · [Private WS](#7-private-user-data-websocket-options-and-assets) · [Limits](#8-limits-and-failure-behavior) · [Compatibility](#9-compatibility-summary-and-gaps)
 
@@ -332,8 +332,9 @@ Base path: `http://<bff>/api/v1`. Mutations require the action header (`X-Demo-A
 | `GET` | `/grids/{strategy_id}/transfers?target=…&user_id=…` | Parent↔strategy add/take transfer history separate from trading PnL, cursor-paged by `before_seq` |
 | `POST` | `/grids` | Create and immediately activate a spot grid or arm a start-triggered grid (ledger `CreateGrid`) |
 | `POST` | `/grids/policy` | Operator/lab: update the replicated grid policy and kill switch on every shard of the target cell |
-| `POST` | `/grids/{strategy_id}/{action}` | Grid lifecycle fence: `action` is `pause`, `resume`, `stop` or `close`; body `{target, user_id, client_command_id?}` |
+| `POST` | `/grids/{strategy_id}/{action}` | Grid lifecycle fence: `action` is `pause`, `resume`, `stop` or `close`; body `{target, user_id, client_command_id?}`. `action=reconcile` deterministically repairs stale child-order counters and resolved child-missing pauses from the retained orders |
 | `POST` | `/grids/{strategy_id}/funds/{direction}` | Live parent↔strategy transfer: `direction` is `add` or `take`; body `{target, user_id, asset, amount, client_transfer_id?, expected_revision?}` |
+| `PATCH` | `/grids/{strategy_id}` | Revisioned TP/SL/range-action edit for an armed or active grid; body `{target, user_id, expected_revision, take_profit_price?, stop_loss_price?, range_action?}` with omitted = unchanged and explicit `null` = clear; returns the updated grid |
 | `GET` | `/health`, `/ready` (BFF root, not `/api/v1`) | BFF liveness/readiness |
 
 The spot and perpetual BFF share the same place/cancel/amend/state shapes. The product comes from
@@ -360,8 +361,23 @@ ledger; reads are scoped to the user's ledger shard. Full paths:
   (`max_grid_children_per_user`, `max_grid_children_per_symbol`), dispatcher
   `reserved_risk_slots`, and the `entries_enabled` entry kill switch.
 - `POST /api/v1/grids/{strategy_id}/{action}` — `pause`, `resume`, `stop`, `close`.
+  `action=reconcile` repairs legacy child-order bookkeeping: it rebuilds `working_children`
+  from the actual non-terminal child intents, raises `cancelled_qty` to the retained
+  cancelled/rejected quantity floor, fences an active grid with missing children to pause
+  with `child_missing`, completes an already-stopping drain when possible, and clears a
+  resolved child-missing pause/halt once no live children remain so `resume` can place a
+  fresh ladder. It is idempotent, never places orders, and does not reconstruct historical
+  filled quantity or PnL. The body is `{target, user_id}`; `client_command_id` is ignored
+  for this action.
 - `POST /api/v1/grids/{strategy_id}/funds/{direction}` — `add` or `take` parent↔strategy funds
   (`asset` is the target's base/quote code); pass `client_transfer_id` to retry idempotently.
+- `PATCH /api/v1/grids/{strategy_id}` — update mutable risk fields on an `armed` or `active`
+  grid. The body requires `target`, `user_id` and `expected_revision`; `take_profit_price`,
+  `stop_loss_price` and `range_action` are omitted when unchanged and explicitly `null` to
+  clear. At least one field is required. The ledger rechecks ownership, revision, live state,
+  tick alignment, TP/SL orientation against the reference or armed trigger and the replicated
+  concentration caps before committing the new revision. An unchanged edit returns the current
+  revision. The response is the updated grid.
 - `GET /api/v1/grids/{strategy_id}` — strategy detail plus rebuilt ladder levels.
 - `GET /api/v1/grids/{strategy_id}/levels` — ladder levels with working/dormant state and child counts.
 - `GET /api/v1/grids/{strategy_id}/orders` — managed child orders (`level`, `slice`), filterable
@@ -378,8 +394,10 @@ durable pending-action fences), managed-child protection and `working_children` 
 commit atomically in the same ledger apply entry. Grid status responses expose
 `filled_qty`, `cancelled_qty`, `dormant_levels`, `pending_action`, `last_decision_id` and
 `config_fingerprint`. The terminal Grid workspace supports interactive chart-bound drag controls,
-per-strategy orders/fills/PnL/transfers detail, live refresh triggers from the existing private desk
-stream and shared bot widgets under `components/bots/`; dedicated `GRID_*` stream frames remain #69d.
+per-strategy orders/fills/PnL/transfers detail, a revisioned TP/SL/range editor, drain/close status
+and shared bot widgets under `components/bots/`. Its list and detail views consume the dedicated
+`GRID_*` projection over the existing private desk socket, with cursor backfill and a scoped REST
+fallback.
 
 ### 3.2 Place ticket
 
@@ -1202,6 +1220,62 @@ them for the terminal, and explicit user-scoped REST reads are:
 
 The normalized `executionReport`/`ORDER_TRADE_UPDATE` frames are Binance-shaped order/account
 pushes on the same product socket; there is no separate Binance user-data stream URL.
+
+#### Spot grid projection (opt-in)
+
+Spot grid pages do not open a second socket. They add `grid=1` to the desk stream and can resume
+from the grid cursor:
+
+```text
+ws://<bff>/api/v1/private/stream?target=gbpusd&user_id=7&grid=1&grid_limit=500
+ws://<bff>/api/v1/private/stream?target=gbpusd&listenKey=<key>&grid=1
+```
+
+`grid_limit` (alias `gridLimit`) defaults to **500** and is clamped to **1–1,000**; it bounds the
+frames replayed after a cursor. `afterSeq` (alias `cursor`) is the grid-frame cursor on this
+projection; the order-event cursor remains `after_log_index`/`after_ordinal`. `grid=1` applies only
+to a spot target whose ledger supports grids and is ignored for other targets. The ledger remains
+authoritative: detail and write paths still read or submit the scoped strategy state.
+
+Each BFF process keeps one shared watcher per `(target,user)`: it reads the ledger grid list, diffs it
+against the last delivered view and emits one `GRID_UPDATE` per changed grid plus changed
+`GRID_ALERT` frames. A matching match-event page wakes it immediately; otherwise the poll cadence
+backs off 1 → 2 → 4 → 5 s. A key with no subscribers is retained for 30 s and the most recent
+**512** frames stay replayable. `gridSeq` and `cursor` are opaque consecutive stream positions;
+do not derive them from `ledgerSeq` or the grid's `seq`.
+
+| Frame | Fields |
+|---|---|
+| `GRID_SNAPSHOT` | `e`, `E` (server ms), `target`, `user_id`, `gridSeq`, `cursor`, `ledgerSeq`, `policy`, `gridTarget`, `grids`, `alerts` |
+| `GRID_UPDATE` | `e`, `E`, `target`, `user_id`, `gridSeq`, `cursor`, `ledgerSeq`, plus `strategyId`, `revision`, `seq` (grid `updated_seq`), `kind`, `changes`, `grid`, `alerts`. `grid` is the replacement view or `null` when the strategy left the retained list. |
+| `GRID_ALERT` | `e`, `E`, `target`, `user_id`, `gridSeq`, `cursor`, `ledgerSeq`, plus `strategyId`, `revision`, `seq`, `alertId`, `kind`, `severity`, `message`, `data` |
+
+`changes` tags are `risk`, `state`, `children`, `ladder`, `dormant`, `fills`, `pnl`,
+`pending_action`, `funds`, `transfers`, `updated`, `created` and `removed`; `kind` is the leading
+category. A `GRID_UPDATE` (or `GRID_SNAPSHOT`) carries the complete current alert list for that
+grid/connection, so an empty list clears previously projected alerts. Spot MVP alert kinds are
+`pending_action`, `close_blocked`, `drain`, `failed`, `risk_exit` and `dormant`, with severities
+`critical`, `warning` and `info`. Derivative margin/liquidation, stale-mark and expiry-countdown
+alerts are not emitted by the spot MVP.
+
+Once its first shared list sample is available, a fresh connection sends `GRID_SNAPSHOT`. A reconnect carrying a valid cursor receives retained
+frames with `gridSeq > cursor`, at most `grid_limit`, then live frames. Too many retained frames, a
+cursor below the retained floor, a cursor ahead of the current sequence, an expired/restarted
+watcher or a reconnect that lands on a different BFF replica (the ring and cursor floor are
+process-local) produces a resync first, followed by a fresh snapshot:
+
+```json
+{"type":"resync","data":{"reason":"grid_gap","target":"gbpusd","user_id":7,
+ "gridSeq":42,"cursor":42,"oldestGridSeq":30,"lastGridSeq":42}}
+```
+
+The reasons are `grid_gap` (cursor ahead, or no retained list yet for that cursor) and
+`grid_trimmed` (cursor below the retained floor or the replay page exceeds `grid_limit`). The
+terminal drops its cursor on this frame and requires the following `GRID_SNAPSHOT` before treating
+the socket as live. Polling `GET /api/v1/grids` is the disconnected fallback and a slow
+reconciliation while live. `GET /metrics` adds `order_private_grid_accounts`,
+`order_private_grid_subscribers`, `order_private_grid_polls_total` and
+`order_private_grid_frames_total`.
 
 ---
 

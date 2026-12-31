@@ -677,6 +677,25 @@ pub enum LedgerCommand {
         source: u8,
         evidence: String,
     },
+    /// Revisioned update of the mutable risk fields (`take_profit`,
+    /// `stop_loss`, `range_action`) while an armed/active grid is not fenced.
+    /// `None` leaves a field unchanged, `Some(None)` clears it. Appended last
+    /// so existing postcard command indices stay stable.
+    UpdateGridRisk {
+        user: UserId,
+        strategy_id: u64,
+        take_profit: Option<Option<i128>>,
+        stop_loss: Option<Option<i128>>,
+        range_action: Option<Option<u8>>,
+        expected_revision: u64,
+    },
+    /// Deterministic repair of child-order bookkeeping after a missed
+    /// terminal event. Recomputes the working-child count and cancelled
+    /// quantity from the retained child orders, fences an active grid with
+    /// missing children, completes an already-draining grid where possible,
+    /// and acknowledges a resolved child-missing pause so it can be resumed.
+    /// Appended last so existing postcard command indices stay stable.
+    ReconcileGridChildren { user: UserId, strategy_id: u64 },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -1051,6 +1070,17 @@ impl std::fmt::Display for LedgerCommand {
                 f,
                 "grid_observation(strategy={strategy_id},decision={decision_id},epoch={epoch})"
             ),
+            Self::UpdateGridRisk {
+                strategy_id,
+                expected_revision,
+                ..
+            } => write!(
+                f,
+                "update_grid_risk(strategy={strategy_id},revision={expected_revision})"
+            ),
+            Self::ReconcileGridChildren { strategy_id, .. } => {
+                write!(f, "reconcile_grid_children(strategy={strategy_id})")
+            }
         }
     }
 }
@@ -1207,5 +1237,37 @@ mod tests {
             amend,
             engine_amend_key(&order, 43, previous, Some(Fixed::from_units(101)), None)
         );
+    }
+
+    #[test]
+    fn appended_grid_commands_round_trip_postcard() {
+        for command in [
+            LedgerCommand::UpdateGridRisk {
+                user: 7,
+                strategy_id: 3,
+                take_profit: Some(Some(1_310_000_000_000_000_000)),
+                stop_loss: Some(Some(1_290_000_000_000_000_000)),
+                range_action: Some(Some(1)),
+                expected_revision: 9,
+            },
+            LedgerCommand::UpdateGridRisk {
+                user: 7,
+                strategy_id: 3,
+                take_profit: Some(None),
+                stop_loss: None,
+                range_action: Some(None),
+                expected_revision: 10,
+            },
+            LedgerCommand::ReconcileGridChildren {
+                user: 7,
+                strategy_id: 3,
+            },
+        ] {
+            let bytes = postcard::to_allocvec(&command).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<LedgerCommand>(&bytes).unwrap(),
+                command
+            );
+        }
     }
 }

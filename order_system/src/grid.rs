@@ -30,7 +30,7 @@ pub fn grid_order_id_bounds(strategy_id: u64) -> Option<(u128, u128)> {
 }
 
 /// One grid strategy as returned by `GET /api/v1/grids` and create/action routes.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct GridJson {
     pub strategy_id: u64,
     pub user_id: u64,
@@ -55,6 +55,8 @@ pub struct GridJson {
     pub revision: u64,
     pub take_profit_price: Option<Fixed>,
     pub stop_loss_price: Option<Fixed>,
+    pub start_trigger_price: Option<Fixed>,
+    pub start_trigger_direction: Option<String>,
     pub range_action: Option<String>,
     pub working_children: u32,
     pub filled_qty: Fixed,
@@ -70,7 +72,7 @@ pub struct GridJson {
 }
 
 /// Durable replenishment/activation pending action exposed on grid detail.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct GridPendingActionJson {
     pub kind: String,
     pub reason: String,
@@ -83,7 +85,7 @@ pub struct GridPendingActionJson {
 }
 
 /// Per-asset strategy funds.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct GridFundsJson {
     pub asset: String,
     pub available: Fixed,
@@ -93,7 +95,7 @@ pub struct GridFundsJson {
 }
 
 /// Symbol/rule metadata and suggested create-form defaults for one spot target.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct GridTargetJson {
     pub target: String,
     pub symbol: String,
@@ -114,7 +116,7 @@ pub struct GridTargetJson {
 }
 
 /// Policy plus the user's grids and target metadata.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct GridListJson {
     pub policy: GridPolicyJson,
     pub target: Option<GridTargetJson>,
@@ -123,7 +125,7 @@ pub struct GridListJson {
 }
 
 /// Replicated operator policy.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct GridPolicyJson {
     pub enabled: bool,
     pub max_grids_per_user: u32,
@@ -196,6 +198,31 @@ pub struct GridActionRequest {
     pub user_id: u64,
     #[serde(default)]
     pub client_command_id: Option<String>,
+}
+
+/// Request body for `PATCH /api/v1/grids/{strategy_id}`. Risk fields use a
+/// double option so an omitted field is unchanged while an explicit `null`
+/// clears it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct GridRiskUpdateRequest {
+    #[serde(default)]
+    pub target: String,
+    pub user_id: u64,
+    pub expected_revision: u64,
+    #[serde(default, deserialize_with = "deserialize_explicit_null")]
+    pub take_profit_price: Option<Option<Fixed>>,
+    #[serde(default, deserialize_with = "deserialize_explicit_null")]
+    pub stop_loss_price: Option<Option<Fixed>>,
+    #[serde(default, deserialize_with = "deserialize_explicit_null")]
+    pub range_action: Option<Option<String>>,
+}
+
+fn deserialize_explicit_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Request body for live add/take funds.
@@ -463,6 +490,14 @@ pub fn grid_json(view: &GridView, info: &GridSymbolView) -> GridJson {
         revision: view.revision,
         take_profit_price: view.risk.take_profit.map(fx),
         stop_loss_price: view.risk.stop_loss.map(fx),
+        start_trigger_price: view.trigger.map(|trigger| fx(trigger.price)),
+        start_trigger_direction: view.trigger.map(|trigger| {
+            match trigger.direction {
+                matchengine_ledger::grid::TRIGGER_ABOVE => "above",
+                _ => "below",
+            }
+            .to_string()
+        }),
         range_action: range_action_name(view.risk.range_action),
         working_children: view.working_children,
         filled_qty: fx(view.filled_qty),
@@ -1145,6 +1180,39 @@ mod tests {
         assert_eq!(create_range_action(None), Ok(Some(0)));
         assert_eq!(create_range_action(Some("close")), Ok(Some(1)));
         assert!(create_range_action(Some("trail")).is_err());
+    }
+
+    #[test]
+    fn risk_update_body_distinguishes_omitted_fields_from_explicit_nulls() {
+        let request: GridRiskUpdateRequest = serde_json::from_str(
+            r#"{
+                "target":"gbpusd",
+                "user_id":7,
+                "expected_revision":3,
+                "take_profit_price":null,
+                "range_action":"close"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(request.take_profit_price, Some(None));
+        assert_eq!(request.stop_loss_price, None);
+        assert_eq!(request.range_action, Some(Some("close".to_string())));
+
+        let request: GridRiskUpdateRequest = serde_json::from_str(
+            r#"{
+                "target":"gbpusd",
+                "user_id":7,
+                "expected_revision":4,
+                "stop_loss_price":"1.29750"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(request.take_profit_price, None);
+        assert_eq!(
+            request.stop_loss_price,
+            Some(Some("1.29750".parse::<Fixed>().unwrap()))
+        );
+        assert_eq!(request.range_action, None);
     }
 
     #[test]

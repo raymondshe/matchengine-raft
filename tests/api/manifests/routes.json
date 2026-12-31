@@ -11,7 +11,7 @@
       "/latency"
     ],
     "excluded_internal_paths": [],
-    "expected_public_route_count": 142
+    "expected_public_route_count": 143
   },
   "surfaces": {
     "native": {
@@ -791,6 +791,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/grids/{strategy_id}",
+      "surface": "native",
+      "source": "grid_api.rs",
+      "case_ids": [
+        "API-GRD-01"
+      ],
+      "status": "planned"
+    },
+    {
+      "method": "PATCH",
       "path": "/api/v1/grids/{strategy_id}",
       "surface": "native",
       "source": "grid_api.rs",

@@ -129,7 +129,7 @@ high user block per case through `kubectl exec … ledger-cli seed` on `quick-sp
 `API_TEST_BASE_URL` points at another lab origin and `API_TEST_USER_ID` overrides the fixed user.
 `manifests/profiles.json` pins the fixture symbols, precision, fees, user slots and known-gap
 flags; `manifests/routes.json`
-maps all 131 public source routes to case IDs or an explicit exclusion and pins the order-type
+maps all 143 public source routes to case IDs or an explicit exclusion and pins the order-type
 allowlists and known gaps. Assertions use exact decimal strings (`rust_decimal`) and an
 independent oracle; no binary float is used for prices, quantities, fees, margin or PnL.
 
@@ -137,7 +137,8 @@ All Track A phases are implemented: 46 cases cover foundation/contracts (`API-CO
 public-REST smoke (`API-SMOKE-01`), spot (`API-SPT-01`–`API-SPT-11`), perpetual
 (`API-PER-01`–`API-PER-08`), delivery (`API-DLV-01`–`API-DLV-07`), options
 (`API-OPT-01`–`API-OPT-08`) and cross-product hardening (`API-X-01`–`API-X-04`). The route
-manifest maps all 131 public source routes: 125 implemented, 6 explicit exclusions, 0 unowned.
+manifest maps all 143 public source routes: 125 implemented, 12 planned, 6 explicit exclusions,
+0 unowned.
 
 ```
 ./tests/api/run-all.sh                 # full live OrbStack matrix

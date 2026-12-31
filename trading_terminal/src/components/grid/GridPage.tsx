@@ -3,38 +3,51 @@
 // Grids run on existing spot targets (GBP/USD, SPYI/USD, ...). The BFF returns
 // the target's actual tick/lot rules and suggested band/reference derived from
 // the live book. Child orders are ledger intents that dispatch to the target's
-// matching engine. Fill-driven replenishment, admission controls and strategy
-// detail reads are live; private GRID_* stream frames remain #69d.
+// matching engine. The grid list/detail views consume the dedicated GRID_*
+// projection on the private desk socket, with scoped REST as the fallback.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   EMPTY_GRID_FORM,
   EMPTY_GRID_MARKET,
   GRID_MAX_GRID_COUNT,
+  applyGridAlertList,
+  applyGridUpdate,
   buildGridCreateBody,
   canRunGridAction,
   createGrid,
   defaultsForTarget,
+  formatGridPriceText,
   formatGridPrice,
+  gridDrainStatus,
+  gridListFromSnapshot,
   getGrids,
   gridBandPreview,
   gridIsLiveStatus,
   gridRangePercent,
   gridRules,
   gridValuesPreview,
+  groupGridAlerts,
   newGridTransferId,
   parseGridKlines,
+  replaceGridInList,
   runGridAction,
   setGridPolicy,
   transferGridFunds,
+  upsertGridAlert,
   validateGridForm,
   type GridAction,
+  type GridAlert,
+  type GridAlertsByStrategy,
   type GridBandPreview,
   type GridFormValues,
   type GridFundsDirection,
   type GridListResponse,
   type GridMarketSnapshot,
   type GridRules,
+  type GridStreamAlert,
+  type GridStreamSnapshot,
+  type GridStreamUpdate,
   type GridView,
 } from "../../lib/grid";
 import { feedSymbolForTarget } from "../../lib/catalog";
@@ -154,8 +167,9 @@ function GridCard({
   userId,
   busy,
   selected,
+  alerts,
   onToggleDetail,
-  onChanged,
+  onGridUpdated,
   onError,
 }: {
   grid: GridView;
@@ -164,8 +178,9 @@ function GridCard({
   userId: number;
   busy: string | null;
   selected: boolean;
+  alerts: GridAlert[];
   onToggleDetail: () => void;
-  onChanged: () => Promise<void>;
+  onGridUpdated: (grid: GridView) => void;
   onError: (message: string | null) => void;
 }) {
   const assets = grid.funds.map((fund) => fund.asset);
@@ -182,8 +197,9 @@ function GridCard({
     grid.reference_price,
     grid.quantity_per_grid,
   );
-  const referenceNumber = Number(grid.reference_price ?? "");
+  const referenceNumber = Number(grid.reference_price ?? grid.start_trigger_price ?? "");
   const reference = Number.isFinite(referenceNumber) && referenceNumber > 0 ? referenceNumber : null;
+  const drain = gridDrainStatus(grid);
 
   useEffect(() => {
     transferIdRef.current = "";
@@ -193,8 +209,8 @@ function GridCard({
     setLocalBusy(true);
     onError(null);
     try {
-      await runGridAction(target, userId, grid.strategy_id, action);
-      await onChanged();
+      const updated = await runGridAction(target, userId, grid.strategy_id, action);
+      onGridUpdated(updated);
     } catch (error) {
       onError(errorText(error));
     } finally {
@@ -207,7 +223,7 @@ function GridCard({
     onError(null);
     if (!transferIdRef.current) transferIdRef.current = newGridTransferId(grid.strategy_id);
     try {
-      await transferGridFunds(
+      const updated = await transferGridFunds(
         target,
         userId,
         grid.strategy_id,
@@ -217,7 +233,7 @@ function GridCard({
         transferIdRef.current,
       );
       transferIdRef.current = "";
-      await onChanged();
+      onGridUpdated(updated);
       setAmount("");
     } catch (error) {
       onError(errorText(error));
@@ -250,6 +266,26 @@ function GridCard({
         <BotStatusPill status={grid.status} />
       </header>
 
+      {drain ? (
+        <div
+          className={`grid-drain-status ${drain.active ? "active" : "done"}`}
+          role="status"
+        >
+          <strong>{drain.label}</strong>
+          <span>{drain.detail}</span>
+        </div>
+      ) : null}
+      {alerts.length > 0 ? (
+        <ul className="grid-alerts" aria-label="Grid alerts">
+          {alerts.map((alert) => (
+            <li key={alert.alertId} className={`grid-alert ${alert.severity}`}>
+              <strong>{alert.kind.replaceAll("_", " ")}</strong>
+              <span>{alert.message}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+
       <BotRangeMeter preview={preview} reference={reference} priceDecimals={priceDecimals} />
 
       <BotMetricGrid
@@ -272,8 +308,18 @@ function GridCard({
         <span>
           Filled {formatAmount(grid.filled_qty ?? "0")} {grid.base_asset}
         </span>
-        {grid.take_profit_price ? <span>TP {formatAmount(grid.take_profit_price)}</span> : null}
-        {grid.stop_loss_price ? <span>SL {formatAmount(grid.stop_loss_price)}</span> : null}
+        {grid.take_profit_price ? (
+          <span>TP {formatGridPriceText(grid.take_profit_price, priceDecimals)}</span>
+        ) : null}
+        {grid.stop_loss_price ? (
+          <span>SL {formatGridPriceText(grid.stop_loss_price, priceDecimals)}</span>
+        ) : null}
+        {grid.start_trigger_price ? (
+          <span>
+            Trigger {grid.start_trigger_direction ?? "above"}{" "}
+            {formatGridPriceText(grid.start_trigger_price, priceDecimals)}
+          </span>
+        ) : null}
         {grid.range_action ? <span>Range exit: {grid.range_action}</span> : null}
         {grid.dormant_levels && grid.dormant_levels.length > 0 ? (
           <span title={`Dormant levels: ${grid.dormant_levels.join(", ")}`}>
@@ -414,7 +460,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [filter, setFilter] = useState<GridFilter>("all");
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [liveNonce, setLiveNonce] = useState(0);
+  const [alerts, setAlerts] = useState<GridAlertsByStrategy>({});
   const [detailNonce, setDetailNonce] = useState(0);
   const [market, setMarket] = useState<GridMarketSnapshot>(EMPTY_GRID_MARKET);
   const requestSeq = useRef(0);
@@ -422,6 +468,8 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
   targetRef.current = target;
   const userIdRef = useRef(userId);
   userIdRef.current = userId;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
   const refreshRunner = useRef<SingleFlight<GridRefreshContext> | null>(null);
   if (!refreshRunner.current) {
     refreshRunner.current = createSingleFlight<GridRefreshContext>(async (context) => {
@@ -443,7 +491,61 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     });
   }
   const appliedDefaults = useRef<string>("");
-  const liveRefreshTimer = useRef<number | null>(null);
+
+  const applyStreamSnapshot = useCallback((snapshot: GridStreamSnapshot) => {
+    if (
+      snapshot.target !== targetRef.current ||
+      snapshot.user_id !== userIdRef.current
+    ) {
+      return;
+    }
+    setData(gridListFromSnapshot(snapshot));
+    setAlerts(groupGridAlerts(snapshot.alerts ?? []));
+    setError(null);
+    setLoading(false);
+    if (selectedIdRef.current !== null) {
+      setDetailNonce((value) => value + 1);
+    }
+  }, []);
+
+  const applyStreamUpdate = useCallback((update: GridStreamUpdate) => {
+    if (
+      update.target !== targetRef.current ||
+      update.user_id !== userIdRef.current
+    ) {
+      return;
+    }
+    setData((current) =>
+      current ? applyGridUpdate(current, update) : current,
+    );
+    setAlerts((current) =>
+      applyGridAlertList(current, update.strategyId, update.alerts ?? []),
+    );
+    setError(null);
+    if (selectedIdRef.current === update.strategyId) {
+      setDetailNonce((value) => value + 1);
+    }
+  }, []);
+
+  const applyStreamAlert = useCallback((alert: GridStreamAlert) => {
+    if (
+      alert.target !== targetRef.current ||
+      alert.user_id !== userIdRef.current
+    ) {
+      return;
+    }
+    setAlerts((current) => upsertGridAlert(current, alert));
+  }, []);
+
+  const applyGridView = useCallback((updated: GridView) => {
+    setData((current) =>
+      current ? replaceGridInList(current, updated) : current,
+    );
+    setLoading(false);
+    if (selectedIdRef.current === updated.strategy_id) {
+      setDetailNonce((value) => value + 1);
+    }
+  }, []);
 
   const rules: GridRules | null = useMemo(() => gridRules(data?.target), [data?.target]);
   const validation = useMemo(
@@ -457,21 +559,11 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     [spotTargets, target],
   );
   const feedSymbol = selectedDeskTarget ? feedSymbolForTarget(selectedDeskTarget) : target;
-
-  const scheduleLiveRefresh = useCallback(() => {
-    if (liveRefreshTimer.current !== null) return;
-    liveRefreshTimer.current = window.setTimeout(() => {
-      liveRefreshTimer.current = null;
-      setLiveNonce((value) => value + 1);
-    }, 350);
-  }, []);
-  useEffect(
-    () => () => {
-      if (liveRefreshTimer.current !== null) window.clearTimeout(liveRefreshTimer.current);
-    },
-    [],
-  );
-  const gridStream = useGridStream(target, userId, ready && Boolean(target), scheduleLiveRefresh);
+  const gridStream = useGridStream(target, userId, ready && Boolean(target), {
+    onSnapshot: applyStreamSnapshot,
+    onUpdate: applyStreamUpdate,
+    onAlert: applyStreamAlert,
+  });
 
   // One list request in flight at a time; stream waves and polls that arrive
   // meanwhile collapse into at most one trailing refresh.
@@ -491,21 +583,37 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     setTouched(false);
     setFilter("all");
     setSelectedId(null);
+    setAlerts({});
     appliedDefaults.current = "";
   }, [ready, target, userId]);
 
-  // Keep the poll timer separate from the reset above so a live-stream
-  // reconnect does not wipe the ticket form or briefly drop the list.
+  // A GRID_SNAPSHOT / update backfill is the primary read path. REST is a
+  // disconnected fallback and a slow reconciliation read while the socket is
+  // live; writes use their own bounded HTTP responses.
   useEffect(() => {
     if (!ready || !target) return;
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), gridStream.connected ? 15_000 : 5_000);
-    return () => window.clearInterval(timer);
-  }, [ready, target, userId, refresh, gridStream.connected]);
+    let interval: number | undefined;
+    const delay = gridStream.ready ? 60_000 : 1_500;
+    const intervalMs = gridStream.ready ? 60_000 : 5_000;
+    const timer = window.setTimeout(() => {
+      void refresh();
+      interval = window.setInterval(() => void refresh(), intervalMs);
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+      if (interval !== undefined) window.clearInterval(interval);
+    };
+  }, [ready, target, userId, refresh, gridStream.ready]);
 
   useEffect(() => {
-    if (liveNonce > 0) void refresh();
-  }, [liveNonce, refresh]);
+    if (
+      selectedId !== null &&
+      data &&
+      !data.grids.some((grid) => grid.strategy_id === selectedId)
+    ) {
+      setSelectedId(null);
+    }
+  }, [data, selectedId]);
 
   // Seed the form with the target's book-derived suggestions once per target.
   useEffect(() => {
@@ -735,9 +843,16 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                 {policyEnabled ? "Policy enabled" : "Policy disabled"}
               </span>
             ) : null}
-            <span className={`grid-chip ${gridStream.connected ? "good" : "warn"}`} title="Existing private desk stream triggers grid refreshes; dedicated GRID_* frames are #69d">
+            <span
+              className={`grid-chip ${gridStream.ready ? "good" : "warn"}`}
+              title="Dedicated GRID_SNAPSHOT/GRID_UPDATE/GRID_ALERT stream with cursor backfill and RESYNC; REST polling is the fallback"
+            >
               <i aria-hidden="true" />
-              {gridStream.connected ? "Live stream" : "Polling fallback"}
+              {gridStream.ready
+                ? "Live grid stream"
+                : gridStream.connected
+                  ? "Connecting grid stream…"
+                  : "Polling fallback"}
             </span>
             <button
               type="button"
@@ -901,7 +1016,11 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
             {!ready ? (
               <p className="grid-empty-copy">Waiting for the order-desk catalog…</p>
             ) : !data ? (
-              <p className="grid-empty-copy">{loading ? "Loading grids…" : "No grid data yet."}</p>
+              <p className="grid-empty-copy">
+                {loading || gridStream.connected
+                  ? "Loading live grid stream…"
+                  : "No grid data yet."}
+              </p>
             ) : visibleGrids.length === 0 ? (
               <BotEmptyState
                 title={
@@ -926,12 +1045,13 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                     userId={userId}
                     busy={busy}
                     selected={selectedId === grid.strategy_id}
+                    alerts={alerts[grid.strategy_id] ?? []}
                     onToggleDetail={() =>
                       setSelectedId((current) =>
                         current === grid.strategy_id ? null : grid.strategy_id,
                       )
                     }
-                    onChanged={() => refresh(true)}
+                    onGridUpdated={applyGridView}
                     onError={setError}
                   />
                 ))}
@@ -946,10 +1066,11 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                 priceDecimals={priceDecimals}
                 baseAsset={baseAsset}
                 quoteAsset={quoteAsset}
+                rules={rules}
                 refreshNonce={detailNonce}
+                alerts={alerts[selectedGrid.strategy_id] ?? []}
                 onClose={() => setSelectedId(null)}
-                onError={setError}
-                onChanged={() => refresh(true)}
+                onGridUpdated={applyGridView}
               />
             ) : null}
           </section>
