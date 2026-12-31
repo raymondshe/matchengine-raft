@@ -1211,11 +1211,13 @@ impl OptionState {
     }
 
     pub fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
-        self.pending_outbox_page(None, limit, &[])
+        self.pending_outbox_page(None, false, limit, &[])
     }
 
     /// Read-only preview of the records `claim_outbox` would take for this
-    /// worker at `now_ms`.
+    /// worker at `now_ms`. `AwaitPending` uses the stricter
+    /// [`Self::claimable_outbox_for_wait`] so a dispatcher does not wake on its
+    /// own in-flight lease.
     pub fn claimable_outbox(
         &self,
         worker: u64,
@@ -1223,7 +1225,21 @@ impl OptionState {
         limit: usize,
         targets: &[TargetId],
     ) -> Vec<OutboxRecord> {
-        self.pending_outbox_page(Some((worker, now_ms)), limit, targets)
+        self.pending_outbox_page(Some((worker, now_ms)), false, limit, targets)
+    }
+
+    /// Read-only preview for `AwaitPending`: active leases are exclusive for
+    /// every worker, including the caller, so an idle wait does not spin on
+    /// the dispatcher's own in-flight claim until the lease expires or the
+    /// record settles.
+    pub fn claimable_outbox_for_wait(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        self.pending_outbox_page(Some((worker, now_ms)), true, limit, targets)
     }
 
     /// True when a pending outbox record belongs to a contract that no longer
@@ -1250,6 +1266,7 @@ impl OptionState {
     fn pending_outbox_page(
         &self,
         claim: Option<(u64, u64)>,
+        exclusive_leases: bool,
         limit: usize,
         targets: &[TargetId],
     ) -> Vec<OutboxRecord> {
@@ -1262,7 +1279,7 @@ impl OptionState {
                 let Some(record) = self.outbox.get(&(*order_id, *kind)) else {
                     continue;
                 };
-                if self.outbox_claimable(record, claim) {
+                if self.outbox_claimable(record, claim, exclusive_leases) {
                     records.push(*record);
                 }
             }
@@ -1313,7 +1330,7 @@ impl OptionState {
                 let Some(record) = self.outbox.get(&(order_id, kind)) else {
                     continue;
                 };
-                if self.outbox_claimable(record, claim) {
+                if self.outbox_claimable(record, claim, exclusive_leases) {
                     records.push(*record);
                 }
             }
@@ -1322,15 +1339,21 @@ impl OptionState {
     }
 
     /// A pending record is claimable when its lease is unowned, owned by this
-    /// worker, or expired. Heartbeat/status reads pass `None` and see every
+    /// worker (unless `exclusive_leases` is set by the idle `AwaitPending`
+    /// preview), or expired. Heartbeat/status reads pass `None` and see every
     /// pending record.
-    fn outbox_claimable(&self, record: &OutboxRecord, claim: Option<(u64, u64)>) -> bool {
+    fn outbox_claimable(
+        &self,
+        record: &OutboxRecord,
+        claim: Option<(u64, u64)>,
+        exclusive_leases: bool,
+    ) -> bool {
         if record.state != OutboxState::Pending {
             return false;
         }
         if let Some((worker, now_ms)) = claim
             && let Some(lease) = self.outbox_leases.get(&(record.order_id, record.kind))
-            && lease.owner != worker
+            && (exclusive_leases || lease.owner != worker)
             && lease.expires_at_ms > now_ms
         {
             return false;
@@ -7854,6 +7877,19 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].order_id, 99);
         assert!(state.outbox_lease(99, OutboxKind::Submit).is_some());
+
+        // Renewal preview sees the owner's lease, but the idle wait preview
+        // treats active leases as exclusive until expiry.
+        assert_eq!(state.claimable_outbox(77, 1_600, 10, &[2]).len(), 1);
+        assert!(
+            state
+                .claimable_outbox_for_wait(77, 1_600, 10, &[2])
+                .is_empty()
+        );
+        assert_eq!(
+            state.claimable_outbox_for_wait(77, 6_500, 10, &[2]).len(),
+            1
+        );
 
         // The same worker can still see cleanup records when the contract is
         // halted even before its last-trade timestamp.

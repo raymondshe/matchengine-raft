@@ -262,6 +262,20 @@ async fn await_pending_wakes_on_a_new_intent_and_times_out() {
         began.elapsed()
     );
 
+    // The lease owner's own idle wait must not spin on its in-flight claim
+    // either; it wakes only after the lease expires or the record settles.
+    let began = Instant::now();
+    let empty = client
+        .await_pending(1, now_ms(), 16, &[], 100)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert!(
+        began.elapsed() >= Duration::from_millis(90),
+        "owner's active lease woke its own wait after {:?}",
+        began.elapsed()
+    );
+
     api.shutdown().await;
     harness.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);

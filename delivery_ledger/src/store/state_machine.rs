@@ -269,7 +269,9 @@ impl DeliveryStateMachine {
     ) -> (Vec<OutboxRecord>, u64) {
         let inner = self.inner.lock().await;
         (
-            inner.state.claimable_outbox(worker, now_ms, limit, targets),
+            inner
+                .state
+                .claimable_outbox_for_wait(worker, now_ms, limit, targets),
             inner.state.seq(),
         )
     }

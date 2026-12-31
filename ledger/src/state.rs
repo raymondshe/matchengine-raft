@@ -1147,8 +1147,9 @@ impl LedgerState {
     }
 
     /// Read-only preview of the records `claim_outbox` would take for this
-    /// worker at `now_ms`. `AwaitPending` uses it as its wakeup condition so a
-    /// dispatcher waiting on another worker's unexpired lease does not spin.
+    /// worker at `now_ms`. `AwaitPending` uses the stricter
+    /// [`Self::claimable_outbox_for_wait`] so a dispatcher does not wake on its
+    /// own in-flight lease.
     pub fn claimable_outbox(
         &self,
         worker: u64,
@@ -1161,6 +1162,28 @@ impl LedgerState {
             .values()
             .copied()
             .filter(|record| self.record_claimable(record, worker, now_ms, targets))
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
+        records.truncate(limit);
+        records
+    }
+
+    /// Read-only preview for `AwaitPending`: active leases are exclusive for
+    /// every worker, including the caller. Claiming an in-flight record still
+    /// renews its owner's lease, but the idle wait must not immediately wake
+    /// the same worker until that lease expires or the record settles.
+    pub fn claimable_outbox_for_wait(
+        &self,
+        _worker: u64,
+        now_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        let mut records = self
+            .outbox
+            .values()
+            .copied()
+            .filter(|record| self.record_claimable_for_wait(record, now_ms, targets))
             .collect::<Vec<_>>();
         records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
         records.truncate(limit);
@@ -1186,6 +1209,75 @@ impl LedgerState {
                 .is_none_or(|lease| lease.owner == worker || lease.expires_at_ms <= now_ms)
     }
 
+    fn record_claimable_for_wait(
+        &self,
+        record: &OutboxRecord,
+        now_ms: u64,
+        targets: &[TargetId],
+    ) -> bool {
+        record.state == OutboxState::Pending
+            && (targets.is_empty()
+                || self
+                    .orders
+                    .get(&record.order_id)
+                    .is_some_and(|order| targets.contains(&order.target)))
+            && self
+                .outbox_leases
+                .get(&(record.order_id, record.kind))
+                .is_none_or(|lease| lease.expires_at_ms <= now_ms)
+    }
+
+    /// Retires pending outbox records that can never be dispatched again:
+    /// their order is gone, terminal, or no longer waiting on that operation.
+    /// Legacy states can contain such rows after older transition bugs; they
+    /// otherwise stay claimable forever and turn the dispatcher wait loop into
+    /// a Raft-write spin.
+    fn retire_stale_outbox(&mut self) {
+        let records: Vec<(OrderId, OutboxKind)> = self.outbox.keys().copied().collect();
+        for (order_id, kind) in records {
+            let Some(record) = self.outbox.get(&(order_id, kind)).copied() else {
+                continue;
+            };
+            if record.state != OutboxState::Pending {
+                continue;
+            }
+            let Some(order) = self.orders.get(&order_id) else {
+                self.journal_outbox((order_id, kind));
+                self.outbox.remove(&(order_id, kind));
+                self.outbox_leases.remove(&(order_id, kind));
+                continue;
+            };
+            let (stale, retired) = if order.state.is_terminal() {
+                let retired = match kind {
+                    OutboxKind::Submit => OutboxState::Done,
+                    OutboxKind::Cancel
+                        if matches!(order.state, OrderState::Cancelled | OrderState::Expired) =>
+                    {
+                        OutboxState::Done
+                    }
+                    OutboxKind::Cancel | OutboxKind::Amend => OutboxState::Dead,
+                };
+                (true, retired)
+            } else {
+                let waiting = match kind {
+                    OutboxKind::Submit => {
+                        matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
+                    }
+                    OutboxKind::Cancel => order.cancel_pending,
+                    OutboxKind::Amend => order.pending_amend.is_some(),
+                };
+                let retired = match kind {
+                    OutboxKind::Submit => OutboxState::Done,
+                    OutboxKind::Cancel | OutboxKind::Amend => OutboxState::Dead,
+                };
+                (!waiting, retired)
+            };
+            if stale {
+                self.mark_outbox(order_id, kind, retired);
+            }
+        }
+    }
+
     /// Claims up to `limit` pending outbox records for `worker`.
     ///
     /// A record is claimable when it has no lease, its lease belongs to the
@@ -1201,6 +1293,7 @@ impl LedgerState {
         limit: usize,
         targets: &[TargetId],
     ) -> Vec<OutboxRecord> {
+        self.retire_stale_outbox();
         let expires_at_ms = now_ms.saturating_add(lease_ms);
         let mut records = self
             .outbox
@@ -3585,6 +3678,9 @@ impl LedgerState {
         self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
         if state == OrderState::Cancelled || state == OrderState::Expired {
             self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Done);
+        } else {
+            // A rejected/filled order can no longer honor a queued cancel.
+            self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
         }
         self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
         Ok(outcome)
@@ -5298,6 +5394,159 @@ mod tests {
         assert!(state.outbox_lease(100, OutboxKind::Submit).is_none());
         assert!(state.outbox_lease(101, OutboxKind::Submit).is_some());
         assert_eq!(state.claim_outbox(12, 1_700, 500, 10, &[1]).len(), 1);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn wait_preview_ignores_the_callers_active_lease_until_expiry() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+
+        let claimed = state.claim_outbox(11, 1_000, 500, 10, &[1]);
+        assert_eq!(claimed.len(), 1);
+        // Claim still renews the same owner's lease.
+        assert_eq!(state.claimable_outbox(11, 1_100, 10, &[1]).len(), 1);
+        // The idle wait preview treats every active lease as exclusive,
+        // including the caller's own, and wakes again only after expiry.
+        assert!(
+            state
+                .claimable_outbox_for_wait(11, 1_100, 10, &[1])
+                .is_empty()
+        );
+        assert_eq!(
+            state.claimable_outbox_for_wait(11, 1_500, 10, &[1]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn claim_outbox_retires_stale_pending_outbox_rows() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        assert!(
+            state
+                .apply(&LedgerCommand::CancelIntent { order_id: 100 })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::CancelOrder { order_id: 100 })
+                .is_ok()
+        );
+        place_buy(&mut state, 101, 901, 7, 100, 10, 1_000);
+        bind(&mut state, 101, 7, 20);
+
+        // Simulate legacy rows left pending on a terminal order and on an
+        // already-bound order. Claiming must retire them instead of returning
+        // rows the dispatcher would skip forever.
+        state
+            .outbox
+            .get_mut(&(100, OutboxKind::Cancel))
+            .unwrap()
+            .state = OutboxState::Pending;
+        state
+            .outbox
+            .get_mut(&(101, OutboxKind::Submit))
+            .unwrap()
+            .state = OutboxState::Pending;
+        state.outbox_leases.insert(
+            (100, OutboxKind::Cancel),
+            OutboxLease {
+                owner: 11,
+                expires_at_ms: 2_000,
+            },
+        );
+
+        let claimed = state.claim_outbox(11, 1_000, 500, 10, &[1]);
+        assert!(claimed.is_empty());
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Done)
+        );
+        assert_eq!(state.order_view(101).unwrap().submit, OutboxState::Done);
+        assert_eq!(state.stats().outbox_pending, 0);
+        assert_eq!(state.stats().outbox_leases, 0);
+        assert_eq!(state.stats().outbox_oldest_lag_seqs, 0);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn claim_outbox_removes_legacy_outbox_rows_for_missing_orders() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        state.outbox.insert(
+            (999, OutboxKind::Submit),
+            OutboxRecord {
+                order_id: 999,
+                kind: OutboxKind::Submit,
+                state: OutboxState::Pending,
+                attempts: 3,
+                seq: 7,
+            },
+        );
+        state.outbox_leases.insert(
+            (999, OutboxKind::Submit),
+            OutboxLease {
+                owner: 11,
+                expires_at_ms: 2_000,
+            },
+        );
+
+        // A failed batch rollback must restore the legacy row and its lease.
+        state.begin_batch_undo();
+        let claimed = state.claim_outbox(11, 1_000, 500, 10, &[1]);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].order_id, 100);
+        assert!(!state.outbox.contains_key(&(999, OutboxKind::Submit)));
+        assert!(state.outbox_lease(999, OutboxKind::Submit).is_none());
+        state.rollback_batch_undo();
+        assert_eq!(
+            state.outbox.get(&(999, OutboxKind::Submit)).unwrap().state,
+            OutboxState::Pending
+        );
+        assert_eq!(
+            state.outbox_lease(999, OutboxKind::Submit).unwrap().owner,
+            11
+        );
+
+        assert!(
+            state
+                .claim_outbox(11, 1_000, 500, 10, &[1])
+                .iter()
+                .all(|record| record.order_id != 999)
+        );
+        assert!(!state.outbox.contains_key(&(999, OutboxKind::Submit)));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn finish_order_retires_a_pending_cancel_on_rejection() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        assert!(
+            state
+                .apply(&LedgerCommand::CancelIntent { order_id: 100 })
+                .is_ok()
+        );
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Pending)
+        );
+
+        let rejected = state.apply(&LedgerCommand::RejectOrder { order_id: 100 });
+        assert!(rejected.is_ok(), "{rejected:?}");
+        assert_eq!(state.order(100).unwrap().state, OrderState::Rejected);
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Dead)
+        );
+        assert_eq!(state.stats().outbox_pending, 0);
         state.validate().unwrap();
     }
 

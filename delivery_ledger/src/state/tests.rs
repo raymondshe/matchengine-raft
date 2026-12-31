@@ -1460,6 +1460,25 @@ fn wait_order_view_tracks_submit_cancel_and_amend_predicates() {
 }
 
 #[test]
+fn wait_preview_ignores_the_callers_active_lease_until_expiry() {
+    let mut state = funded_state("1000000");
+    assert!(place(&mut state, 10, 7, OrderSide::Buy, "100", "1", 10, false).is_ok());
+    let claimed = state.claim_outbox(11, 1_000, 500, 10, &[]);
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].order_id, 10);
+
+    // Renewal preview still sees the owner's lease; the idle wait preview
+    // treats it as exclusive and only wakes after expiry.
+    assert_eq!(state.claimable_outbox(11, 1_100, 10, &[]).len(), 1);
+    assert!(
+        state
+            .claimable_outbox_for_wait(11, 1_100, 10, &[])
+            .is_empty()
+    );
+    assert_eq!(state.claimable_outbox_for_wait(11, 1_500, 10, &[]).len(), 1);
+}
+
+#[test]
 fn placement_batch_rolls_back_all_reservations_on_any_rejection() {
     let mut state = funded_state("1000000");
     let spec_value = state.contracts.get(&1).cloned().unwrap();

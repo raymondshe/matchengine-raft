@@ -2815,6 +2815,16 @@ fn outbox_claims_lease_renew_expire_and_filter_by_target() {
     assert_eq!(lease.expires_at_ms, 1_100);
     assert_eq!(state.stats().outbox_leases, 1);
 
+    // The explicit claim preview still shows the owner's renewable lease, but
+    // the idle wait preview treats every active lease as exclusive.
+    assert_eq!(state.claimable_outbox(11, 1_050, 10, &[]).len(), 1);
+    assert!(
+        state
+            .claimable_outbox_for_wait(11, 1_050, 10, &[])
+            .is_empty()
+    );
+    assert_eq!(state.claimable_outbox_for_wait(11, 1_100, 10, &[]).len(), 1);
+
     // Another worker cannot take an unexpired lease.
     assert!(state.claim_outbox(22, 1_050, 100, 10, &[]).is_empty());
     // The owner renews and sees the claim already recorded.
