@@ -96,8 +96,8 @@ The order system calls the ledger for `PlaceIntent`/cancel/amend and reads balan
 clearing submits idempotent settlement instructions. The order intent/outbox state machine, fills,
 engine-event ingestion, batch settlement, Raft transport/API, snapshots, the claim/lease dispatcher,
 per-target ingestor Lease/HPA, follower reads, reconciliation and the shared backup/restore drill are
-implemented. The #38a PostgreSQL schema/migrations and projector batch+checkpoint are implemented;
-the full rebuild/reconciliation/failover slices (#38b–#38e/#39c) remain open. The demo order desk
+implemented. The #38a PostgreSQL schema/migrations and projector batch+checkpoint are complete
+(2026-12-31); the full rebuild/reconciliation/failover slices (#38b–#38e/#39c) remain open. The demo order desk
 enables spot enforcement with `--ledger-addr`; without it, it keeps the labelled estimate-only path.
 
 ## 📝 Order intent lifecycle
@@ -477,13 +477,28 @@ talking to a v9 voter. The quickstart manifest declares wire **v9** / snapshot
 All amounts use exact `NUMERIC(39,18)` and decimal strings; u128 ids use `NUMERIC(39,0)`.
 
 The ledger state machine records one projection entry per applied sequence with its row delta
-(upserts and tombstones). `projector` (built from this crate) tails `ProjectionFeed` after the
-checkpoint and writes the journal rows, all deltas and the new checkpoint in one transaction.
-Transactions take a per-stream advisory lock and re-read the checkpoint, so retries, duplicate
-feed pages and concurrent replicas cannot project a committed batch twice; journal idempotency is
-keyed by `(stream, ledger_seq, entry_no)`. If a projector starts behind the ledger's bounded
-in-memory journal (or after a ledger restart), the feed returns a full snapshot and the projector
-replaces that stream's read-model rows in one transaction with the checkpoint.
+(upserts and tombstones). A placement batch is all-or-nothing: if any sub-command is rejected,
+the rollback rewrites the entries emitted by that batch to carry the restored post-rollback row
+values, so the projector never writes phantom orders, holds or outbox rows. `projector` (built
+from this crate) tails `ProjectionFeed` after the checkpoint and writes the journal rows, all
+deltas and the new checkpoint in one transaction. Feed pages are entry- and byte-bounded
+(32 MiB soft budget, one oversized entry still makes progress) so a legal page stays under the
+64 MiB ledger gRPC message limit. Transactions take a per-stream advisory lock and re-read the
+checkpoint, so retries, duplicate feed pages and concurrent replicas cannot project a committed
+batch twice; journal idempotency is keyed by `(stream, ledger_seq, entry_no)` and a conflicting
+payload for an already-journaled sequence is rejected without advancing the checkpoint.
+
+If a projector starts behind the ledger's bounded in-memory journal (or after a ledger restart),
+the feed returns a full snapshot and the projector replaces that stream's current-state tables
+(`account_balances`, `holds`, `ledger_orders`, `order_intents`, `dispatch_outbox`) in one
+transaction with the checkpoint. `ledger_journal` and `ledger_entries` remain the append-only
+record of entries the projector actually received; a snapshot resync does not backfill skipped
+sequences, so those tables can have a sequence gap up to the snapshot sequence until the #38b
+journal rebuild slice lands.
+
+`ledger/tests/projector_postgres.rs` exercises the schema and transaction path against a live
+PostgreSQL when `PROJECTOR_TEST_POSTGRES_URL` is set (no-op otherwise), including rollback
+atomicity, replay conflict, snapshot resync and exact decimals.
 
 ```shell
 # Apply migrations and print the checkpoint.

@@ -314,6 +314,104 @@ fn committed_commands_project_exact_final_rows_including_rollback_and_rejections
 }
 
 #[test]
+fn rolled_back_placement_batch_projects_only_restored_rows() {
+    let mut state = LedgerState::default();
+    state.enable_projection_journal();
+    let mut projected = ProjectionSnapshot {
+        seq: 0,
+        accounts: Vec::new(),
+        holds: Vec::new(),
+        orders: Vec::new(),
+        outbox: Vec::new(),
+    };
+    let mut entries = Vec::new();
+
+    apply(
+        &mut state,
+        &mut projected,
+        &mut entries,
+        LedgerCommand::Deposit {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(10_000),
+            external_ref: 1,
+        },
+    );
+    apply(
+        &mut state,
+        &mut projected,
+        &mut entries,
+        LedgerCommand::PlaceIntentWithClientOrderId {
+            order_id: 10,
+            client_key: 101,
+            user: 7,
+            target: 1,
+            side: OrderSide::Buy,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            hold_id: 11,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(200),
+            client_order_id: "buy-10".to_string(),
+            engine_order: engine_order(OrderSide::Buy, 100, 2),
+        },
+    );
+    let before_orders = state.orders().len();
+    let before_outbox = state.outbox().len();
+    let before_holds = state.holds().len();
+    let before_available = state.available(7, 2);
+    let before_held = state.held(7, 2);
+
+    let placement = |order_id: u128, hold: i128| LedgerCommand::PlaceIntentWithClientOrderId {
+        order_id,
+        client_key: order_id,
+        user: 7,
+        target: 1,
+        side: OrderSide::Buy,
+        base_asset: 1,
+        quote_asset: 2,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(2),
+        hold_id: order_id + 1_000,
+        hold_asset: 2,
+        hold_amount: Fixed::from_units(hold),
+        client_order_id: format!("batch-{order_id}"),
+        engine_order: engine_order(OrderSide::Buy, 100, 2),
+    };
+    let batch = apply(
+        &mut state,
+        &mut projected,
+        &mut entries,
+        LedgerCommand::Batch {
+            commands: vec![placement(20, 200), placement(21, 199)],
+        },
+    );
+    assert_eq!(batch.batch.len(), 2);
+    assert!(!batch.batch[1].is_ok());
+    assert_eq!(state.order(20), None);
+    assert_eq!(state.order(21), None);
+    assert_eq!(state.client_order_id(20), None);
+    assert_eq!(state.client_order_id(21), None);
+    assert_eq!(state.orders().len(), before_orders);
+    assert_eq!(state.outbox().len(), before_outbox);
+    assert_eq!(state.holds().len(), before_holds);
+    assert_eq!(state.available(7, 2), before_available);
+    assert_eq!(state.held(7, 2), before_held);
+
+    let batch_entries = &entries[entries.len() - 2..];
+    assert_eq!(batch_entries.len(), 2);
+    for entry in batch_entries {
+        assert!(entry.delta.orders.iter().all(|(_, row)| row.is_none()));
+        assert!(entry.delta.holds.iter().all(|(_, row)| row.is_none()));
+        assert!(entry.delta.outbox.iter().all(|(_, row)| row.is_none()));
+    }
+    assert_eq!(projected, state.projection_snapshot());
+    assert_eq!(entries.len(), state.seq() as usize);
+}
+
+#[test]
 fn unenabled_projection_emits_no_journal_entries() {
     let mut state = LedgerState::default();
     let response = state.apply(&LedgerCommand::Deposit {

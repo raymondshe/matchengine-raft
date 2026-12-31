@@ -1432,8 +1432,12 @@ shard (`deploy/quickstart/postgres.yaml`; streams `quick-spot-ledger` and `quick
 The projectors write committed ledger batches and their checkpoint in one transaction; inspect
 progress with `kubectl -n match-quickstart exec deployment/quickstart-postgres -- psql -U
 matchengine -d matchengine_projection -c 'select stream, projected_seq from
-projector_checkpoint'`. The credentials are lab-only; production uses a real Secret and the
-#38b–#38e/#39c rebuild, metrics, reconciliation and failover drills.
+projector_checkpoint'`. A snapshot resync replaces the current-state tables
+(`account_balances`, `holds`, `ledger_orders`, `order_intents`, `dispatch_outbox`) but leaves
+`ledger_journal`/`ledger_entries` as the append-only record of received entries, so those tables
+can have a sequence gap up to the snapshot sequence until the #38b journal rebuild. The
+credentials are lab-only; production uses a real Secret and the #38b–#38e/#39c rebuild, metrics,
+reconciliation and failover drills.
 
 The front door publishes only plaintext HTTP. For the local demo, leave a market-data service's
 `spec.websocket.tlsSecret` empty; otherwise ingress-nginx redirects HTTP to HTTPS and the front

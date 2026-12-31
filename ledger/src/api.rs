@@ -32,6 +32,7 @@ pub(crate) use matchengine_ledger_kit::api::forward_status;
 
 use crate::LedgerRaft;
 use crate::LedgerStateMachine;
+use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::submit::SubmitBatcher;
 use crate::types::AccountView;
 use crate::types::LedgerCommand;
@@ -986,7 +987,12 @@ pub async fn spawn_at_with_user_ranges(
             // RPC on the same connection. Keep a bounded cap, with headroom for
             // legitimate cancellations.
             .http2_max_pending_accept_reset_streams(Some(256))
-            .add_service(LedgerApiServer::new(service))
+            .add_service(
+                // Projection feed pages and snapshots exceed tonic's 4 MiB default.
+                LedgerApiServer::new(service)
+                    .max_decoding_message_size(MAX_MESSAGE_SIZE)
+                    .max_encoding_message_size(MAX_MESSAGE_SIZE),
+            )
             .serve_with_incoming_shutdown(
                 TcpIncoming::from(listener).with_nodelay(Some(true)),
                 async {

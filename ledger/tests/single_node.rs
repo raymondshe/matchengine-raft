@@ -1719,3 +1719,69 @@ async fn projection_feed_rpc_tails_committed_batches_and_resyncs() {
     harness.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_feed_response_exceeds_default_grpc_limit() {
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let client = matchengine_ledger::client::LedgerClient::connect(api.addr)
+        .await
+        .unwrap();
+
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+                external_ref: 1,
+            },
+        )
+        .await
+        .is_ok()
+    );
+    // A durable client order id is part of the command payload and the
+    // projected order row, so one entry easily exceeds tonic's 4 MiB default
+    // response frame.
+    let oversized = "x".repeat(5 * 1024 * 1024);
+    let placed = write(
+        &harness.raft,
+        LedgerCommand::PlaceIntentWithClientOrderId {
+            order_id: 10,
+            client_key: 101,
+            user: 7,
+            target: 1,
+            side: matchengine_ledger::types::OrderSide::Buy,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            hold_id: 11,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(200),
+            client_order_id: oversized,
+            engine_order: engine_order(matchengine_ledger::types::OrderSide::Buy, 100, 2),
+        },
+    )
+    .await;
+    assert!(placed.is_ok(), "{placed}");
+
+    let page = client.projection_feed(0, 16).await.unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert!(page.entries[1].command_payload.len() > 4 * 1024 * 1024);
+    assert_eq!(page.head_seq, 2);
+
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

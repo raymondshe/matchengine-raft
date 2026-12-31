@@ -127,8 +127,9 @@ in v7):
   status listener/metrics/console and 3/5-voter lab profiles.
 
 Not implemented yet (active/deferred in `TODO.md`): a separate clearing policy service, the
-PostgreSQL journal rebuild/reconciliation and DB-failover drill (`#38b–#38e`, `#39c`; the #38a
-schema/migrations, projection feed and transactional projector checkpoint landed 2026-12-31), an
+PostgreSQL journal rebuild/reconciliation and DB-failover drill (`#38b–#38e`, `#39c`; #38a
+schema/migrations, projection feed and transactional projector batch/checkpoint completed
+2026-12-31), an
 asset registry, scoped ledger service authorization (`#40a`), generic batched/streaming RPC, and
 the `#43` durable-state/user-range-cell implementation. User-facing authorization is postponed
 with user management.
@@ -286,7 +287,7 @@ original document in git history (`git log -- docs/spot/IN_MEMORY_ASSET_MANAGEME
 - **M3** DB projection, clearing client, reconciliation/dashboards/backup, deposits/withdrawals/admin,
   HPA/PDB manifests — partly landed (dispatcher/ingestor/lease/HPA, backup/restore, reconcile,
   admin CLI, LedgerService renderer); clearing policy service and PostgreSQL projector follow-ups
-  (`#38b–#38e`; #38a schema/migrations + batch/checkpoint landed) remain open.
+  (`#38b–#38e`; #38a schema/migrations + batch/checkpoint done) remain open.
 - **M4** Raft chaos/HA evidence — leader kill, partition, late join, snapshot, reversion, quorum
   loss, rolling restart and 3/5-voter profiles landed/exercised; DB failover drill remains `#39c`.
 - **M5** margin/perpetual — delivered as the separate [`perp_ledger/`](../../perp_ledger/README.md),
@@ -310,7 +311,7 @@ Status as of 2026-12-16 (original 21 questions condensed):
   reversion-watch evidence, engine dedupe caveat mitigated by pinning/lookup/quarantine (durable
   time-based dedupe still open).
 - **Still open:** PostgreSQL rebuild/reconciliation, lag metrics and failover (`#38b–#38e`,
-  `#39c`; #38a schema/migrations and projector batch/checkpoint landed), clearing policy service,
+  `#39c`; #38a schema/migrations and projector batch/checkpoint done), clearing policy service,
   asset registry, withdrawal/custody ownership and approvals (user management postponed), auth/user
   identity (`#1a` internal service auth / `#40a`; `#1b` user management postponed), fee/rebate
   policy (negative fees/rebate account), engine protection for market/stop-market spend beyond

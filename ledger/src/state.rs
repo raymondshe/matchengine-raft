@@ -722,6 +722,17 @@ struct ProjectionTouched {
     outbox: FxHashSet<(OrderId, OutboxKind)>,
 }
 
+impl ProjectionTouched {
+    fn from_delta(delta: &ProjectionDelta) -> Self {
+        Self {
+            accounts: delta.accounts.iter().map(|(key, _)| *key).collect(),
+            holds: delta.holds.iter().map(|(key, _)| *key).collect(),
+            orders: delta.orders.iter().map(|(key, _)| *key).collect(),
+            outbox: delta.outbox.iter().map(|(key, _)| *key).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct BatchJournal {
     accounts: FxHashMap<AccountKey, Option<Fixed>>,
@@ -1000,6 +1011,19 @@ impl LedgerState {
         if let Some(journal) = self.journal.take() {
             journal.restore(self);
         }
+    }
+
+    /// Rewrites projection entries emitted before a batch rollback so their
+    /// deltas carry the restored row values. Each entry keeps its own sequence
+    /// and response, but keys it touched map to the post-rollback ledger state.
+    fn reconcile_rolled_back_projection(&mut self, start: usize) {
+        let mut entries = std::mem::take(&mut self.pending_projection);
+        let rolled_back: Vec<ProjectionEntry> = entries.drain(start..).collect();
+        for mut entry in rolled_back {
+            entry.delta = self.projection_delta(ProjectionTouched::from_delta(&entry.delta));
+            entries.push(entry);
+        }
+        self.pending_projection = entries;
     }
 
     fn journal_account(&mut self, key: AccountKey) {
@@ -1624,6 +1648,7 @@ impl LedgerState {
                             | LedgerCommand::PlaceIntentWithClientOrderId { .. }
                     )
                 });
+            let projection_start = self.pending_projection.len();
             if placement_batch {
                 self.begin_batch_undo();
             }
@@ -1635,6 +1660,9 @@ impl LedgerState {
                     .any(|response| matches!(response.outcome, LedgerOutcome::Rejected { .. }))
                 {
                     self.rollback_batch_undo();
+                    if self.projection_enabled {
+                        self.reconcile_rolled_back_projection(projection_start);
+                    }
                 } else {
                     self.commit_batch_undo();
                 }
@@ -5158,6 +5186,77 @@ mod tests {
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
         assert_eq!(state.pending_outbox(10).len(), 1);
         assert_eq!(state.client_order_id(10), Some("spot-batch-good"));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn rolled_back_placement_batch_rewrites_projection_deltas_to_restored_rows() {
+        let mut state = LedgerState::default();
+        state.enable_projection_journal();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        let _ = state.take_projection_entries();
+        let placement = |order_id: OrderId, hold: i128, client_order_id: &str| {
+            LedgerCommand::PlaceIntentWithClientOrderId {
+                order_id,
+                client_key: order_id,
+                user: 7,
+                target: 1,
+                side: OrderSide::Buy,
+                base_asset: BASE,
+                quote_asset: QUOTE,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(10),
+                hold_id: order_id + 1_000,
+                hold_asset: QUOTE,
+                hold_amount: Fixed::from_units(hold),
+                client_order_id: client_order_id.to_string(),
+                engine_order: engine_order(OrderSide::Buy, 100, 10),
+            }
+        };
+        let response = state.apply(&LedgerCommand::Batch {
+            commands: vec![
+                placement(10, 1_000, "spot-batch-good"),
+                placement(11, 999, "spot-batch-bad"),
+            ],
+        });
+        assert_eq!(response.batch.len(), 2);
+        assert!(response.batch[0].is_ok());
+        assert!(matches!(
+            response.batch[1].outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::InvalidAmount
+            }
+        ));
+        let entries = state.take_projection_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, 2);
+        assert_eq!(entries[1].seq, 3);
+        for entry in &entries {
+            assert!(entry.delta.orders.iter().all(|(_, row)| row.is_none()));
+            assert!(entry.delta.holds.iter().all(|(_, row)| row.is_none()));
+            assert!(entry.delta.outbox.iter().all(|(_, row)| row.is_none()));
+            assert!(entry.delta.accounts.iter().all(|(key, row)| {
+                assert_eq!(
+                    *row,
+                    state.accounts.get(key).copied(),
+                    "account row must match restored state"
+                );
+                true
+            }));
+        }
+        let restored_available = state.available(7, QUOTE);
+        assert!(!entries[0].delta.accounts.is_empty());
+        assert_eq!(
+            entries[0]
+                .delta
+                .accounts
+                .iter()
+                .find(|(key, _)| key.owner == AccountOwner::User(7)
+                    && key.bucket == Bucket::Available)
+                .unwrap()
+                .1,
+            Some(restored_available)
+        );
         state.validate().unwrap();
     }
 

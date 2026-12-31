@@ -8,8 +8,13 @@
 //! the checkpoint already advanced and does not apply the batch again.
 //!
 //! When a checkpoint falls outside the ledger's bounded in-memory journal, the
-//! feed returns a full snapshot. The projector replaces the stream's read-model
-//! tables and advances the checkpoint in one transaction as well.
+//! feed returns a full snapshot. The projector replaces the stream's
+//! current-state tables (`account_balances`, `holds`, `ledger_orders`,
+//! `order_intents`, `dispatch_outbox`) and advances the checkpoint in one
+//! transaction as well. `ledger_journal` and `ledger_entries` remain the
+//! append-only record of entries the projector actually received: a snapshot
+//! resync does not backfill skipped sequences, so those tables can have a
+//! sequence gap until the #38b journal rebuild/backfill slice exists.
 
 use std::fmt;
 use std::time::Duration;
@@ -134,7 +139,9 @@ pub fn stream_lock_key(stream: &str) -> i64 {
 ///
 /// Entries at or below the checkpoint are ignored so concurrent or repeated
 /// feeds are idempotent. Entries above the checkpoint must be contiguous;
-/// a gap is a hard error rather than an accepted partial batch.
+/// a gap is a hard error rather than an accepted partial batch. A conflicting
+/// same-sequence payload is rejected by the journal payload-hash check when
+/// rows are written.
 pub fn plan_page(checkpoint: u64, page: &ProjectionFeedPage) -> Result<PagePlan, ProjectorError> {
     if let Some(snapshot) = &page.snapshot {
         if snapshot.seq == checkpoint {

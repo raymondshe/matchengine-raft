@@ -80,6 +80,11 @@ pub struct StoredSnapshot {
 /// full snapshot instead.
 const PROJECTION_JOURNAL_MAX_ENTRIES: usize = 4096;
 const PROJECTION_JOURNAL_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Soft response budget for one `ProjectionFeed` entry page. The ledger gRPC
+/// limit is 64 MiB; paging by entries alone could exceed it when commands
+/// carry large client order ids or many row deltas. A single entry larger
+/// than the budget is still returned alone so progress cannot deadlock.
+const PROJECTION_PAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 struct ProjectionJournal {
     floor_seq: u64,
@@ -126,13 +131,23 @@ impl ProjectionJournal {
         }
     }
 
-    fn after(&self, after_seq: u64, limit: usize) -> Vec<ProjectionEntry> {
-        self.entries
+    fn after(&self, after_seq: u64, limit: usize, max_bytes: usize) -> Vec<ProjectionEntry> {
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        for entry in self
+            .entries
             .iter()
             .filter(|entry| entry.seq > after_seq)
             .take(limit)
-            .cloned()
-            .collect()
+        {
+            let size = Self::entry_size(entry);
+            if !page.is_empty() && bytes.saturating_add(size) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            page.push(entry.clone());
+        }
+        page
     }
 }
 
@@ -335,9 +350,11 @@ impl LedgerStateMachine {
                 snapshot: Some(inner.state.projection_snapshot()),
             };
         }
-        let entries = inner
-            .projection_journal
-            .after(after_seq, limit.clamp(1, 4096));
+        let entries = inner.projection_journal.after(
+            after_seq,
+            limit.clamp(1, 4096),
+            PROJECTION_PAGE_MAX_BYTES,
+        );
         ProjectionFeedPage {
             after_seq,
             head_seq,
@@ -1270,13 +1287,47 @@ mod tests {
         }
         assert_eq!(journal.entries.len(), PROJECTION_JOURNAL_MAX_ENTRIES);
         assert_eq!(journal.floor_seq, 1);
-        let page = journal.after(1, 2);
+        let page = journal.after(1, 2, PROJECTION_PAGE_MAX_BYTES);
         assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![2, 3]);
-        assert!(journal.after(u64::MAX, 10).is_empty());
+        assert!(
+            journal
+                .after(u64::MAX, 10, PROJECTION_PAGE_MAX_BYTES)
+                .is_empty()
+        );
         journal.reset(50);
         assert_eq!(journal.floor_seq, 50);
         assert!(journal.entries.is_empty());
         assert_eq!(journal.bytes, 0);
+    }
+
+    #[test]
+    fn projection_page_respects_byte_budget_but_never_stalls() {
+        let mut journal = ProjectionJournal::new(0);
+        for seq in 1..=3u64 {
+            journal.push(ProjectionEntry {
+                seq,
+                entry_no: 0,
+                ok: true,
+                command_payload: vec![seq as u8; 64],
+                response_payload: Vec::new(),
+                delta: crate::projection::ProjectionDelta::default(),
+            });
+        }
+        let single = ProjectionJournal::entry_size(&journal.entries[0]);
+        // A budget for two entries returns exactly two and leaves the third
+        // for the next page.
+        let page = journal.after(0, 10, single * 2);
+        assert_eq!(
+            page.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        // A budget smaller than one entry still makes progress one entry at a
+        // time instead of returning an empty page forever.
+        let page = journal.after(0, 10, 1);
+        assert_eq!(
+            page.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     #[test]

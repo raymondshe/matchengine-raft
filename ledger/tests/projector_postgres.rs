@@ -9,6 +9,8 @@ use matchengine_ledger::projection::ProjectionEntry;
 use matchengine_ledger::projection::ProjectionFeedPage;
 use matchengine_ledger::projection::ProjectionSnapshot;
 use matchengine_ledger::projector;
+use matchengine_ledger::state::AccountKey;
+use matchengine_ledger::state::Bucket;
 use matchengine_ledger::types::LedgerCommand;
 use matchengine_ledger::types::OrderSide;
 use matchengine_raft::order_book::Fixed;
@@ -107,6 +109,45 @@ fn ledger_entries() -> (LedgerState, Vec<ProjectionEntry>) {
             asset: 2,
             amount: Fixed::from_units(999_999),
             external_ref: 99,
+        },
+        // A placement batch with one invalid reservation rolls back every
+        // order/hold/outbox row. Its projection entries must not leave those
+        // rows behind in PostgreSQL.
+        LedgerCommand::Batch {
+            commands: vec![
+                LedgerCommand::PlaceIntentWithClientOrderId {
+                    order_id: 30,
+                    client_key: 301,
+                    user: 7,
+                    target: 1,
+                    side: OrderSide::Buy,
+                    base_asset: 1,
+                    quote_asset: 2,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(2),
+                    hold_id: 31,
+                    hold_asset: 2,
+                    hold_amount: Fixed::from_units(200),
+                    client_order_id: "batch-good".to_string(),
+                    engine_order: engine_order(OrderSide::Buy, 100, 2),
+                },
+                LedgerCommand::PlaceIntentWithClientOrderId {
+                    order_id: 32,
+                    client_key: 302,
+                    user: 7,
+                    target: 1,
+                    side: OrderSide::Buy,
+                    base_asset: 1,
+                    quote_asset: 2,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(2),
+                    hold_id: 33,
+                    hold_asset: 2,
+                    hold_amount: Fixed::from_units(199),
+                    client_order_id: "batch-bad".to_string(),
+                    engine_order: engine_order(OrderSide::Buy, 100, 2),
+                },
+            ],
         },
     ];
     for command in commands {
@@ -325,5 +366,183 @@ async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
             .await
             .unwrap(),
         Some(page.snapshot.as_ref().unwrap().seq)
+    );
+
+    // A failure after some rows were written rolls back the whole transaction:
+    // no partial journal, entry, row-delta or checkpoint state survives.
+    let atomic_stream = format!("test-atomic-{suffix}");
+    let mut invalid_second = entries[1].clone();
+    invalid_second.entry_no = u32::MAX;
+    let broken = fetch_page(&[entries[0].clone(), invalid_second]);
+    let error = projector::apply_page(&mut client, &atomic_stream, &broken)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("entry_no"));
+    assert_eq!(
+        projector::checkpoint(&client, &atomic_stream)
+            .await
+            .unwrap(),
+        None
+    );
+    for table in ["ledger_journal", "ledger_entries", "account_balances"] {
+        let count = scalar_i64(
+            &client,
+            &format!("SELECT count(*)::bigint FROM {table} WHERE stream = $1"),
+            &atomic_stream,
+        )
+        .await;
+        assert_eq!(count, 0, "{table} must roll back with the failed batch");
+    }
+
+    // The rolled-back placement batch left no projected orders or holds.
+    for order_id in ["30", "32"] {
+        let phantom = client
+            .query_one(
+                "SELECT count(*)::bigint FROM ledger_orders\n\
+                 WHERE stream = $1 AND order_id = CAST($2::text AS numeric(39, 0))",
+                &[&stream, &order_id],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0);
+        assert_eq!(phantom, 0);
+    }
+
+    // Replaying a sequence that already has a journal row but a rewound
+    // checkpoint (for example after a database restore) accepts an identical
+    // payload and rejects a conflicting one without advancing the checkpoint.
+    let conflict_stream = format!("test-conflict-{suffix}");
+    let first_entry = fetch_page(&entries[..1]);
+    projector::apply_page(&mut client, &conflict_stream, &first_entry)
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE projector_checkpoint SET projected_seq = 0 WHERE stream = $1",
+            &[&conflict_stream],
+        )
+        .await
+        .unwrap();
+    let replay = projector::apply_page(&mut client, &conflict_stream, &first_entry)
+        .await
+        .unwrap();
+    assert_eq!(replay.checkpoint, 1);
+    assert_eq!(
+        scalar_i64(
+            &client,
+            "SELECT count(*)::bigint FROM ledger_journal WHERE stream = $1",
+            &conflict_stream,
+        )
+        .await,
+        1
+    );
+    client
+        .execute(
+            "UPDATE projector_checkpoint SET projected_seq = 0 WHERE stream = $1",
+            &[&conflict_stream],
+        )
+        .await
+        .unwrap();
+    let mut conflicting = entries[0].clone();
+    conflicting.command_payload.push(0xff);
+    let error = projector::apply_page(&mut client, &conflict_stream, &fetch_page(&[conflicting]))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("payload hash mismatch"));
+    assert_eq!(
+        projector::checkpoint(&client, &conflict_stream)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        scalar_i64(
+            &client,
+            "SELECT count(*)::bigint FROM ledger_journal WHERE stream = $1",
+            &conflict_stream,
+        )
+        .await,
+        1
+    );
+
+    // A snapshot resync on an existing stream replaces every current-state
+    // table and advances the checkpoint, while journal/entry history stays as
+    // the append-only record of what the projector actually received.
+    let journal_before = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM ledger_journal WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    let entries_before = scalar_i64(
+        &client,
+        "SELECT count(*)::bigint FROM ledger_entries WHERE stream = $1",
+        &stream,
+    )
+    .await;
+    let resync_seq = state.seq() + 5;
+    let resync_page = ProjectionFeedPage {
+        after_seq: state.seq(),
+        head_seq: resync_seq,
+        floor_seq: resync_seq,
+        entries: Vec::new(),
+        snapshot: Some(ProjectionSnapshot {
+            seq: resync_seq,
+            accounts: vec![(
+                AccountKey::user(7, 2, Bucket::Available),
+                Fixed::from_units(42),
+            )],
+            holds: Vec::new(),
+            orders: Vec::new(),
+            outbox: Vec::new(),
+        }),
+    };
+    let progress = projector::apply_page(&mut client, &stream, &resync_page)
+        .await
+        .unwrap();
+    assert!(progress.replaced);
+    assert_eq!(progress.checkpoint, resync_seq);
+    assert_eq!(
+        projector::checkpoint(&client, &stream).await.unwrap(),
+        Some(resync_seq)
+    );
+    assert_eq!(
+        scalar_i64(
+            &client,
+            "SELECT count(*)::bigint FROM account_balances WHERE stream = $1",
+            &stream,
+        )
+        .await,
+        1
+    );
+    for table in ["holds", "ledger_orders", "order_intents", "dispatch_outbox"] {
+        assert_eq!(
+            scalar_i64(
+                &client,
+                &format!("SELECT count(*)::bigint FROM {table} WHERE stream = $1"),
+                &stream,
+            )
+            .await,
+            0,
+            "{table} must be empty after snapshot replacement"
+        );
+    }
+    assert_eq!(
+        scalar_i64(
+            &client,
+            "SELECT count(*)::bigint FROM ledger_journal WHERE stream = $1",
+            &stream,
+        )
+        .await,
+        journal_before
+    );
+    assert_eq!(
+        scalar_i64(
+            &client,
+            "SELECT count(*)::bigint FROM ledger_entries WHERE stream = $1",
+            &stream,
+        )
+        .await,
+        entries_before
     );
 }
