@@ -299,12 +299,12 @@ replicated caps, never a shared trigger/order/position broadcast.
 
 | Layer | What is verified | Commands / gates (`.github/workflows/ci.yml`) |
 |---|---|---|
-| Pure core | Every `grid-core` function, properties, conservation, deterministic replay, fuzz seeds | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (`check` job) |
+| Pure core | Every `grid-core` function, properties, conservation, deterministic replay, fuzz seeds | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (shared-grid job) |
 | Ledger state machine | All new commands/functions, strategy accounts, holds/margin, reserve math, live transfers, fences, snapshot/replay, failover | Touched-crate fmt/clippy/`cargo test --locked`; MSRV job `rustup run 1.95.0 cargo check --all-targets --locked` for `shared`, `match_engine`, `k8s_control_plane`, `delivery_ledger`; engine tests with `MATCHENGINE_TEST_TIMEOUT_SCALE=2` |
 | Engine / workers | Dispatcher fence, traffic classes, bind/cancel races, partial fills, observer decisions, D21 cross-cell fills | `match_engine` clippy/test, `async-wal`, `bench-regression` (`apply_path`, `book_replay`, `replay_mix --check`), worker/restart drills |
 | Public API | Native grid routes through BFF, idempotency, error kinds, stream snapshot/patch/resync, old-route compatibility | `api-tests` job: `tests/api` fmt/clippy/test/--check-contract; `tests/api/run-all.sh`; `tests/api/API-GRD-*` + `manifests/routes.json` |
 | Terminal | Grid UI flows, exact decimals, accessibility, WS-first patching | `trading-terminal` job: `npm ci`, `npm test`, `npm run build` |
-| Manifests / docs | Kustomize targets, docs counts/versions/routes, action/Docker pin rules, whitespace | `check` job `check-pins.py`/`check-docs.py`; `manifests` job four `kubectl kustomize` builds; `scripts/operator-acceptance.sh render/run`; `git diff --check` |
+| Manifests / docs | Kustomize targets, docs counts/versions/routes, action/Docker pin rules, whitespace | `hygiene` job `check-pins.py`/`check-docs.py`; `manifests` job four `kubectl kustomize` builds; `scripts/operator-acceptance.sh render/run`; `git diff --check` |
 | Benches | Apply/snapshot/restore/read budgets | Bench gates per `AGENTS.md` (`--locked`, `PERP_SLO_CHECK=1` where applicable); `docs/PERFORMANCE.md` |
 | Lab | Feature-flag off→on, kill switch, restart/failover, copied-strategy burst | Operator public API rollout on OrbStack lab, `scripts/test.sh kill` for leftovers, `docs/RUNBOOK.md` / `docs/ORBSTACK_LAB.md` |
 

@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  hygiene:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -16,6 +16,11 @@ jobs:
         run: python3 scripts/check-pins.py
       - name: Verify documentation counts, versions and routes
         run: python3 scripts/check-docs.py
+
+  shared-grid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -27,6 +32,22 @@ jobs:
         run: cargo clippy --manifest-path shared/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - name: Shared crates test
         run: cargo test --manifest-path shared/Cargo.toml --workspace --locked
+      - name: Grid core format
+        run: cargo fmt --manifest-path grid-core/Cargo.toml --all -- --check
+      - name: Grid core clippy
+        run: cargo clippy --manifest-path grid-core/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Grid core test
+        run: cargo test --manifest-path grid-core/Cargo.toml --locked
+
+  match-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format
         run: |
           cargo fmt --manifest-path match_engine/Cargo.toml --all -- --check
@@ -40,20 +61,44 @@ jobs:
         env:
           MATCHENGINE_TEST_TIMEOUT_SCALE: "2"
         run: cargo test --manifest-path match_engine/Cargo.toml
-      - name: Grid core format
-        run: cargo fmt --manifest-path grid-core/Cargo.toml --all -- --check
-      - name: Grid core clippy
-        run: cargo clippy --manifest-path grid-core/Cargo.toml --all-targets --locked -- -D warnings
-      - name: Grid core test
-        run: cargo test --manifest-path grid-core/Cargo.toml --locked
+
+  spot-ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Spot ledger tests
         run: cargo test --manifest-path ledger/Cargo.toml --locked --tests
+
+  order-system:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Demo format
         run: cargo fmt --manifest-path order_system/Cargo.toml -- --check
       - name: Demo clippy
         run: cargo clippy --manifest-path order_system/Cargo.toml --all-targets -- -D warnings
       - name: Demo test
         run: cargo test --manifest-path order_system/Cargo.toml --locked
+
+  perp-ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Perp-ledger format
         run: cargo fmt --manifest-path perp_ledger/Cargo.toml --all -- --check
       - name: Perp-ledger clippy
@@ -62,18 +107,48 @@ jobs:
         run: cargo test --manifest-path perp_ledger/Cargo.toml --locked
       - name: Perp-ledger 100k SLO drill
         run: PERP_SLO_CHECK=1 PERP_SLO_DECISION_P99_US=100 PERP_SLO_DRAIN_MS=10000 cargo bench --locked --manifest-path perp_ledger/Cargo.toml --bench positions -- --check
+
+  options-ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Options-ledger format
         run: cargo fmt --manifest-path options_ledger/Cargo.toml --all -- --check
       - name: Options-ledger clippy
         run: cargo clippy --manifest-path options_ledger/Cargo.toml --all-targets -- -D warnings
       - name: Options-ledger test
         run: cargo test --manifest-path options_ledger/Cargo.toml --locked
+
+  delivery-ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Delivery-ledger format
         run: cargo fmt --manifest-path delivery_ledger/Cargo.toml --all -- --check
       - name: Delivery-ledger clippy
         run: cargo clippy --manifest-path delivery_ledger/Cargo.toml --all-targets --locked -- -D warnings
       - name: Delivery-ledger test
         run: cargo test --manifest-path delivery_ledger/Cargo.toml --locked
+
+  market-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Market-data format
         run: cargo fmt --manifest-path market_data_system/Cargo.toml -- --check
       - name: Market-data clippy
