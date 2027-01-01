@@ -2882,7 +2882,7 @@ spec:
       cpu: 50m
       memory: 512Mi
     limits:
-      cpu: 500m
+      cpu: "2"
       memory: 4Gi
   paused: false
 
@@ -2939,7 +2939,7 @@ spec:
       cpu: 50m
       memory: 256Mi
     limits:
-      cpu: 500m
+      cpu: "2"
       memory: 2Gi
   paused: false
 
@@ -3041,7 +3041,7 @@ spec:
       cpu: 50m
       memory: 256Mi
     limits:
-      cpu: 500m
+      cpu: "2"
       memory: 2Gi
   paused: false
 
@@ -3140,7 +3140,7 @@ spec:
       cpu: 50m
       memory: 256Mi
     limits:
-      cpu: 500m
+      cpu: "2"
       memory: 2Gi
   paused: false
 
@@ -3404,7 +3404,7 @@ spec:
       cpu: 50m
       memory: 96Mi
     limits:
-      cpu: 500m
+      cpu: "2"
       memory: 2Gi
   paused: false
 

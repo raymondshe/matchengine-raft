@@ -36,6 +36,8 @@ clearing workflows, market-data transport and Kubernetes-native operations for t
 experimentation. It is **not a turnkey exchange, brokerage, clearing agency, custodian, payment
 service, or virtual-currency trading solution**.
 
+<span style="color: purple;">This is an open source project to demonstrate how exchange software can be created and maintained by a one-person company.</span>
+
 > **Grid trading — in design and implementation.** The platform is actively designing and
 > implementing a Grid trading service: product-ledger-native strategy sub-accounts, the pure
 > deterministic `grid-core` state machine, BFF `/api/v1/grids` routes and a Spot Grid terminal

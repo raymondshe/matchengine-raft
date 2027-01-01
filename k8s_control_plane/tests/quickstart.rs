@@ -458,6 +458,96 @@ fn quickstart_tdengine_reserves_bounded_host_memory() {
 }
 
 #[test]
+fn quickstart_ledger_voters_have_snapshot_cpu_headroom() {
+    let mut checked = 0;
+    for text in [
+        include_str!("../deploy/quickstart/platform.yaml"),
+        include_str!("../deploy/quickstart/delivery.yaml"),
+    ] {
+        for document in yaml_documents(text) {
+            let kind = document["kind"].as_str().unwrap_or_default();
+            if !matches!(
+                kind,
+                "LedgerService"
+                    | "PerpLedgerService"
+                    | "OptionLedgerService"
+                    | "DeliveryLedgerService"
+            ) {
+                continue;
+            }
+            let name = document["metadata"]["name"].as_str().unwrap_or_default();
+            let cpu = document["spec"]["resources"]["limits"]["cpu"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{kind}/{name} must set a string CPU limit"));
+            let millis = cpu
+                .strip_suffix('m')
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| {
+                    cpu.parse::<f64>()
+                        .ok()
+                        .map(|cores| (cores * 1000.0).round() as u64)
+                })
+                .unwrap_or_else(|| panic!("{kind}/{name} has invalid CPU limit {cpu:?}"));
+            assert!(
+                millis >= 2_000,
+                "{kind}/{name} CPU limit {cpu} cannot absorb a 30–54 MiB snapshot encode alongside health/Raft work"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked, 7,
+        "expected both spot/perp ledgers, options and both delivery ledgers"
+    );
+}
+
+#[test]
+fn quickstart_control_plane_has_oom_and_throttle_headroom() {
+    fn cpu_millis(value: &str) -> u64 {
+        value
+            .strip_suffix('m')
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| value.parse::<f64>().ok().map(|v| (v * 1000.0) as u64))
+            .unwrap_or(0)
+    }
+    fn memory_bytes(value: &str) -> u64 {
+        if let Some(v) = value.strip_suffix("Gi") {
+            v.parse::<u64>().unwrap_or(0) * 1024 * 1024 * 1024
+        } else if let Some(v) = value.strip_suffix("Mi") {
+            v.parse::<u64>().unwrap_or(0) * 1024 * 1024
+        } else if let Some(v) = value.strip_suffix("Ki") {
+            v.parse::<u64>().unwrap_or(0) * 1024
+        } else {
+            value.parse::<u64>().unwrap_or(0)
+        }
+    }
+    let text = include_str!("../deploy/quickstart/control-plane.yaml");
+    let mut checked = 0;
+    for document in yaml_documents(text) {
+        if document["kind"] != "Deployment" {
+            continue;
+        }
+        let name = document["metadata"]["name"].as_str().unwrap_or_default();
+        if !matches!(name, "quickstart-manager" | "quickstart-operator") {
+            continue;
+        }
+        let limits = &document["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"];
+        let cpu = limits["cpu"].as_str().unwrap_or_default();
+        let memory = limits["memory"].as_str().unwrap_or_default();
+        assert!(
+            cpu_millis(cpu) >= 500,
+            "{name} CPU limit {cpu} cannot keep liveness probes responsive under catalog churn"
+        );
+        assert!(
+            memory_bytes(memory) >= 512 * 1024 * 1024,
+            "{name} memory limit {memory} OOM-kills the 200+ MiB CRD catalog cache"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+}
+
+#[test]
 fn quickstart_catalog_is_valid_and_renders() {
     let catalog = catalog();
     let report = validate_catalog(&catalog);

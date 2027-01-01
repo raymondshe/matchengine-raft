@@ -156,6 +156,8 @@ async fn run() -> anyhow::Result<()> {
         raft.clone(),
         Duration::from_millis(opt.snapshot_interval_ms),
         "option",
+        &opt.instance_prefix,
+        opt.id,
     );
     let raft_server =
         spawn_server_with_snapshot_limit(raft.clone(), opt.raft_addr, opt.max_snapshot_bytes)

@@ -979,9 +979,17 @@ pub async fn build_match_engine_node_with_sink(
     // Start the actix-web server.
     let server = HttpServer::new(move || {
         App::new()
-            // `/ready` is polled for every child engine every two seconds by the
-            // supervisor; logging each probe floods the container log pipeline.
-            .wrap(Logger::new("%a \"%r\" %s %b %Dms").exclude("/ready"))
+            // Internal liveness/readiness scrapes and the leader's peer
+            // log-tail probes run on fixed short intervals; logging each one
+            // floods the container log pipeline.
+            .wrap(
+                Logger::new("%a \"%r\" %s %b %Dms")
+                    .exclude("/ready")
+                    .exclude("/health")
+                    .exclude("/metrics")
+                    .exclude("/pretrade/status")
+                    .exclude("/console/api/node"),
+            )
             .wrap(middleware::Compress::default())
             .app_data(app_data.clone())
             // Bound application JSON bodies before extraction can allocate or

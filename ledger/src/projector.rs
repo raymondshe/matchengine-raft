@@ -994,13 +994,21 @@ pub async fn run(
                 let changed = progress.checkpoint != current_checkpoint || progress.did_work();
                 current_checkpoint = progress.checkpoint;
                 if progress.did_work() {
-                    tracing::info!(
-                        stream = %config.stream,
-                        checkpoint = progress.checkpoint,
-                        entries = progress.applied_entries,
-                        replaced = progress.replaced,
-                        "projection batch applied"
-                    );
+                    if progress.replaced {
+                        tracing::info!(
+                            stream = %config.stream,
+                            checkpoint = progress.checkpoint,
+                            entries = progress.applied_entries,
+                            "projection snapshot replaced"
+                        );
+                    } else {
+                        tracing::debug!(
+                            stream = %config.stream,
+                            checkpoint = progress.checkpoint,
+                            entries = progress.applied_entries,
+                            "projection batch applied"
+                        );
+                    }
                 }
                 if !changed || !progress.did_work() {
                     wait_or_shutdown(&mut shutdown, poll).await;
