@@ -32,7 +32,8 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { useMarketFeed } from "../hooks/useMarketFeed";
-import { directionWord, moveTabFocus } from "../lib/a11y";
+import { ChartIndicatorControls, ChartIntervalToggle } from "./ChartControls";
+import { directionWord } from "../lib/a11y";
 import { barsEqual, type Bar } from "../lib/bars";
 import {
   barChangeKind,
@@ -46,11 +47,8 @@ import { formatAmountCompact } from "../lib/format";
 import {
   BOLL_MULTIPLIER,
   BOLL_PERIOD,
-  CHART_INDICATOR_KEYS,
-  CHART_INDICATOR_META,
   EMA_PERIODS,
   MA_PERIODS,
-  toggleChartIndicator,
   type ChartIndicatorKey,
   type IndicatorPoint,
 } from "../lib/indicators";
@@ -85,7 +83,6 @@ interface OverlaySeries {
 }
 
 const DATA_ROWS = 50;
-const CHART_INTERVALS = ["1s", "1m", "5m", "15m", "30m", "1h", "4h", "1d"] as const;
 
 function formatLegendVolume(value: number): string {
   if (!Number.isFinite(value)) return "—";
@@ -176,6 +173,7 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
   const indicatorStateRef = useRef<IndicatorState>({});
   const {
     interval,
+    setInterval_,
     subscribeBars,
     historyCount,
     historyError,
@@ -669,28 +667,11 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
           ) : null}
         </h2>
         <div className="chart-tools">
-          <div className="chart-indicators" role="group" aria-label="Chart indicators">
-            {CHART_INDICATOR_KEYS.map((key) => {
-              const meta = CHART_INDICATOR_META[key];
-              const active = indicators.includes(key);
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className={active ? "active" : ""}
-                  aria-pressed={active}
-                  title={meta.title}
-                  data-indicator={key}
-                  onClick={() =>
-                    setIndicators((current) => toggleChartIndicator(current, key))
-                  }
-                >
-                  {meta.label}
-                </button>
-              );
-            })}
-          </div>
-          <IntervalToggle />
+          <ChartIndicatorControls
+            indicators={indicators}
+            onChange={(next) => setIndicators(next)}
+          />
+          <ChartIntervalToggle interval={interval} onChange={setInterval_} />
           <button
             ref={dataButtonRef}
             type="button"
@@ -781,34 +762,6 @@ export function Chart({ priceTick = null, priceDecimals = null }: Props = {}) {
           onClose={closeData}
         />
       </div>
-    </div>
-  );
-}
-
-function IntervalToggle() {
-  const { interval, setInterval_ } = useMarketFeed();
-  return (
-    <div className="interval-toggle" role="tablist" aria-label="Kline interval">
-      {CHART_INTERVALS.map((option, index) => (
-        <button
-          key={option}
-          id={`chart-interval-tab-${option}`}
-          type="button"
-          role="tab"
-          aria-selected={option === interval}
-          aria-controls="chart-region"
-          tabIndex={option === interval ? 0 : -1}
-          className={option === interval ? "active" : ""}
-          onClick={() => setInterval_(option)}
-          onKeyDown={(event) =>
-            moveTabFocus(event, index, CHART_INTERVALS.length, (next) =>
-              setInterval_(CHART_INTERVALS[next]),
-            )
-          }
-        >
-          {option === "1h" ? "1H" : option === "4h" ? "4H" : option === "1d" ? "1D" : option}
-        </button>
-      ))}
     </div>
   );
 }

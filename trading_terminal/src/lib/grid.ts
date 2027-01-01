@@ -353,10 +353,93 @@ export interface GridMarketSnapshot {
   stats: GridMarketStats;
 }
 
+/** Matches the spot chart's `/md/klines?limit=500` history window. */
+export const GRID_MARKET_BAR_LIMIT = 500;
+
 export const EMPTY_GRID_MARKET: GridMarketSnapshot = {
   bars: [],
   stats: { lastPrice: null, changePct: null, high: null, low: null, volumeBase: null, volumeQuote: null },
 };
+
+/** Builds the grid chart snapshot from the selected interval's bar series. */
+export function gridMarketSnapshotFromBars(
+  bars: Bar[],
+  previousStats: GridMarketStats | null = null,
+): GridMarketSnapshot {
+  if (bars.length === 0) return EMPTY_GRID_MARKET;
+  const recent =
+    bars.length > GRID_MARKET_BAR_LIMIT ? bars.slice(-GRID_MARKET_BAR_LIMIT) : bars;
+  let high = Number.NEGATIVE_INFINITY;
+  let low = Number.POSITIVE_INFINITY;
+  let volumeBase = 0;
+  let hasVolumeBase = false;
+  for (const bar of recent) {
+    if (!Number.isFinite(bar.high) || !Number.isFinite(bar.low)) continue;
+    if (bar.high > high) high = bar.high;
+    if (bar.low < low) low = bar.low;
+    if (Number.isFinite(bar.volume) && bar.volume > 0) {
+      volumeBase += bar.volume;
+      hasVolumeBase = true;
+    }
+  }
+  const first = recent[0];
+  const last = recent[recent.length - 1];
+  if (
+    !first ||
+    !last ||
+    !Number.isFinite(first.open) ||
+    !Number.isFinite(last.close) ||
+    first.open <= 0
+  ) {
+    return EMPTY_GRID_MARKET;
+  }
+  return {
+    bars: recent,
+    stats: {
+      lastPrice: last.close,
+      changePct: ((last.close - first.open) / first.open) * 100,
+      high: Number.isFinite(high) ? high : null,
+      low: Number.isFinite(low) ? low : null,
+      volumeBase: hasVolumeBase ? volumeBase : null,
+      volumeQuote: previousStats?.volumeQuote ?? null,
+    },
+  };
+}
+
+/**
+ * Keeps the grid header's 24h change/high/low independent of the selected
+ * chart interval. The 5m day-stat rows provide open/high/low; the live bar
+ * close updates the change and extends the high/low immediately.
+ */
+export function gridMarketStatsFromDay(
+  fallback: GridMarketStats,
+  day: { open: number | null; high: number | null; low: number | null } | null,
+): GridMarketStats {
+  if (
+    !day ||
+    day.open === null ||
+    !Number.isFinite(day.open) ||
+    day.open <= 0 ||
+    fallback.lastPrice === null ||
+    !Number.isFinite(fallback.lastPrice)
+  ) {
+    return fallback;
+  }
+  const lastPrice = fallback.lastPrice;
+  let high = day.high ?? fallback.high;
+  let low = day.low ?? fallback.low;
+  if (high !== null && Number.isFinite(high)) high = Math.max(high, lastPrice);
+  else high = lastPrice;
+  if (low !== null && Number.isFinite(low)) low = Math.min(low, lastPrice);
+  else low = lastPrice;
+  return {
+    ...fallback,
+    lastPrice,
+    changePct: ((lastPrice - day.open) / day.open) * 100,
+    high,
+    low,
+  };
+}
 
 function finitePositive(value: string): number | null {
   const parsed = Number(value.trim());

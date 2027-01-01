@@ -41,7 +41,7 @@ struct Opt {
     #[arg(long, env = "OPERATOR_IDENTITY")]
     identity: Option<String>,
     /// Lease duration in seconds.
-    #[arg(long, default_value_t = 15, env = "OPERATOR_LEASE_DURATION_SECONDS")]
+    #[arg(long, default_value_t = 45, env = "OPERATOR_LEASE_DURATION_SECONDS")]
     lease_duration_seconds: u64,
     /// Renewal interval in seconds; must be shorter than the lease duration.
     #[arg(long, default_value_t = 5, env = "OPERATOR_LEASE_RENEW_SECONDS")]

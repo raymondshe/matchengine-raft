@@ -12,6 +12,8 @@ use crate::types::{AssetId, OrderId, OrderSide, UserId};
 
 /// High namespace bit for deterministic grid child order ids.
 pub const GRID_ORDER_NAMESPACE: u128 = 1u128 << 120;
+/// High namespace bit for deterministic grid close order ids.
+pub const GRID_CLOSE_NAMESPACE: u128 = 1u128 << 121;
 pub const GRID_HOLD_NAMESPACE: u128 = 1u128 << 119;
 
 /// Deterministic child order id for `(strategy, level, slice)`.
@@ -22,6 +24,26 @@ pub fn grid_order_id(strategy_id: u64, level: u32, slice: u32) -> OrderId {
 /// Deterministic hold id paired with [`grid_order_id`].
 pub fn grid_hold_id(strategy_id: u64, level: u32, slice: u32) -> u128 {
     grid_order_id(strategy_id, level, slice) ^ GRID_HOLD_NAMESPACE
+}
+
+/// Deterministic order id for a grid close attempt.
+///
+/// Close orders live in their own namespace so they never decode as ladder
+/// children; the attempt number keeps retries distinct while a terminal order
+/// is still retained.
+pub fn grid_close_order_id(strategy_id: u64, attempt: u64) -> OrderId {
+    let strategy = (strategy_id as u128) & ((1u128 << 57) - 1);
+    GRID_CLOSE_NAMESPACE | (strategy << 64) | u128::from(attempt)
+}
+
+/// Deterministic hold id paired with [`grid_close_order_id`].
+pub fn grid_close_hold_id(order_id: OrderId) -> u128 {
+    order_id ^ GRID_HOLD_NAMESPACE
+}
+
+/// True when `order_id` belongs to the grid close namespace.
+pub fn is_grid_close_order(order_id: OrderId) -> bool {
+    order_id & GRID_CLOSE_NAMESPACE == GRID_CLOSE_NAMESPACE && order_id >> 122 == 0
 }
 
 /// Decodes a deterministic grid child order id into `(strategy, level, slice)`.
@@ -979,6 +1001,21 @@ mod tests {
         );
         assert_eq!(strategy_owner(&crate::state::AccountOwner::User(7)), None);
     }
+    #[test]
+    fn grid_close_ids_are_separate_from_children_and_manual_namespaces() {
+        let first = grid_close_order_id(9, 1);
+        let second = grid_close_order_id(9, 2);
+        assert!(is_grid_close_order(first));
+        assert!(is_grid_close_order(second));
+        assert_ne!(first, second);
+        assert_ne!(first, grid_order_id(9, 4, 7));
+        assert_eq!(decode_grid_order_id(first), None);
+        assert_eq!(grid_close_hold_id(first), first ^ GRID_HOLD_NAMESPACE);
+        assert!(!is_grid_close_order(grid_order_id(9, 4, 7)));
+        let manual = (1u128 << 127) | first;
+        assert!(!is_grid_close_order(manual));
+    }
+
     #[test]
     fn grid_child_ids_round_trip_and_reject_manual_namespaces() {
         let order_id = grid_order_id(9, 4, 7);

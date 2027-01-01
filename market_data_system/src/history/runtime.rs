@@ -285,6 +285,7 @@ pub async fn start(
 
     let mut writer = WriterState {
         status: history_status.clone(),
+        task_health: Some(task_health.clone()),
         repair_window_us: config.repair_window_secs.saturating_mul(1_000_000),
         gap_refresh: Duration::from_secs(config.gap_refresh_secs),
         last_gap_refresh: Some(Instant::now()),
@@ -1195,6 +1196,7 @@ async fn remove_symbol_state(
     writer.incomplete_at.remove(symbol);
     writer.loss_gap_at.remove(symbol);
     writer.observed_dropped_events.remove(symbol);
+    writer.fence_recheck.remove(symbol);
     writer.fenced.remove(symbol);
     writer.persisted.watermarks.remove(symbol);
     writer.persisted.cursors.retain(|key, _| key.0 != symbol);
@@ -1229,9 +1231,18 @@ struct WriterState {
     /// per minute.
     repair_floor_seq: HashMap<String, u64>,
     repair_floor_at_us: HashMap<String, u64>,
-    /// Symbols that lost the writer lease (or observed a higher durable fence).
-    /// They stay fenced until a process restart rebuilds state from TDengine.
+    /// Symbols that lost the writer lease while a flush was in flight (or
+    /// observed a higher durable fence). They stay fenced until the supervised
+    /// process restarts and rebuilds state from TDengine.
     fenced: HashSet<String>,
+    /// Symbols whose Lease ownership was absent at a checkpoint or mid-flush.
+    /// They must verify the durable fence once ownership returns before
+    /// publishing another state row or upsert, since another writer may have
+    /// taken over during the pause.
+    fence_recheck: HashSet<String>,
+    /// Supervises the critical writer task; fencing requests a clean process
+    /// restart because in-memory state must be rebuilt from durable rows.
+    task_health: Option<Arc<TaskHealth>>,
     builders: HashMap<String, Builder>,
     cursors: HashMap<String, Cursor>,
     revisions: HashMap<String, u64>,
@@ -1315,6 +1326,7 @@ impl WriterState {
         if !self.fenced.insert(symbol.to_string()) {
             return;
         }
+        self.fence_recheck.remove(symbol);
         self.pending.retain(|key, _| key.0 != symbol);
         self.failed_flushes.retain(|key| key.0 != symbol);
         self.blocked_windows.retain(|key, _| key.0 != symbol);
@@ -1342,8 +1354,14 @@ impl WriterState {
         tracing::error!(
             %symbol,
             reason,
-            "history writer fenced; restart required to rebuild from durable rows"
+            "history writer fenced; restarting to rebuild from durable rows"
         );
+        if let Some(health) = &self.task_health {
+            health.fail(
+                "history-writer",
+                format!("history writer fenced for {symbol}: {reason}"),
+            );
+        }
     }
 
     /// Mark one window as blocked by a row whose exact inputs are unavailable.
@@ -2044,6 +2062,10 @@ impl WriterState {
                 .get(&symbol)
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
+                // Record the pause even while TDengine is unavailable; when
+                // ownership returns, the next state write must recheck the
+                // durable fence in case another writer advanced it.
+                self.fence_recheck.insert(symbol.clone());
                 continue;
             }
             let observed = self.cursors.get(&symbol).copied().unwrap_or((0, 0));
@@ -2262,10 +2284,33 @@ impl WriterState {
                 .get(&symbol)
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
+                self.fence_recheck.insert(symbol.clone());
                 progress.lagging = true;
                 progress.authoritative_finality = false;
                 status.update(&symbol, progress);
                 continue;
+            }
+            if self.fence_recheck.contains(&symbol) {
+                match store.fence_check(&symbol, self.fence).await {
+                    Ok(()) => {
+                        self.fence_recheck.remove(&symbol);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        self.fence_out(&symbol, "stale storage fence after lease pause");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            %symbol,
+                            "history fence recheck failed; holding state write"
+                        );
+                        progress.lagging = true;
+                        progress.authoritative_finality = false;
+                        status.update(&symbol, progress);
+                        continue;
+                    }
+                }
             }
             if self.last_written_state.get(&symbol) != Some(&fingerprint) {
                 if let Err(error) = state::write_state(
@@ -2556,18 +2601,21 @@ async fn flush_one(
     specs: &HashMap<String, SymbolSpec>,
     batch_rows: usize,
 ) -> bool {
-    let Some(rows) = writer.pending.remove(key) else {
-        return true;
-    };
-    let rows: Vec<BarRow> = rows.into_values().collect();
     let (symbol, &interval_ms) = (key.0.as_str(), &key.1);
     if !owns
         .get(symbol)
         .is_some_and(|flag| flag.load(Ordering::Acquire))
     {
-        writer.fence_out(symbol, "lease not owned before flush");
+        // A transient renewal failure pauses flushes without discarding the
+        // pending rows. Ownership may return on a later tick; the durable
+        // fence check catches a real takeover before any state write.
+        writer.fence_recheck.insert(symbol.to_string());
         return false;
     }
+    let Some(rows) = writer.pending.remove(key) else {
+        return true;
+    };
+    let rows: Vec<BarRow> = rows.into_values().collect();
     let mut valid = Vec::with_capacity(rows.len());
     let mut rejected = Vec::new();
     for row in rows {
@@ -2672,9 +2720,11 @@ async fn flush_one(
         .get(symbol)
         .is_some_and(|flag| flag.load(Ordering::Acquire))
     {
-        writer.fence_out(symbol, "lease lost during upsert");
-        drop(merge);
-        return false;
+        // The fenced upsert proved the durable fence was still ours before
+        // and after the write. Keep the successfully persisted rows in the
+        // local progress and re-verify the durable fence before publishing a
+        // checkpoint if another writer may have replaced us during the pause.
+        writer.fence_recheck.insert(symbol.to_string());
     }
     if writer.failed_flushes.remove(key) {
         writer.gap_repair_pending.insert(symbol.to_string());
@@ -2993,6 +3043,7 @@ mod tests {
         };
         writer.queue_row("eurusd", SEC_MS, BarRow::new(1_000_000));
         writer.failed_flushes.insert(("eurusd".to_string(), SEC_MS));
+        writer.fence_recheck.insert("eurusd".to_string());
         writer
             .blocked_windows
             .entry(("eurusd".to_string(), SEC_MS))
@@ -3003,10 +3054,26 @@ mod tests {
         assert!(writer.pending.is_empty());
         assert!(writer.failed_flushes.is_empty());
         assert!(writer.blocked_windows.is_empty());
+        assert!(writer.fence_recheck.is_empty());
         let symbol = status.snapshot().remove("eurusd").unwrap();
         assert!(symbol.input_incomplete);
         assert!(symbol.lagging);
         assert!(!symbol.authoritative_finality);
+    }
+
+    #[test]
+    fn fencing_marks_history_writer_task_failed_for_restart() {
+        let health = Arc::new(TaskHealth::new());
+        health.register("history-writer");
+        let mut writer = WriterState {
+            task_health: Some(health.clone()),
+            ..WriterState::default()
+        };
+        writer.fence_out("eurusd", "stale storage fence");
+        assert!(!health.healthy());
+        let reason = health.failure_reason();
+        assert!(reason.contains("eurusd"), "{reason}");
+        assert!(reason.contains("stale storage fence"), "{reason}");
     }
 
     #[test]

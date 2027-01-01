@@ -361,6 +361,9 @@ ledger; reads are scoped to the user's ledger shard. Full paths:
   (`max_grid_children_per_user`, `max_grid_children_per_symbol`), dispatcher
   `reserved_risk_slots`, and the `entries_enabled` entry kill switch.
 - `POST /api/v1/grids/{strategy_id}/{action}` — `pause`, `resume`, `stop`, `close`.
+  A `close` fence cancels the ladder, then the ledger sells the strategy's sellable base
+  inventory once with a single market order in the close-order namespace, sweeps any sub-lot
+  dust back to the parent and completes the grid flat.
   `action=reconcile` repairs legacy child-order bookkeeping: it rebuilds `working_children`
   from the actual non-terminal child intents, raises `cancelled_qty` to the retained
   cancelled/rejected quantity floor, advances `next_slice` beyond every retained child so
@@ -369,12 +372,13 @@ ledger; reads are scoped to the user's ledger shard. Full paths:
   minus dormant levels. A filled level and its replenishment can share or move between
   levels; the repair checks the total, not whether every level has a child. It also removes
   legacy dormant marks created when a fence cancelled an unsubmitted child (identified by a
-  retained cancel outbox), fences to pause with `child_missing`, completes an
-  already-stopping drain when possible, and clears a resolved child-missing pause/halt once
-  no live children remain so `resume` can place a fresh ladder. Genuine post-only dormancy
-  is preserved. The command is idempotent, never places orders, and does not reconstruct
-  historical filled quantity or PnL. The body is `{target, user_id}`; `client_command_id`
-  is ignored for this action.
+  retained cancel outbox) or a wrong-symbol child rejection, fences to pause with
+  `child_missing`, completes an already-stopping drain when possible, retries the single
+  close market order for a stuck `close` drain with no live close order, and clears a
+  resolved child-missing pause/halt once no live children remain so `resume` can place a
+  fresh ladder. Genuine post-only dormancy is preserved. The command is idempotent, never
+  places ladder orders, and does not reconstruct historical filled quantity or PnL. The body
+  is `{target, user_id}`; `client_command_id` is ignored for this action.
 - `POST /api/v1/grids/{strategy_id}/funds/{direction}` — `add` or `take` parent↔strategy funds
   (`asset` is the target's base/quote code); pass `client_transfer_id` to retry idempotently.
 - `PATCH /api/v1/grids/{strategy_id}` — update mutable risk fields on an `armed` or `active`

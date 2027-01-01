@@ -16,6 +16,7 @@ import {
 import {
   CandlestickSeries,
   ColorType,
+  LineSeries,
   LineStyle,
   createChart,
   type AutoscaleInfo,
@@ -26,8 +27,16 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import type { Bar } from "../../lib/bars";
+import type { Bar, BarInterval } from "../../lib/bars";
 import { chartPriceFormat } from "../../lib/chartPrice";
+import {
+  barChangeKind,
+  fullIndicatorState,
+  updateIndicatorState,
+  type BarChange,
+  type IndicatorState,
+} from "../../lib/chartSeries";
+import type { ChartIndicatorKey, IndicatorPoint } from "../../lib/indicators";
 import { adjustGridRange, formatGridPrice, nudgeGridRange } from "../../lib/grid";
 import {
   formatChartTick,
@@ -53,10 +62,23 @@ export interface GridChartRange {
   decimals: number;
 }
 
+interface GridIndicatorSeries {
+  maShort: ISeriesApi<"Line">;
+  maLong: ISeriesApi<"Line">;
+  emaShort: ISeriesApi<"Line">;
+  emaLong: ISeriesApi<"Line">;
+  bollMiddle: ISeriesApi<"Line">;
+  bollUpper: ISeriesApi<"Line">;
+  bollLower: ISeriesApi<"Line">;
+  vwap: ISeriesApi<"Line">;
+}
+
 interface Props {
   bars: Bar[];
+  interval: BarInterval;
   priceTick?: string | null;
   priceDecimals?: number | null;
+  indicators: readonly ChartIndicatorKey[];
   lines: GridChartLine[];
   range?: GridChartRange | null;
   onRangeChange?: (edge: "lower" | "upper", text: string) => void;
@@ -64,8 +86,10 @@ interface Props {
 
 export function GridPriceChart({
   bars,
+  interval,
   priceTick,
   priceDecimals,
+  indicators,
   lines,
   range = null,
   onRangeChange,
@@ -73,7 +97,14 @@ export function GridPriceChart({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const indicatorSeriesRef = useRef<GridIndicatorSeries | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const indicatorStateRef = useRef<IndicatorState>({});
+  const previousBarsRef = useRef<Bar[]>([]);
+  const lastIntervalRef = useRef<BarInterval | null>(null);
+  const lastShiftRef = useRef<number | null>(null);
+  const lastWindowRef = useRef<number | null>(null);
+  const lastIndicatorsKeyRef = useRef<string | null>(null);
   const priceFormat = chartPriceFormat(priceTick, priceDecimals);
   const rangeRef = useRef<GridChartRange | null>(range);
   rangeRef.current = range;
@@ -129,7 +160,7 @@ export function GridPriceChart({
       timeScale: {
         borderColor: "#2b3139",
         timeVisible: true,
-        secondsVisible: false,
+        secondsVisible: interval === "1s",
         rightOffset: 6,
         barSpacing: 7,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType, locale: string) =>
@@ -152,13 +183,39 @@ export function GridPriceChart({
       priceLineVisible: false,
       lastValueVisible: true,
     });
+    const addIndicatorLine = (
+      color: string,
+      lineWidth: 1 | 2 = 1,
+      lineStyle: LineStyle = LineStyle.Solid,
+    ) =>
+      chart.addSeries(LineSeries, {
+        color,
+        lineWidth,
+        lineStyle,
+        priceFormat,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
+    const indicatorSeries: GridIndicatorSeries = {
+      maShort: addIndicatorLine("#f0b90b"),
+      maLong: addIndicatorLine("#4aa3ff"),
+      emaShort: addIndicatorLine("#c084fc"),
+      emaLong: addIndicatorLine("#fb923c"),
+      bollMiddle: addIndicatorLine("#94a3b8"),
+      bollUpper: addIndicatorLine("#818cf8", 1, LineStyle.Dotted),
+      bollLower: addIndicatorLine("#818cf8", 1, LineStyle.Dotted),
+      vwap: addIndicatorLine("#2dd4bf", 2),
+    };
     chartRef.current = chart;
     seriesRef.current = series;
+    indicatorSeriesRef.current = indicatorSeries;
     priceLinesRef.current = [];
     chart.timeScale().subscribeVisibleLogicalRangeChange(reposition);
     return () => {
       chartRef.current = null;
       seriesRef.current = null;
+      indicatorSeriesRef.current = null;
       priceLinesRef.current = [];
       try {
         chart.remove();
@@ -169,6 +226,64 @@ export function GridPriceChart({
     // The chart is created once and updated in place by the effects below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Tail/appended bar updates touch only the newest overlay point; an
+  // interval switch or indicator toggle rebuilds the enabled overlays.
+  const applyIndicatorState = useCallback(
+    (
+      previous: IndicatorState,
+      next: IndicatorState,
+      change: BarChange,
+      shift: number,
+    ) => {
+      const overlays = indicatorSeriesRef.current;
+      if (!overlays) return;
+      const line = (point: IndicatorPoint) => ({
+        time: toChartTime(point.time, shift) as UTCTimestamp,
+        value: point.value,
+      });
+      const write = (
+        series: ISeriesApi<"Line">,
+        before: IndicatorPoint[] | undefined,
+        after: IndicatorPoint[] | undefined,
+      ) => {
+        const previousPoints = before ?? [];
+        const nextPoints = after ?? [];
+        if (nextPoints.length === 0) {
+          if (previousPoints.length > 0) series.setData([]);
+          return;
+        }
+        if (change === "tail" && nextPoints.length === previousPoints.length) {
+          const last = nextPoints[nextPoints.length - 1];
+          const old = previousPoints[previousPoints.length - 1];
+          if (!old || last.time !== old.time || last.value !== old.value) {
+            series.update(line(last));
+          }
+          return;
+        }
+        if (change === "append" && nextPoints.length === previousPoints.length + 1) {
+          series.update(line(nextPoints[nextPoints.length - 1]));
+          return;
+        }
+        series.setData(nextPoints.map(line));
+      };
+      write(overlays.maShort, previous.ma?.short, next.ma?.short);
+      write(overlays.maLong, previous.ma?.long, next.ma?.long);
+      write(overlays.emaShort, previous.ema?.short, next.ema?.short);
+      write(overlays.emaLong, previous.ema?.long, next.ema?.long);
+      write(overlays.bollMiddle, previous.boll?.middle, next.boll?.middle);
+      write(overlays.bollUpper, previous.boll?.upper, next.boll?.upper);
+      write(overlays.bollLower, previous.boll?.lower, next.boll?.lower);
+      write(overlays.vwap, previous.vwap, next.vwap);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.timeScale().applyOptions({ secondsVisible: interval === "1s" });
+  }, [interval]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -182,6 +297,12 @@ export function GridPriceChart({
     const series = seriesRef.current;
     if (!series) return;
     series.applyOptions({ priceFormat });
+    const indicatorSeries = indicatorSeriesRef.current;
+    if (indicatorSeries) {
+      for (const line of Object.values(indicatorSeries)) {
+        line.applyOptions({ priceFormat });
+      }
+    }
   }, [priceFormat]);
 
   useEffect(() => {
@@ -189,28 +310,79 @@ export function GridPriceChart({
     const series = seriesRef.current;
     if (!chart || !series) return;
     const shift = localChartShiftSeconds();
-    series.setData(
-      bars.map((bar) => ({
-        time: toChartTime(bar.time, shift) as UTCTimestamp,
-        open: bar.open,
-        high: bar.high,
-        low: bar.low,
-        close: bar.close,
-      })),
-    );
-    // Focus on the recent six hours of 5m bars so a historical outlier does
-    // not squash the active grid band at the bottom of the price scale.
-    const visible = 72;
-    if (bars.length > visible) {
-      chart.timeScale().setVisibleLogicalRange({
-        from: bars.length - visible,
-        to: bars.length,
-      });
-    } else {
-      chart.timeScale().fitContent();
+    const intervalChanged = lastIntervalRef.current !== interval;
+    const shiftChanged = lastShiftRef.current !== shift;
+    const previous = previousBarsRef.current;
+    const change: BarChange =
+      intervalChanged || shiftChanged
+        ? "replace"
+        : barChangeKind(previous, bars);
+    const indicatorsKey = indicators.join(",");
+    const indicatorsChanged = lastIndicatorsKeyRef.current !== indicatorsKey;
+    lastIntervalRef.current = interval;
+    lastShiftRef.current = shift;
+    lastIndicatorsKeyRef.current = indicatorsKey;
+    if (change === "none" && !indicatorsChanged) return;
+
+    if (change === "replace") {
+      series.setData(
+        bars.map((bar) => ({
+          time: toChartTime(bar.time, shift) as UTCTimestamp,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+        })),
+      );
+      // Focus on the most recent 72 bars so a historical outlier does not
+      // squash the active grid band at the bottom of the price scale.
+      const visible = 72;
+      if (bars.length > visible) {
+        chart.timeScale().setVisibleLogicalRange({
+          from: bars.length - visible,
+          to: bars.length,
+        });
+      } else {
+        chart.timeScale().fitContent();
+      }
+      lastWindowRef.current = bars.length > 0 ? bars[bars.length - 1].time : null;
+    } else if (change !== "none") {
+      const last = bars[bars.length - 1];
+      if (last) {
+        series.update({
+          time: toChartTime(last.time, shift) as UTCTimestamp,
+          open: last.open,
+          high: last.high,
+          low: last.low,
+          close: last.close,
+        });
+        if (last.time !== lastWindowRef.current) {
+          try {
+            chart.timeScale().scrollToRealTime();
+          } catch {
+            // Disposed while the flush was queued.
+          }
+          lastWindowRef.current = last.time;
+        }
+      }
     }
+
+    if (change !== "none" || indicatorsChanged) {
+      const previousState = indicatorStateRef.current;
+      const indicatorChange: Exclude<BarChange, "none"> =
+        (change === "tail" || change === "append") && !indicatorsChanged
+          ? change
+          : "replace";
+      const nextState =
+        indicatorChange === "replace"
+          ? fullIndicatorState(bars, indicators)
+          : updateIndicatorState(previousState, bars, indicatorChange, indicators);
+      applyIndicatorState(previousState, nextState, indicatorChange, shift);
+      indicatorStateRef.current = nextState;
+    }
+    previousBarsRef.current = bars;
     reposition();
-  }, [bars, reposition]);
+  }, [bars, indicators, interval, applyIndicatorState, reposition]);
 
   useEffect(() => {
     const series = seriesRef.current;
@@ -350,7 +522,7 @@ export function GridPriceChart({
       <div ref={containerRef} className="grid-chart-canvas" />
       {bars.length > 0 ? (
         <div className="grid-chart-controls">
-          <button type="button" onClick={fitRecent} title="Reset zoom to recent 6h">
+          <button type="button" onClick={fitRecent} title="Reset zoom to recent bars">
             Fit
           </button>
         </div>

@@ -9,11 +9,21 @@ const OPTIONS_ONLY_PARAMS = ["underlying", "expiry", "contract", "tab"] as const
 /**
  * Canonical view query used by the URL-addressable terminal. Leaving options
  * strips its deep-link/filter parameters (`underlying`, `expiry`, `contract`,
- * `tab`) so a spot/wallet URL does not carry a stale options selection.
+ * `tab`) so a spot/wallet URL does not carry a stale options selection. When
+ * `userId` is supplied it replaces any stale `user_id` so the visible trading
+ * user and the URL stay consistent.
  */
-export function applyViewToSearch(search: string, view: TerminalViewName): string {
+export function applyViewToSearch(
+  search: string,
+  view: TerminalViewName,
+  userId?: number,
+): string {
   const params = new URLSearchParams(search);
   params.set("view", view);
+  if (userId !== undefined) {
+    const normalized = Number.isFinite(userId) ? Math.max(0, Math.floor(userId)) : 0;
+    params.set("user_id", String(normalized));
+  }
   if (view !== "options") {
     for (const key of OPTIONS_ONLY_PARAMS) params.delete(key);
   }

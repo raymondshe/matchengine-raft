@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-31. Working roadmap only; completed work lives in
+Last reviewed: 2027-01-01. Working roadmap only; completed work lives in
 [`docs/HISTORY.md`](./docs/HISTORY.md) and git history (`git log -- TODO.md`). Measurements remain
 in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current
 branch state.
@@ -20,6 +20,15 @@ rolled to the OrbStack lab as `0.5.0-perfarch1`: 18 of 20 findings are fixed, wi
 [review report](./reports/performance-architecture-review-2026-12-31.md). The remaining
 persistent grid child index is part of #69e, off-apply projection payload capture is part of
 #38b, and the multi-Raft waited-order ceiling remains tracked by #67f/#67i/#67k.
+
+The 2027-01-01 log-review and product pass landed lease-renewal ownership retention and supervised
+history-writer fence restarts (`matchengine-marketdata:0.5.0-histfix1`), spot-grid close-drain and
+child-placement/reconciliation repairs (`matchengine-ledger:0.5.0-gridclose1` on both spot ledgers),
+the General wallet consolidation with trimmed-event PostgreSQL history fallback, and the Grid
+workspace chart interval/indicator parity, URL `user_id` sync and Live-default filter
+(`matchengine-trading-terminal:0.5.0-gridlive1`). The operator lease-renewal retry and 45-second
+default in `k8s_control_plane/` are source-tested but not yet rolled in a control-plane image; the
+history writer's PVC quota/eviction and true two-writer split-brain drill remain open under #3.
 
 The spot, perpetual, options and delivery-futures ledgers are separate OpenRaft services:
 `ledger/` (wire 10, snapshot 14), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`
@@ -93,7 +102,7 @@ reconciliation and a disconnected fallback use scoped REST (`openOrders`,
 documents publish only sanitized public metadata. The live-terminal review follow-ups (#64) are
 complete in [`docs/HISTORY.md`](./docs/HISTORY.md).
 
-**Working order (2026-12-31).** The active ranked queue contains only unblocked work: the P1
+**Working order (2027-01-01).** The active ranked queue contains only unblocked work: the P1
 correctness/security/rollout gates (#13a, #7b–#7c, #40a, #20a), the P2
 platform/evidence/product queue (#31, #33, #17, #25, #62g, #62h, #15, #24, #67f–#67i), and the
 P3 polish/hardening/enhancement items. Keep the
@@ -101,7 +110,9 @@ P0 production gates and blocked/multi-host evidence (#1a/#1c/#1d/#1e, #61a, #9/#
 trigger-gated #12, benchmark-blocked #32, deferred #34/#43c/#43e/#53e and the #65 forecast in the
 non-ranked track below; postponed user-auth items stay out of the queue. The Grid trading track
 (#69) is merged into the ranked table: #69b/#69c, the Binance-style terminal redesign (#69g) and
-the private-stream/terminal controls slice (#69d) are complete, while #69e/#69f head the P2 block.
+the private-stream/terminal controls slice (#69d) are complete; the 2027-01-01 grid close-drain,
+child-placement, reconciliation, historical chart/indicator, URL-sync and Live-default slices are
+also complete in `docs/HISTORY.md`, while #69e/#69f head the P2 block.
 
 The ledger scale storage implementation (#43c) and the remaining #43e migration/fencing pieces are deferred; the static two-shard spot/perp user-range slice landed on 2026-12-20. The direct-etcd billboard service (#53e) is deferred.
 User-management and user-facing authentication work (#1b, #37g, #40b, #18d) is postponed until an
@@ -181,7 +192,7 @@ deferred)** — product-scoped user-range cells, sequence→cell router and cros
 
 ## Ranked queue (authoritative)
 
-**Priority review (2026-12-31).** Only unblocked, actionable items carry ranks. The active table
+**Priority review (2027-01-01).** Only unblocked, actionable items carry ranks. The active table
 starts with the unblocked P1 correctness/security/rollout gates; there is no lab-ranked P0 item
 (production P0 gates stay in the non-ranked track). Public REST functional assurance Track A
 (#68a), Track B semantic/recovery assurance (#68b), the #38a PostgreSQL projection
@@ -193,7 +204,8 @@ grid-observer/admission controls, #69g Binance-style terminal parity and #69d gr
 and post-stream terminal controls are complete (see `docs/HISTORY.md`), while P2
 control/assurance work (#69e–#69f) stays open. Delivery V1
 follow-ups are tracked explicitly as #66c/#66g; no unblocked P2/P3 item precedes an unblocked P1
-item. The 2026-12-17 live terminal review findings are complete in `docs/HISTORY.md`. Blocked,
+item. The 2026-12-17 live terminal review findings and the 2027-01-01 wallet, history-fallback,
+chart-parity and grid hotfix slices are complete in `docs/HISTORY.md`. Blocked,
 trigger-gated, deferred and forecast work is listed in the non-ranked track after the active table.
 
 **Priority rubric.** `Pri` is the execution priority for the next rounds, not the size of the item
@@ -240,7 +252,7 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 21 | #61q | #61 | P3 | Ops-Console | Control-plane accessibility, focus and dialog semantics (OPS-17) | open | yes | Role=dialog/aria-modal/focus trap+restore for modals, fix nav aria semantics, add reduced-motion support, wrap tables and improve small-screen behavior. Review OPS-17. |
 | 22 | #61p | #61 | P3 | Ops-Console | Console proxy depth: /ready, metrics summary, pod selection, action-log shipping (OPS-16) | open | yes | Expose selected read-only `/ready`/metrics summaries through the proxy, ship persisted console action logs to an external sink, allow pod selection per process and tighten per-kind whitelists. Review OPS-16. |
 | 23 | #61r | #61 | P3 | Ops-Console | Operator workflow enhancements (OPS-18) | open | yes | Cell overview/health wall, global search/filter, bulk guarded actions with per-item results, change history/rollback, config diff, secret-reference preflight and SSE live updates. Review OPS-18. |
-| 24 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | 2026-12-22 landed: chart MA/EMA/BOLL/VWAP overlays with persisted toggles and OHLCV crosshair legend, mark/index lines, fullscreen, 30m interval and accessible data table; option direct contract search and favorite strikes/filter; wallet hide-zero balances and copy transfer IDs. Remaining: Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: chart drawings/alerts/multi-layout/compare and extra intervals, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, session/build-update persistence and Reload notice, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
+| 24 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | 2026-12-22 landed: chart overlays/legend/fullscreen/data table, option search/favorites, wallet hide-zero/copy IDs. 2027-01-01 landed: General wallet product-card consolidation, trimmed-event PostgreSQL history fallback, full 1s–1D chart intervals shared across spot and grid, grid MA/EMA/BOLL/VWAP parity with live trade updates, URL `user_id` mirroring, Grid **Live** default filter, and persisted session/build-update Reload flow. Remaining: Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: chart drawings/alerts/multi-layout/compare, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
 | 25 | #63n | #63 | P3 | Optional | BFF and market-data enhancement suite | open | partial | Remaining optional slices: WebSocket trading API, OCO/order lists, MMP (MMP/pre-margin evaluation coordinates `#67d`), portfolio/SPAN margin views (coordinate #46g D19), richer options risk analytics and full Binance SDK auth/signing (postponed under #37g/#1b), plus 2026-12-17 report protocol backlog: deeper depth defaults, ETag/304 adoption for discovery polling (chain ETag/304 landed under #67h) and options-mark history analytics. Source: interface review §5; live-terminal reports. |
 | 26 | #28 | — | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
 | 27 | #30 | — | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions; evaluate SBE/protobuf edge and compact binary/public-private market-data ideas using the `#67a` attribution, keeping JSON/REST/WS breadth and TLS. |
@@ -572,6 +584,7 @@ Open ranked work:
 - **#69c (complete — recorded in `docs/HISTORY.md`)** — Stateless `grid-observer` and admission controls: deterministic evidence-bearing trigger/TP/SL/range decisions with source/epoch/revision staleness, config-fingerprint/trigger/TP-SL concentration caps, per-symbol/order-count budgets, traffic-class claim reservation for risk/manual rows, strategy-aware order limits and durable pending_action/fence path; `GridDecisionCandidates` + `grid-observer` binary.
 - **#69g (complete — recorded in `docs/HISTORY.md`)** — Binance-style Grid terminal parity: two-column chart/ticket workspace, grid-level chart overlay with ladder fallback, draggable/keyboard-nudged tick-snapped lower/upper range controls and chart Fit, per-strategy detail with ladder levels, working/terminal managed child orders, projected fills, realized/unrealized/gross PnL and parent↔strategy transfer history, live refresh triggers over the existing private desk stream, idempotent transfer ids, and shared bot widgets used by the Spot Grid workspace with product labels for spot/perp/delivery. Reference: Binance Spot Grid terminal.
 - **#69d (complete — recorded in `docs/HISTORY.md`; evidence in plan §10)** — Grid private-stream frames and post-stream terminal controls: opt-in `GRID_SNAPSHOT`/`GRID_UPDATE`/`GRID_ALERT` frames on the desk socket with shared bounded grid polling, `grid_limit` cursor backfill, resync plus fresh snapshot on gaps, strategy alerts and drain/close progress; terminal WS-first list/detail with scoped REST fallback, transfer history, revisioned TP/SL/range editing via `PATCH /api/v1/grids/{strategy_id}` backed by the appended `UpdateGridRisk` ledger command (wire v10 / snapshot v14 unchanged), exact-decimal validation and extended grid tests.
+- **#69 hotfix and chart slice (complete — recorded in `docs/HISTORY.md`)** — Initial spot-grid activation registers the configured engine symbol id before placing children; wrong-symbol rejections no longer mark levels dormant and reconcile clears legacy all-dormant/empty ladders; `close` places one market sell in the close-order namespace for lot-rounded base inventory, sweeps sub-lot dust to the parent, completes only when flat and retries stuck close drains via reconcile. Grids #13/#14/#15 were reconciled to `completed` cleanly. The Grid chart now shares all spot intervals (`1s/1m/5m/15m/30m/1H/4H/1D`) and `MA/EMA/BOLL/VWAP` overlays, uses `/md/klines?limit=500` plus the live trade feed/`BarStore`, and keeps 24h header stats independent of the selected interval; the workspace mirrors the active `user_id` into the URL and defaults **My Grids** to **Live**.
 - **#69e (P2; open, partial)** — Control plane, lifecycle gates and scale evidence: grid settings/limits/observer rendering in `LedgerService`/`OrderSystem`, replicated spot market-hours gate, kill-switch drill, capacity evidence in `docs/PERFORMANCE.md` including the persistent per-level child index left by the 2026-12-31 review, snapshot v14 compatibility tests and later perp/delivery adapters.
 - **#69f (P2; open, partial)** — Public API assurance and docs sync: implement `tests/api/API-GRD-*` cases replacing the 12 planned `/api/v1/grids*` manifest entries; keep API reference, READMEs, route counts and `check-docs.py` aligned.
 
@@ -599,14 +612,19 @@ Remaining optional/deferred slice:
 Remaining trader-review work is the enhancement suite below; the 2026-12-17 report backlogs are
 folded into #60s.
 
-- **#60s landed slice (2026-12-22; #60s stays open, partial)** — Charting: pure
-  `lib/indicators.ts` MA(7/25)/EMA(12/26)/BOLL(20,2σ)/VWAP calculations, persisted indicator toggles,
-  crosshair/last-bar OHLCV legend, mark/index price lines, fullscreen chart, 30m interval and a
-  recent-bars data-table alternative with chart aria description; options: direct contract search
+- **#60s landed slices (2026-12-22 and 2027-01-01; #60s stays open, partial)** — Charting:
+  pure `lib/indicators.ts` MA(7/25)/EMA(12/26)/BOLL(20,2σ)/VWAP calculations, persisted indicator
+  toggles, crosshair/last-bar OHLCV legend, mark/index price lines, fullscreen chart, full chart
+  interval set (`1s/1m/5m/15m/30m/1H/4H/1D`), recent-bars data-table alternative with chart aria
+  description; shared spot/grid chart controls; options: direct contract search
   (`lib/optionsSearch.ts`) and per-underlying favorite strikes (`lib/optionsFavorites.ts`) with a
   persisted favorites-only chain filter; wallet: persisted hide-zero-balances toggle
-  (`lib/walletView.ts`) and copy-transfer-ID affordance (`lib/clipboard.ts`).
-- **#60s (P3; open, partial)** — review roadmap Phase 3 enhancements plus the 2026-12-17 report backlogs: charting suite (drawings, alerts, multi-layout/compare, extra intervals beyond 30m), depth/heatmap and deeper book levels (20+)/grouping presets/visible depth scale/show-more/cumulative labels/sticky mobile ladder, trade analytics and compare, one-click trading/keyboard submit and remembered preference, order-type parity (STP selector, trailing stop, peg, market-to-limit, spot OCO/bracket, perp last-price triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin add/remove, realized PnL column, leverage/margin-mode editing, reduce-only prefill; options partial close/manual exercise when supported), options combo/strategy batch-leg execution, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, notification per-user/target buckets, browser notification/webhook, MM alert grouping/mute/fill-size threshold/sound coalescing, session/build-reload persistence and Reload notice, chart accessibility alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting) and risk dashboard (net Greeks by expiry/underlying, aggregate margin/free collateral, stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization.
+  (`lib/walletView.ts`), copy-transfer-ID affordance (`lib/clipboard.ts`), General wallet
+  product-card consolidation (no embedded wallet panels in trade views) and trimmed-event
+  PostgreSQL history fallback; Grid chart historical parity with live feed, independent 24h stats,
+  URL `user_id` sync and **Live** default filter; session persistence and build-update Reload notice
+  from #64j.
+- **#60s (P3; open, partial)** — review roadmap Phase 3 enhancements plus the 2026-12-17 report backlogs: charting suite (drawings, alerts, multi-layout/compare), depth/heatmap and deeper book levels (20+)/grouping presets/visible depth scale/show-more/cumulative labels/sticky mobile ladder, trade analytics and compare, one-click trading/keyboard submit and remembered preference, order-type parity (STP selector, trailing stop, peg, market-to-limit, spot OCO/bracket, perp last-price triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin add/remove, realized PnL column, leverage/margin-mode editing, reduce-only prefill; options partial close/manual exercise when supported), options combo/strategy batch-leg execution, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, notification per-user/target buckets, browser notification/webhook, MM alert grouping/mute/fill-size threshold/sound coalescing, chart accessibility alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting) and risk dashboard (net Greeks by expiry/underlying, aggregate margin/free collateral, stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization.
 The 2026-12-17 report backlog is consolidated into this item.
 
 **#43 — ledger scale and storage (strategic P1; design complete; static two-shard slice landed, storage/migration deferred to P3)**
@@ -741,7 +759,11 @@ P0 defect priority; #17 is the open P2 historical-bar item here.
   (history REST densifies flat windows).
 - **History writer rollout (#3; P2 residual):** the writable history services run a single
   `Recreate` replica with an HPA capped at one and a bound 1 Gi `ReadWriteOnce` spool PVC.
-  Remaining: PVC quota/eviction behavior and a true two-writer split-brain drill.
+  The 2027-01-01 `0.5.0-histfix1` rollout keeps lease ownership across transient renewal failures,
+  rechecks the durable fence after a lease pause and restarts only after a durable fence; the
+  operator lease-renewal retry/45-second default remains source-tested pending its next
+  control-plane image roll. Remaining: PVC quota/eviction behavior and a true two-writer
+  split-brain drill.
 - **Market-data audit residuals (2026-11-30 audit, condensed):** the audit is archived in
   `docs/MARKET_DATA_SYSTEM_AUDIT_2026-11-30.md`. Remaining open residuals are MDS-I09 (market-data
   Origin/Host/per-IP policy and route allowlist; security gates `#1a/#1c`), MDS-I21 (TDengine

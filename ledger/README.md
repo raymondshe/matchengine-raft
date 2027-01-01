@@ -502,13 +502,18 @@ recorded count or below `grid_count` minus dormant levels; its remaining childre
 The total is intentional: after a fill, replacement can move to an adjacent level so a
 particular level can legitimately have no child. It also drops legacy dormant marks for levels
 whose retained rejected children were all managed pre-submit cancellations (identified by a
-retained cancel outbox), while preserving genuine post-only rejections. Managed cancellations
-no longer mark a level dormant. An already-stopping grid completes its pause/stop/close drain
-when possible. Once a grid is paused with no live children, the command acknowledges and clears
-its child-missing pending action/halt so the ordinary `ResumeGrid` path can place a fresh ladder;
-the command itself never places orders and does not reconstruct historical fills or PnL. It is
-idempotent. As with any appended command, upgrade every spot voter before starting BFF replicas
-or other producers that call `POST /api/v1/grids/{strategy_id}/reconcile`.
+retained cancel outbox) or old wrong-symbol child rejections, while preserving genuine post-only
+rejections. Managed cancellations and wrong-symbol rejections no longer mark a level dormant. An
+already-stopping grid completes its pause/stop/close drain when possible. A `close` drain places
+one market sell order in the separate close-order namespace for the full lot-rounded strategy
+base inventory, refuses to count that order as a ladder child, sweeps sub-lot dust back to the
+parent and only completes the grid once the strategy base account is flat; reconciliation retries
+that single close order when an old binary left a `close` fence stuck with no live close order.
+Once a grid is paused with no live children, the command acknowledges and clears its
+child-missing pending action/halt so the ordinary `ResumeGrid` path can place a fresh ladder;
+the command itself never places ladder orders and does not reconstruct historical fills or PnL.
+It is idempotent. As with any appended command, upgrade every spot voter before starting BFF
+replicas or other producers that call `POST /api/v1/grids/{strategy_id}/reconcile`.
 
 ## ↔️ Fill-key compatibility (wire v9 / snapshot v12)
 

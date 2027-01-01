@@ -3918,6 +3918,17 @@ summary:focus-visible {
 .grid-chart-stats span { color: var(--muted); font-size: 10px; }
 .grid-chart-stats strong { font: 600 12px/1.2 var(--mono); font-variant-numeric: tabular-nums; }
 
+.grid-chart-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 18, 22, 0.35);
+}
+.grid-chart-toolbar .interval-toggle { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+
 .grid-chart-stage { position: relative; height: 420px; min-height: 300px; background: #13161c; }
 .grid-chart-canvas { width: 100%; height: 100%; }
 .grid-chart-tag {
@@ -4391,6 +4402,8 @@ summary:focus-visible {
   .grid-range-dash { display: none; }
   .grid-two-col { grid-template-columns: 1fr; }
   .grid-chart-head { gap: 10px; }
+  .grid-chart-toolbar { padding: 6px 10px; gap: 4px; }
+  .grid-chart-toolbar .interval-toggle { margin-left: 0; justify-content: flex-start; }
   .grid-chart-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 }
 

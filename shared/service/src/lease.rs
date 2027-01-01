@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use reqwest::Client;
 use reqwest::Method;
@@ -39,6 +40,7 @@ const LEASE_API_PATH: &str = "/apis/coordination.k8s.io/v1/namespaces";
 const MAX_CONCURRENT_RENEWALS: usize = 128;
 
 type RenewalResult = (
+    usize,
     String,
     Arc<AtomicBool>,
     Result<io::Result<bool>, tokio::time::error::Elapsed>,
@@ -84,6 +86,20 @@ impl LeaseProfile {
         match self {
             Self::Worker => "ledger ingestor lease renewal failed; paused",
             Self::Writer => "history lease renewal failed; writer paused",
+        }
+    }
+
+    fn renewal_retrying(self) -> &'static str {
+        match self {
+            Self::Worker => "ledger ingestor lease renewal failed; holding lease until ttl",
+            Self::Writer => "history lease renewal failed; holding lease until ttl",
+        }
+    }
+
+    fn renewal_recovered(self) -> &'static str {
+        match self {
+            Self::Worker => "ledger ingestor lease renewal recovered",
+            Self::Writer => "history lease renewal recovered",
         }
     }
 
@@ -428,6 +444,16 @@ pub fn lease_symbol(symbol: &str) -> String {
     symbol.to_ascii_lowercase().replace('_', "-")
 }
 
+struct LeaseSlot {
+    symbol: String,
+    client: LeaseClient,
+    flag: Arc<AtomicBool>,
+    /// Last successful acquire/renew. Transient API failures only pause the
+    /// writer once the Lease may actually have expired from this timestamp.
+    last_ok: Instant,
+    failing: bool,
+}
+
 /// One Lease per symbol. A process that serves several symbols owns each one
 /// independently: losing `eurusd` pauses only that symbol's writes, while its
 /// other symbols keep their writers. The writer reads the shared flag before
@@ -538,12 +564,19 @@ impl LeaseManager {
             }
             let flag = Arc::new(AtomicBool::new(acquired));
             flags.insert(symbol.clone(), flag.clone());
-            clients.push((symbol.clone(), client, flag));
+            clients.push(LeaseSlot {
+                symbol: symbol.clone(),
+                client,
+                flag,
+                last_ok: Instant::now(),
+                failing: false,
+            });
         }
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let renew_ms = config.renew_ms;
         let base_config = config.clone();
         let profile = config.profile;
+        let ttl = Duration::from_secs(config.ttl_secs.max(5));
         let (command_tx, mut command_rx) = mpsc::channel::<LeaseCommand>(64);
         let task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(renew_ms.max(1_000)));
@@ -556,21 +589,22 @@ impl LeaseManager {
                         let mut renewals: JoinSet<RenewalResult> = JoinSet::new();
                         let snapshot: Vec<_> = clients
                             .iter()
-                            .map(|(symbol, client, flag)| {
-                                (symbol.clone(), client.clone(), flag.clone())
+                            .enumerate()
+                            .map(|(index, slot)| {
+                                (index, slot.symbol.clone(), slot.client.clone(), slot.flag.clone())
                             })
                             .collect();
-                        for (symbol, client, flag) in snapshot {
+                        for (index, symbol, client, flag) in snapshot {
                             if renewals.len() >= MAX_CONCURRENT_RENEWALS {
-                                drain_renewals(&mut renewals, profile).await;
+                                drain_renewals(&mut renewals, &mut clients, profile, ttl).await;
                             }
                             renewals.spawn(async move {
                                 let outcome =
                                     tokio::time::timeout(timeout, client.acquire()).await;
-                                (symbol, flag, outcome)
+                                (index, symbol, flag, outcome)
                             });
                         }
-                        drain_renewals(&mut renewals, profile).await;
+                        drain_renewals(&mut renewals, &mut clients, profile, ttl).await;
                     }
                     command = command_rx.recv() => {
                         match command {
@@ -588,7 +622,13 @@ impl LeaseManager {
                                         tracing::warn!(%symbol, "{}", base_config.profile.held());
                                     }
                                     let flag = Arc::new(AtomicBool::new(acquired));
-                                    clients.push((symbol.clone(), client, flag.clone()));
+                                    clients.push(LeaseSlot {
+                                        symbol: symbol.clone(),
+                                        client,
+                                        flag: flag.clone(),
+                                        last_ok: Instant::now(),
+                                        failing: false,
+                                    });
                                     Ok(flag)
                                 }.await;
                                 let _ = reply.send(result);
@@ -596,12 +636,12 @@ impl LeaseManager {
                             Some(LeaseCommand::Release { symbol, reply }) => {
                                 if let Some(index) = clients
                                     .iter()
-                                    .position(|(name, _, _)| name == &symbol)
+                                    .position(|slot| slot.symbol == symbol)
                                 {
-                                    let (_, client, flag) = clients.remove(index);
-                                    if flag.load(Ordering::Acquire) {
+                                    let slot = clients.remove(index);
+                                    if slot.flag.load(Ordering::Acquire) {
                                         tracing::info!(%symbol, "{}", base_config.profile.releasing());
-                                        client.release().await;
+                                        slot.client.release().await;
                                     }
                                 }
                                 let _ = reply.send(());
@@ -609,8 +649,8 @@ impl LeaseManager {
                             Some(LeaseCommand::Owns { symbol, reply }) => {
                                 let owned = clients
                                     .iter()
-                                    .find(|(name, _, _)| name == &symbol)
-                                    .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire));
+                                    .find(|slot| slot.symbol == symbol)
+                                    .is_some_and(|slot| slot.flag.load(Ordering::Acquire));
                                 let _ = reply.send(owned);
                             }
                             None => break,
@@ -628,10 +668,10 @@ impl LeaseManager {
                     }
                 }
             }
-            for (symbol, client, flag) in &clients {
-                if flag.load(Ordering::Acquire) {
-                    tracing::info!(%symbol, "{}", profile.releasing());
-                    client.release().await;
+            for slot in &clients {
+                if slot.flag.load(Ordering::Acquire) {
+                    tracing::info!(symbol = %slot.symbol, "{}", profile.releasing());
+                    slot.client.release().await;
                 }
             }
         });
@@ -668,22 +708,95 @@ impl LeaseManager {
     }
 }
 
-async fn drain_renewals(renewals: &mut JoinSet<RenewalResult>, profile: LeaseProfile) {
+#[allow(clippy::too_many_arguments)]
+fn apply_renewal_outcome(
+    flag: &Arc<AtomicBool>,
+    symbol: &str,
+    profile: LeaseProfile,
+    last_ok: &mut Instant,
+    failing: &mut bool,
+    outcome: Result<io::Result<bool>, tokio::time::error::Elapsed>,
+    now: Instant,
+    ttl: Duration,
+) {
+    match outcome {
+        Ok(Ok(true)) => {
+            *last_ok = now;
+            flag.store(true, Ordering::Release);
+            if *failing {
+                *failing = false;
+                tracing::info!(%symbol, "{}", profile.renewal_recovered());
+            }
+        }
+        Ok(Ok(false)) => {
+            *failing = false;
+            if flag.swap(false, Ordering::AcqRel) {
+                tracing::warn!(%symbol, "{}", profile.lost());
+            }
+        }
+        outcome @ (Ok(Err(_)) | Err(_)) => {
+            let expired = now.saturating_duration_since(*last_ok) >= ttl;
+            if !flag.load(Ordering::Acquire) {
+                *failing = false;
+                return;
+            }
+            if expired {
+                *failing = false;
+                if flag.swap(false, Ordering::AcqRel) {
+                    match &outcome {
+                        Ok(Err(error)) => {
+                            tracing::warn!(%symbol, %error, "{}", profile.renewal_failed())
+                        }
+                        Err(_) => {
+                            tracing::warn!(%symbol, "{} renew timed out", profile.renewal_failed())
+                        }
+                        Ok(Ok(_)) => {}
+                    }
+                }
+            } else if !*failing {
+                *failing = true;
+                match &outcome {
+                    Ok(Err(error)) => {
+                        tracing::warn!(%symbol, %error, "{}", profile.renewal_retrying())
+                    }
+                    Err(_) => {
+                        tracing::warn!(%symbol, "{} renew timed out", profile.renewal_retrying())
+                    }
+                    Ok(Ok(_)) => {}
+                }
+            } else {
+                tracing::debug!(%symbol, "lease renewal still failing; holding until ttl");
+            }
+        }
+    }
+}
+
+async fn drain_renewals(
+    renewals: &mut JoinSet<RenewalResult>,
+    slots: &mut [LeaseSlot],
+    profile: LeaseProfile,
+    ttl: Duration,
+) {
     while let Some(result) = renewals.join_next().await {
         match result {
-            Ok((_symbol, flag, Ok(Ok(true)))) => flag.store(true, Ordering::Release),
-            Ok((symbol, flag, Ok(Ok(false)))) => {
-                if flag.swap(false, Ordering::AcqRel) {
-                    tracing::warn!(%symbol, "{}", profile.lost());
+            Ok((index, symbol, flag, outcome)) => {
+                if let Some(slot) = slots.get_mut(index) {
+                    apply_renewal_outcome(
+                        &slot.flag,
+                        &slot.symbol,
+                        profile,
+                        &mut slot.last_ok,
+                        &mut slot.failing,
+                        outcome,
+                        Instant::now(),
+                        ttl,
+                    );
+                } else {
+                    // A release can only run between ticks, so a missing slot
+                    // means the task finished after its symbol was removed.
+                    tracing::debug!(%symbol, "lease renewal completed for removed symbol");
+                    let _ = flag;
                 }
-            }
-            Ok((symbol, flag, Ok(Err(error)))) => {
-                flag.store(false, Ordering::Release);
-                tracing::warn!(%symbol, %error, "{}", profile.renewal_failed());
-            }
-            Ok((symbol, flag, Err(_))) => {
-                flag.store(false, Ordering::Release);
-                tracing::warn!(%symbol, "{} renew timed out", profile.renewal_failed());
             }
             Err(error) => {
                 tracing::warn!(%error, "{} renewal task failed", profile.renewal_failed());
@@ -1180,49 +1293,120 @@ mod tests {
         handle.abort();
     }
 
+    #[test]
+    fn transient_renewal_error_holds_lease_until_ttl() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let base = Instant::now();
+        let mut last_ok = base;
+        let mut failing = false;
+        let ttl = Duration::from_secs(15);
+        apply_renewal_outcome(
+            &flag,
+            "eurusd",
+            LeaseProfile::Writer,
+            &mut last_ok,
+            &mut failing,
+            Ok(Err(io::Error::other("api unavailable"))),
+            base + Duration::from_secs(10),
+            ttl,
+        );
+        assert!(flag.load(Ordering::Acquire));
+        assert!(failing);
+        apply_renewal_outcome(
+            &flag,
+            "eurusd",
+            LeaseProfile::Writer,
+            &mut last_ok,
+            &mut failing,
+            Ok(Err(io::Error::other("api unavailable"))),
+            base + Duration::from_secs(15),
+            ttl,
+        );
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(!failing);
+    }
+
+    #[test]
+    fn renewal_success_and_holder_loss_update_ownership() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut last_ok = Instant::now() - Duration::from_secs(30);
+        let mut failing = true;
+        let now = Instant::now();
+        apply_renewal_outcome(
+            &flag,
+            "eurusd",
+            LeaseProfile::Writer,
+            &mut last_ok,
+            &mut failing,
+            Ok(Ok(true)),
+            now,
+            Duration::from_secs(15),
+        );
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!failing);
+        assert_eq!(last_ok, now);
+        apply_renewal_outcome(
+            &flag,
+            "eurusd",
+            LeaseProfile::Writer,
+            &mut last_ok,
+            &mut failing,
+            Ok(Ok(false)),
+            now,
+            Duration::from_secs(15),
+        );
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(!failing);
+    }
+
     #[tokio::test]
-    async fn renewal_join_set_applies_success_loss_and_timeout_flags() {
-        let success = Arc::new(AtomicBool::new(false));
-        let lost = Arc::new(AtomicBool::new(true));
-        let timed_out = Arc::new(AtomicBool::new(true));
+    async fn renewal_timeout_is_transient_until_ttl_and_updates_drained_slot() {
+        let elapsed_error =
+            tokio::time::timeout(Duration::from_millis(0), std::future::pending::<()>())
+                .await
+                .unwrap_err();
+        let (endpoint, handle, _store) = mock_api().await;
+        let config = test_config(&endpoint, "pod-a", LeaseProfile::Writer);
+        let mut slots = vec![LeaseSlot {
+            symbol: "eurusd".to_string(),
+            client: LeaseClient::new(config).unwrap(),
+            flag: Arc::new(AtomicBool::new(true)),
+            last_ok: Instant::now(),
+            failing: false,
+        }];
+        let last_ok = slots[0].last_ok;
         let mut renewals = JoinSet::new();
-        let success_flag = success.clone();
-        renewals.spawn(async move {
-            (
-                "success".to_string(),
-                success_flag,
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    Ok::<bool, io::Error>(true)
-                })
-                .await,
-            )
-        });
-        let lost_flag = lost.clone();
-        renewals.spawn(async move {
-            (
-                "lost".to_string(),
-                lost_flag,
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    Ok::<bool, io::Error>(false)
-                })
-                .await,
-            )
-        });
-        let timeout_flag = timed_out.clone();
-        renewals.spawn(async move {
-            (
-                "timeout".to_string(),
-                timeout_flag,
-                tokio::time::timeout(Duration::from_millis(1), async {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    Ok::<bool, io::Error>(true)
-                })
-                .await,
-            )
-        });
-        drain_renewals(&mut renewals, LeaseProfile::Writer).await;
-        assert!(success.load(Ordering::Acquire));
-        assert!(!lost.load(Ordering::Acquire));
-        assert!(!timed_out.load(Ordering::Acquire));
+        let flag = slots[0].flag.clone();
+        renewals.spawn(async move { (0, "eurusd".to_string(), flag, Err(elapsed_error)) });
+        drain_renewals(
+            &mut renewals,
+            &mut slots,
+            LeaseProfile::Writer,
+            Duration::from_secs(15),
+        )
+        .await;
+        assert!(slots[0].flag.load(Ordering::Acquire));
+        assert!(slots[0].failing);
+        assert_eq!(slots[0].last_ok, last_ok);
+
+        // The second failed tick beyond the TTL clears ownership.
+        let elapsed_error =
+            tokio::time::timeout(Duration::from_millis(0), std::future::pending::<()>())
+                .await
+                .unwrap_err();
+        slots[0].last_ok = Instant::now() - Duration::from_secs(16);
+        let mut renewals = JoinSet::new();
+        let flag = slots[0].flag.clone();
+        renewals.spawn(async move { (0, "eurusd".to_string(), flag, Err(elapsed_error)) });
+        drain_renewals(
+            &mut renewals,
+            &mut slots,
+            LeaseProfile::Writer,
+            Duration::from_secs(15),
+        )
+        .await;
+        assert!(!slots[0].flag.load(Ordering::Acquire));
+        assert!(!slots[0].failing);
+        handle.abort();
     }
 }

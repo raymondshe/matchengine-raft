@@ -5,7 +5,9 @@ import { test } from "node:test";
 
 import {
   BarStore,
+  CHART_INTERVALS,
   barsEqual,
+  chartIntervalLabel,
   publishBars,
   type Bar,
   type BarSubscriber,
@@ -14,6 +16,14 @@ import {
 function bar(time: number, close: number, volume = 1, closed = false): Bar {
   return { time, open: close, high: close, low: close, close, volume, closed };
 }
+
+test("chart interval tabs cover every supported bar interval in display order", () => {
+  assert.deepEqual([...CHART_INTERVALS], ["1s", "1m", "5m", "15m", "30m", "1h", "4h", "1d"]);
+  assert.deepEqual(
+    CHART_INTERVALS.map(chartIntervalLabel),
+    ["1s", "1m", "5m", "15m", "30m", "1H", "4H", "1D"],
+  );
+});
 
 test("bar snapshots are cached until the interval's dirty version changes", () => {
   const store = new BarStore();

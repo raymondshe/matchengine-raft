@@ -24,6 +24,9 @@ import {
   getGrids,
   gridBandPreview,
   gridIsLiveStatus,
+  GRID_MARKET_BAR_LIMIT,
+  gridMarketSnapshotFromBars,
+  gridMarketStatsFromDay,
   gridRangePercent,
   gridRules,
   gridValuesPreview,
@@ -50,7 +53,13 @@ import {
   type GridStreamUpdate,
   type GridView,
 } from "../../lib/grid";
+import { BarStore, chartIntervalLabel } from "../../lib/bars";
 import { feedSymbolForTarget } from "../../lib/catalog";
+import type { ChartIndicatorKey } from "../../lib/indicators";
+import {
+  readStoredChartIndicators,
+  writeStoredChartIndicators,
+} from "../../lib/persistence";
 import { formatAmount, formatAmountCompact } from "../../lib/format";
 import {
   createSingleFlight,
@@ -58,8 +67,11 @@ import {
 } from "../../lib/refresh";
 import { formatLocalDateTime } from "../../lib/time";
 import type { DeskTarget } from "../../lib/types";
+import { use24hStats } from "../../hooks/use24hStats";
 import { useGridStream } from "../../hooks/useGridStream";
+import { useMarketFeed } from "../../hooks/useMarketFeed";
 import { BotEmptyState, BotMetricGrid, BotRangeMeter, BotStatusPill, botProductLabel } from "../bots/BotWidgets";
+import { ChartIndicatorControls, ChartIntervalToggle } from "../ChartControls";
 import { GridDetailPanel } from "./GridDetailPanel";
 import { GridPriceChart, type GridChartLine, type GridChartRange } from "./GridPriceChart";
 
@@ -441,6 +453,7 @@ function GridCard({
 }
 
 export function GridPage({ targets, ready, catalogError, userId }: Props) {
+  const { interval, setInterval_, subscribeFeed } = useMarketFeed();
   const spotTargets = useMemo(
     () => targets.filter((target) => target.product === "spot"),
     [targets],
@@ -458,11 +471,16 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
   const [form, setForm] = useState<GridFormValues>(EMPTY_GRID_FORM);
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [filter, setFilter] = useState<GridFilter>("all");
+  const [filter, setFilter] = useState<GridFilter>("live");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [alerts, setAlerts] = useState<GridAlertsByStrategy>({});
   const [detailNonce, setDetailNonce] = useState(0);
   const [market, setMarket] = useState<GridMarketSnapshot>(EMPTY_GRID_MARKET);
+  const [indicators, setIndicators] = useState<ChartIndicatorKey[]>(readStoredChartIndicators);
+  const marketBarsRef = useRef(new BarStore());
+  const marketHistoryReadyRef = useRef(false);
+  const marketIntervalRef = useRef(interval);
+  marketIntervalRef.current = interval;
   const requestSeq = useRef(0);
   const targetRef = useRef(target);
   targetRef.current = target;
@@ -491,6 +509,10 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     });
   }
   const appliedDefaults = useRef<string>("");
+
+  useEffect(() => {
+    writeStoredChartIndicators(indicators);
+  }, [indicators]);
 
   const applyStreamSnapshot = useCallback((snapshot: GridStreamSnapshot) => {
     if (
@@ -559,6 +581,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     [spotTargets, target],
   );
   const feedSymbol = selectedDeskTarget ? feedSymbolForTarget(selectedDeskTarget) : target;
+  const dayStats = use24hStats(feedSymbol || null);
   const gridStream = useGridStream(target, userId, ready && Boolean(target), {
     onSnapshot: applyStreamSnapshot,
     onUpdate: applyStreamUpdate,
@@ -581,7 +604,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     setLoading(false);
     setForm(EMPTY_GRID_FORM);
     setTouched(false);
-    setFilter("all");
+    setFilter("live");
     setSelectedId(null);
     setAlerts({});
     appliedDefaults.current = "";
@@ -631,9 +654,14 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
     });
   }, [meta, userId]);
 
-  // Market history/24h stats for the active spot target. The panel falls back
-  // to the range ladder preview when history is unavailable.
+  // Selected-interval history for the active spot target, matching the spot
+  // chart's `/md/klines?interval=...&limit=500` path. The panel falls back to
+  // the range ladder preview when history is unavailable. History seeds the
+  // shared BarStore; the live trade feed folds into every interval so the open
+  // candle updates immediately, with the REST poll reconciling older windows.
   useEffect(() => {
+    marketBarsRef.current.reset();
+    marketHistoryReadyRef.current = false;
     if (!feedSymbol) {
       setMarket(EMPTY_GRID_MARKET);
       return;
@@ -645,14 +673,20 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
       controller = new AbortController();
       try {
         const response = await fetch(
-          `/md/klines?symbol=${encodeURIComponent(feedSymbol)}&interval=5m&limit=288`,
+          `/md/klines?symbol=${encodeURIComponent(feedSymbol)}&interval=${encodeURIComponent(interval)}&limit=${GRID_MARKET_BAR_LIMIT}`,
           { signal: controller.signal },
         );
         if (!response.ok) return;
         const rows = (await response.json()) as unknown;
-        if (!cancelled) setMarket(parseGridKlines(rows));
+        if (cancelled) return;
+        const snapshot = parseGridKlines(rows);
+        marketBarsRef.current.applyHistoryBars(interval, snapshot.bars);
+        marketHistoryReadyRef.current = snapshot.bars.length > 0;
+        const bars = marketBarsRef.current.series(interval);
+        setMarket((current) => gridMarketSnapshotFromBars(bars, current.stats));
       } catch {
-        // History may be disabled during startup; keep the ladder fallback.
+        // History may be disabled during startup; keep the live chart or
+        // ladder fallback.
       }
     };
     setMarket(EMPTY_GRID_MARKET);
@@ -663,7 +697,29 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
       controller?.abort();
       window.clearInterval(timer);
     };
-  }, [feedSymbol]);
+  }, [feedSymbol, interval]);
+
+  // Subscribe the selected grid target to the same live feed as the spot
+  // terminal. A replayed snapshot trade must not double-count volume once
+  // history has seeded the store, mirroring the terminal BarStore contract.
+  useEffect(() => {
+    if (!feedSymbol) return;
+    return subscribeFeed(feedSymbol, ["trade"], (data) => {
+      if (String(data.e ?? "") !== "trade" || String(data.s ?? "") !== feedSymbol) {
+        return;
+      }
+      if (data.snapshot === true && marketHistoryReadyRef.current) return;
+      const ts = Number(data.T ?? data.E ?? 0);
+      const price = Number(data.p);
+      const qty = Number(data.q);
+      if (!Number.isFinite(ts) || ts <= 0 || !Number.isFinite(price) || price <= 0) {
+        return;
+      }
+      marketBarsRef.current.addTrade(ts, price, Number.isFinite(qty) && qty > 0 ? qty : 0);
+      const bars = marketBarsRef.current.series(marketIntervalRef.current);
+      setMarket((current) => gridMarketSnapshotFromBars(bars, current.stats));
+    });
+  }, [feedSymbol, subscribeFeed]);
 
   const setField = (field: keyof GridFormValues, value: string) => {
     setForm((current) => ({ ...current, [field]: value }));
@@ -768,14 +824,15 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
   const baseAsset = meta?.base_asset ?? "base";
   const quoteAsset = meta?.quote_asset ?? "quote";
   const priceDecimals = meta?.price_decimals ?? 2;
-  const marketPrice = market.stats.lastPrice;
+  const marketStats = gridMarketStatsFromDay(market.stats, dayStats);
+  const marketPrice = marketStats.lastPrice;
   const marketPriceText =
     marketPrice !== null && Number.isFinite(marketPrice)
       ? formatGridPrice(marketPrice, priceDecimals)
       : meta?.suggested_reference
         ? formatAmount(meta.suggested_reference)
         : "—";
-  const changePct = market.stats.changePct;
+  const changePct = marketStats.changePct;
   const changeTone =
     changePct === null ? "" : changePct >= 0 ? "buy" : "sell";
   const sliderCount = (() => {
@@ -929,26 +986,45 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
                 <div>
                   <span>24h high</span>
                   <strong>
-                    {market.stats.high !== null
-                      ? formatGridPrice(market.stats.high, priceDecimals)
+                    {marketStats.high !== null
+                      ? formatGridPrice(marketStats.high, priceDecimals)
                       : "—"}
                   </strong>
                 </div>
                 <div>
                   <span>24h low</span>
                   <strong>
-                    {market.stats.low !== null
-                      ? formatGridPrice(market.stats.low, priceDecimals)
+                    {marketStats.low !== null
+                      ? formatGridPrice(marketStats.low, priceDecimals)
                       : "—"}
                   </strong>
                 </div>
               </div>
             </header>
 
-            <div className="grid-chart-stage">
+            <div className="grid-chart-toolbar">
+              <ChartIndicatorControls
+                indicators={indicators}
+                onChange={setIndicators}
+              />
+              <ChartIntervalToggle
+                interval={interval}
+                onChange={setInterval_}
+                idPrefix="grid-chart"
+              />
+            </div>
+
+            <div
+              className="grid-chart-stage"
+              id="grid-chart-region"
+              role="region"
+              aria-label={`${displaySymbol} ${chartIntervalLabel(interval)} candlestick chart`}
+            >
               {market.bars.length > 0 ? (
                 <GridPriceChart
                   bars={market.bars}
+                  interval={interval}
+                  indicators={indicators}
                   priceTick={meta?.price_tick}
                   priceDecimals={meta?.price_decimals}
                   lines={chartLines}
@@ -960,7 +1036,7 @@ export function GridPage({ targets, ready, catalogError, userId }: Props) {
               )}
               <span className="grid-chart-tag">
                 {market.bars.length > 0
-                  ? "5m · 6h view · drag Lower/Upper to adjust range"
+                  ? `${chartIntervalLabel(interval)} · drag Lower/Upper to adjust range`
                   : "Range preview"}
               </span>
             </div>

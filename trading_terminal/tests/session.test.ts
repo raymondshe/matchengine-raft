@@ -69,6 +69,26 @@ test("leaving options strips options-only query parameters", () => {
   assert.equal(options.get("tab"), "chart");
 });
 
+test("URL session query mirrors the active user id and replaces stale values", () => {
+  const grid = new URLSearchParams(
+    applyViewToSearch("?view=grid&user_id=1&debug=1", "grid", 1000),
+  );
+  assert.equal(grid.get("view"), "grid");
+  assert.equal(grid.get("user_id"), "1000");
+  assert.equal(grid.get("debug"), "1");
+
+  const changed = new URLSearchParams(
+    applyViewToSearch("?view=spot&user_id=1000", "spot", 12.9),
+  );
+  assert.equal(changed.get("user_id"), "12");
+
+  const invalid = new URLSearchParams(applyViewToSearch("", "wallet", Number.NaN));
+  assert.equal(invalid.get("user_id"), "0");
+
+  const withoutUser = new URLSearchParams(applyViewToSearch("?view=grid&user_id=7", "grid"));
+  assert.equal(withoutUser.get("user_id"), "7");
+});
+
 test("initial view prefers an explicit query over pathname and persisted view", () => {
   assert.equal(resolveInitialView("?view=spot", "/options", "options"), "spot");
   assert.equal(resolveInitialView("?view=wallet", "/", "spot"), "wallet");

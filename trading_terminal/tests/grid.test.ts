@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { BarStore } from "../src/lib/bars";
 import {
   EMPTY_GRID_FORM,
+  GRID_MARKET_BAR_LIMIT,
   adjustGridRange,
   applyGridAlertList,
   applyGridUpdate,
@@ -19,6 +21,8 @@ import {
   gridIsLiveStatus,
   gridListFromSnapshot,
   gridLiveFrameAction,
+  gridMarketSnapshotFromBars,
+  gridMarketStatsFromDay,
   gridOrderIsTerminal,
   gridOrderStateLabel,
   gridRangePercent,
@@ -637,6 +641,108 @@ test("risk PATCH targets one grid with the demo-action header and expected revis
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("grid market snapshot follows live 5m bars folded through BarStore", () => {
+  const store = new BarStore();
+  const base = Math.floor(1_798_780_000_000 / 300_000) * 300_000;
+  store.applyHistoryBars("5m", [
+    {
+      time: Math.floor(base / 1_000),
+      open: 1.3,
+      high: 1.31,
+      low: 1.29,
+      close: 1.3,
+      volume: 10,
+      closed: false,
+    },
+  ]);
+  store.addTrade(base + 10_000, 1.32, 2);
+  store.addTrade(base + 20_000, 1.28, 3);
+  const first = gridMarketSnapshotFromBars(store.series("5m"), {
+    lastPrice: 1.3,
+    changePct: 0,
+    high: 1.31,
+    low: 1.29,
+    volumeBase: 10,
+    volumeQuote: 13,
+  });
+  assert.equal(first.bars.length, 1);
+  assert.equal(first.bars[0].close, 1.28);
+  assert.equal(first.bars[0].high, 1.32);
+  assert.equal(first.bars[0].low, 1.28);
+  assert.equal(first.bars[0].volume, 15);
+  assert.equal(first.stats.lastPrice, 1.28);
+  assert.equal(first.stats.high, 1.32);
+  assert.equal(first.stats.low, 1.28);
+  assert.equal(first.stats.volumeBase, 15);
+  assert.equal(first.stats.volumeQuote, 13);
+  assert.ok(first.stats.changePct !== null && first.stats.changePct < 0);
+
+  // A new 5m window appends live without waiting for the REST reconciliation.
+  store.addTrade(base + 300_000, 1.27, 4);
+  const second = gridMarketSnapshotFromBars(store.series("5m"), first.stats);
+  assert.equal(second.bars.length, 2);
+  assert.equal(second.bars[1].time, Math.floor((base + 300_000) / 1_000));
+  assert.equal(second.stats.lastPrice, 1.27);
+
+  // The chart keeps the same 500-window bound as the spot terminal's /md/klines.
+  const many = Array.from({ length: GRID_MARKET_BAR_LIMIT + 5 }, (_, index) => ({
+    time: 1_000 + index * 300,
+    open: 1 + index,
+    high: 1 + index,
+    low: 1 + index,
+    close: 1 + index,
+    volume: 1,
+    closed: true,
+  }));
+  const capped = gridMarketSnapshotFromBars(many);
+  assert.equal(capped.bars.length, GRID_MARKET_BAR_LIMIT);
+  assert.equal(capped.bars[0].time, many[5].time);
+  assert.equal(gridMarketSnapshotFromBars([]).bars.length, 0);
+});
+
+test("grid header day stats stay 24h while the chart interval changes", () => {
+  const fallback = {
+    lastPrice: 1.31,
+    changePct: 99,
+    high: 1.5,
+    low: 1.2,
+    volumeBase: 10,
+    volumeQuote: 13,
+  };
+  assert.equal(gridMarketStatsFromDay(fallback, null), fallback);
+  assert.equal(
+    gridMarketStatsFromDay(fallback, { open: 0, high: null, low: null }),
+    fallback,
+  );
+  const noLivePrice = { ...fallback, lastPrice: null };
+  assert.equal(
+    gridMarketStatsFromDay(noLivePrice, { open: 1.3, high: null, low: null }),
+    noLivePrice,
+  );
+  const liveLow = gridMarketStatsFromDay(fallback, {
+    open: 1.3,
+    high: 1.32,
+    low: 1.295,
+  });
+  assert.equal(liveLow.changePct, ((1.31 - 1.3) / 1.3) * 100);
+  assert.equal(liveLow.high, 1.32);
+  assert.equal(liveLow.low, 1.295);
+  assert.equal(liveLow.volumeBase, 10);
+  const liveHigh = gridMarketStatsFromDay(
+    { ...fallback, lastPrice: 1.335 },
+    { open: 1.3, high: 1.32, low: 1.305 },
+  );
+  assert.equal(liveHigh.high, 1.335);
+  assert.equal(liveHigh.low, 1.305);
+  const missingDayRange = gridMarketStatsFromDay(fallback, {
+    open: 1.3,
+    high: null,
+    low: null,
+  });
+  assert.equal(missingDayRange.high, 1.5);
+  assert.equal(missingDayRange.low, 1.2);
 });
 
 test("shared bot widgets advertise all three product terminals", () => {

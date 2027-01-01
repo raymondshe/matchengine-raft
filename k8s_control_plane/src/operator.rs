@@ -215,6 +215,27 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperatorRenewalAction {
+    Renewed,
+    LostOtherHolder,
+    RetryTransient,
+    LostExpired,
+}
+
+fn classify_operator_renewal(
+    outcome: Result<bool, ()>,
+    elapsed_since_success: Duration,
+    lease_duration: Duration,
+) -> OperatorRenewalAction {
+    match outcome {
+        Ok(true) => OperatorRenewalAction::Renewed,
+        Ok(false) => OperatorRenewalAction::LostOtherHolder,
+        Err(()) if elapsed_since_success >= lease_duration => OperatorRenewalAction::LostExpired,
+        Err(()) => OperatorRenewalAction::RetryTransient,
+    }
+}
+
 struct LeaseKeeper {
     lost: watch::Receiver<bool>,
 }
@@ -324,27 +345,70 @@ impl LeaseKeeper {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(options.lease_renew);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_ok = Instant::now();
+            let mut failing = false;
             loop {
                 ticker.tick().await;
-                match renew_once(
-                    &api,
-                    &options.lease_name,
-                    &options.identity,
+                let result = tokio::time::timeout(
                     options.lease_duration,
-                    &metrics,
+                    renew_once(
+                        &api,
+                        &options.lease_name,
+                        &options.identity,
+                        options.lease_duration,
+                        &metrics,
+                    ),
                 )
-                .await
+                .await;
+                let outcome = match &result {
+                    Ok(Ok(renewed)) => Ok(*renewed),
+                    Ok(Err(_)) | Err(_) => Err(()),
+                };
+                let failure = match &result {
+                    Ok(Err(error)) => Some(format!("{error:#}")),
+                    Err(_) => Some(format!(
+                        "renew timed out after {:?}",
+                        options.lease_duration
+                    )),
+                    Ok(Ok(_)) => None,
+                };
+                match classify_operator_renewal(outcome, last_ok.elapsed(), options.lease_duration)
                 {
-                    Ok(true) => debug!("leader lease renewed"),
-                    Ok(false) => {
+                    OperatorRenewalAction::Renewed => {
+                        last_ok = Instant::now();
+                        if failing {
+                            failing = false;
+                            info!("leader lease renewal recovered");
+                        } else {
+                            debug!("leader lease renewed");
+                        }
+                    }
+                    OperatorRenewalAction::LostOtherHolder => {
                         warn!("leader lease moved to another holder");
                         let _ = tx.send(true);
                         return;
                     }
-                    Err(error) => {
-                        warn!(%error, "leader lease renewal failed");
+                    OperatorRenewalAction::LostExpired => {
+                        warn!(
+                            error = failure.as_deref().unwrap_or("unknown"),
+                            "leader lease renewal failed past lease duration"
+                        );
                         let _ = tx.send(true);
                         return;
+                    }
+                    OperatorRenewalAction::RetryTransient => {
+                        if !failing {
+                            failing = true;
+                            warn!(
+                                error = failure.as_deref().unwrap_or("unknown"),
+                                "leader lease renewal failed; retrying within lease duration"
+                            );
+                        } else {
+                            debug!(
+                                error = failure.as_deref().unwrap_or("unknown"),
+                                "leader lease renewal still failing"
+                            );
+                        }
                     }
                 }
             }
@@ -11375,6 +11439,27 @@ mod tests {
             ..base
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn operator_renewal_retries_transient_errors_until_duration() {
+        let duration = Duration::from_secs(45);
+        assert_eq!(
+            classify_operator_renewal(Ok(true), Duration::from_secs(50), duration),
+            OperatorRenewalAction::Renewed
+        );
+        assert_eq!(
+            classify_operator_renewal(Ok(false), Duration::from_secs(1), duration),
+            OperatorRenewalAction::LostOtherHolder
+        );
+        assert_eq!(
+            classify_operator_renewal(Err(()), Duration::from_secs(44), duration),
+            OperatorRenewalAction::RetryTransient
+        );
+        assert_eq!(
+            classify_operator_renewal(Err(()), Duration::from_secs(45), duration),
+            OperatorRenewalAction::LostExpired
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use matchengine_grid_core::types as core_types;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide as EngineOrderSide;
+use matchengine_raft::order_book::OrderType;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Bound;
@@ -51,8 +52,11 @@ use crate::grid::core_rules;
 use crate::grid::decode_grid_order_id;
 use crate::grid::fence_from;
 use crate::grid::fx;
+use crate::grid::grid_close_hold_id;
+use crate::grid::grid_close_order_id;
 use crate::grid::grid_hold_id;
 use crate::grid::grid_order_id;
+use crate::grid::is_grid_close_order;
 use crate::grid::order_side;
 use crate::grid::raw;
 use crate::grid::reason_code;
@@ -394,10 +398,11 @@ impl LedgerState {
     }
 
     /// Drops legacy dormant-level marks that came from rejecting a managed
-    /// pre-submit child during a fence. A genuine post-only rejection has no
-    /// cancel outbox; a managed cancellation does, and must not leave the
-    /// level dormant after the grid resumes.
+    /// pre-submit child during a fence or a child built with the wrong engine
+    /// symbol id. A genuine post-only rejection has no cancel outbox and its
+    /// symbol matches the strategy's configured engine symbol.
     fn reconciled_grid_dormant_levels(&self, strategy_id: u64, dormant_levels: &[u32]) -> Vec<u32> {
+        let configured_symbol = self.grid_symbol_ids.get(&strategy_id).copied();
         let mut rejected_by_level: HashMap<u32, (u32, u32)> = HashMap::new();
         let mut working_levels = HashSet::new();
         for order in self.orders.values() {
@@ -416,7 +421,10 @@ impl LedgerState {
             }
             let entry = rejected_by_level.entry(level).or_insert((0, 0));
             entry.0 += 1;
-            if self.outbox.contains_key(&(order.id, OutboxKind::Cancel)) {
+            if self.outbox.contains_key(&(order.id, OutboxKind::Cancel))
+                || configured_symbol
+                    .is_some_and(|configured| order.engine_order.symbol_id != configured)
+            {
                 entry.1 += 1;
             }
         }
@@ -1105,6 +1113,15 @@ impl LedgerState {
         let Some(mut record) = self.grid_strategies.get(&strategy_id).cloned() else {
             return;
         };
+        if is_grid_close_order(order.id) {
+            self.journal_grid_strategy(strategy_id);
+            record.updated_seq = seq;
+            // A close order is not a ladder child: its terminal event only
+            // decides whether the drain is flat or needs an explicit retry.
+            self.maybe_complete_grid_drain(&mut record, seq, false);
+            self.grid_strategies.insert(strategy_id, record);
+            return;
+        }
         let level = decode_grid_order_id(order.id).map(|(_, level, _)| level);
         let was_fenced = status_from(record.status).is_some_and(|status| status.is_fenced());
         let externally_missing =
@@ -1123,9 +1140,14 @@ impl LedgerState {
         {
             record.cancelled_qty = cancelled.raw();
         }
+        let symbol_matches = self
+            .grid_symbol_ids
+            .get(&strategy_id)
+            .is_none_or(|configured| order.engine_order.symbol_id == *configured);
         if terminal_state == OrderState::Rejected
             && !order.cancel_pending
             && !self.outbox.contains_key(&(order.id, OutboxKind::Cancel))
+            && symbol_matches
             && matches!(
                 previous_state,
                 OrderState::PendingSubmit | OrderState::Unknown
@@ -1171,11 +1193,122 @@ impl LedgerState {
                 fill_seq: record.last_fill_seq,
             });
         }
-        self.maybe_complete_grid_drain(&mut record, seq);
+        self.maybe_complete_grid_drain(&mut record, seq, true);
         self.grid_strategies.insert(strategy_id, record);
     }
 
-    fn maybe_complete_grid_drain(&mut self, record: &mut GridStrategyRecord, seq: u64) {
+    fn has_live_grid_close_order(&self, strategy_id: u64) -> bool {
+        self.orders.values().any(|order| {
+            is_grid_close_order(order.id)
+                && !order.state.is_terminal()
+                && self.strategy_holds.get(&order.hold_id) == Some(&strategy_id)
+        })
+    }
+
+    fn place_grid_close_order(
+        &mut self,
+        record: &GridStrategyRecord,
+        volume: Fixed,
+        seq: u64,
+    ) -> Result<(), LedgerErrorCode> {
+        let user = record.owner_user_id;
+        let strategy_id = record.strategy_id;
+        let attempts = self
+            .orders
+            .values()
+            .filter(|order| {
+                is_grid_close_order(order.id)
+                    && self.strategy_holds.get(&order.hold_id) == Some(&strategy_id)
+            })
+            .count() as u64;
+        let order_id = grid_close_order_id(strategy_id, attempts.saturating_add(1));
+        let hold_id = grid_close_hold_id(order_id);
+        if self.orders.contains_key(&order_id) || self.holds.contains_key(&hold_id) {
+            return Ok(());
+        }
+        let base_asset = record.params.base_asset;
+        if self.strategy_available(user, strategy_id, base_asset) < volume {
+            return Err(LedgerErrorCode::InsufficientFunds);
+        }
+        self.post_strategy(
+            user,
+            strategy_id,
+            base_asset,
+            Bucket::Available,
+            neg(volume),
+        )?;
+        self.post_strategy(user, strategy_id, base_asset, Bucket::Held, volume)?;
+        self.journal_hold(hold_id);
+        self.holds.insert(
+            hold_id,
+            Hold {
+                id: hold_id,
+                user,
+                asset: base_asset,
+                remaining: volume,
+                order_id: Some(order_id),
+            },
+        );
+        self.journal_strategy_hold(hold_id);
+        self.strategy_holds.insert(hold_id, strategy_id);
+        let mut engine_order = Order::new(EngineOrderSide::Sell, Fixed::ZERO, volume, seq);
+        engine_order.live = OrderType::Market;
+        engine_order.symbol_id = self.grid_symbol_ids.get(&strategy_id).copied().unwrap_or(1);
+        engine_order.owner_id = Some(user);
+        engine_order.id = order_id as u64;
+        let intent = OrderIntent {
+            id: order_id,
+            client_key: order_id as ClientKey,
+            user,
+            target: record.target,
+            side: OrderSide::Sell,
+            base_asset,
+            quote_asset: record.params.quote_asset,
+            price: Fixed::ZERO,
+            volume,
+            filled_volume: Fixed::ZERO,
+            placement_price: Fixed::ZERO,
+            placement_volume: volume,
+            placement_hold_amount: volume,
+            hold_id,
+            hold_asset: base_asset,
+            hold_amount: volume,
+            state: OrderState::PendingSubmit,
+            cancel_pending: false,
+            engine_id: None,
+            engine_sequence: None,
+            pending_amend: None,
+            engine_order,
+            created_seq: seq,
+            updated_seq: seq,
+        };
+        self.journal_order(order_id);
+        self.orders.insert(order_id, intent);
+        self.journal_client_order((user, record.target, order_id as ClientKey));
+        self.client_orders
+            .insert((user, record.target, order_id as ClientKey), order_id);
+        let outbox_key = (order_id, OutboxKind::Submit);
+        self.journal_outbox(outbox_key);
+        self.outbox.insert(
+            outbox_key,
+            OutboxRecord {
+                order_id,
+                kind: OutboxKind::Submit,
+                state: OutboxState::Pending,
+                attempts: 0,
+                seq,
+            },
+        );
+        self.outbox_traffic_class.insert(outbox_key, TRAFFIC_RISK);
+        Ok(())
+    }
+
+    fn maybe_complete_grid_drain(
+        &mut self,
+        record: &mut GridStrategyRecord,
+        seq: u64,
+        allow_new_close: bool,
+    ) {
         if record.status != STATUS_STOPPING {
             return;
         }
@@ -1196,17 +1329,81 @@ impl LedgerState {
             }
             crate::grid::FENCE_CLOSE => {
                 let base = record.params.base_asset;
-                let remaining =
-                    self.strategy_available(record.owner_user_id, record.strategy_id, base)
-                        + self.strategy_balance(
-                            record.owner_user_id,
-                            record.strategy_id,
-                            base,
-                            Bucket::Held,
-                        );
+                let user = record.owner_user_id;
+                let strategy_id = record.strategy_id;
+                let available = self.strategy_available(user, strategy_id, base);
+                let held = self.strategy_balance(user, strategy_id, base, Bucket::Held);
+                let remaining = add_fixed(available, held).unwrap_or(Fixed::ZERO);
                 if remaining <= Fixed::ZERO {
                     record.status = STATUS_COMPLETED;
                     record.fence_target = crate::grid::FENCE_NONE;
+                    record.pending_action = None;
+                    record.terminal_seq = Some(seq);
+                    record.updated_seq = seq;
+                    return;
+                }
+                if self.has_live_grid_close_order(strategy_id) {
+                    return;
+                }
+                let step = Fixed::from_raw(record.params.qty_step);
+                let min_qty = Fixed::from_raw(record.params.min_qty);
+                let sellable = floor_to_step(available, step);
+                if sellable >= min_qty && sellable > Fixed::ZERO {
+                    if !allow_new_close {
+                        return;
+                    }
+                    self.journal_grid_strategy(strategy_id);
+                    if let Err(error) = self.place_grid_close_order(record, sellable, seq) {
+                        tracing::warn!(
+                            ?error,
+                            strategy_id,
+                            "grid close order placement failed; drain stays pending"
+                        );
+                        return;
+                    }
+                    if record.pending_action.is_none() {
+                        record.pending_action = Some(GridPendingAction {
+                            key: core::keys::close_key(
+                                core_types::StrategyId(strategy_id),
+                                record.revision,
+                            )
+                            .0,
+                            kind: PENDING_CLOSE,
+                            reason: record
+                                .stop_reason
+                                .unwrap_or(reason_code(core_types::StopReason::UserClose)),
+                            revision: record.revision,
+                            level: None,
+                            side: None,
+                            qty: sellable.raw(),
+                            price: 0,
+                            fill_seq: record.last_fill_seq,
+                        });
+                    }
+                    record.updated_seq = seq;
+                    return;
+                }
+                // The entire remaining base balance is below one tradable lot
+                // (rounding dust). Sweep it back to the parent so the closed
+                // strategy account is actually flat.
+                if held == Fixed::ZERO && available > Fixed::ZERO {
+                    self.journal_grid_strategy(strategy_id);
+                    if let Err(error) = self
+                        .post_strategy(user, strategy_id, base, Bucket::Available, neg(available))
+                        .and_then(|()| {
+                            self.post(AccountOwner::User(user), base, Bucket::Available, available)
+                        })
+                    {
+                        tracing::warn!(
+                            ?error,
+                            strategy_id,
+                            "grid close dust sweep failed; drain stays pending"
+                        );
+                        return;
+                    }
+                    record.status = STATUS_COMPLETED;
+                    record.fence_target = crate::grid::FENCE_NONE;
+                    record.pending_action = None;
                     record.terminal_seq = Some(seq);
                     record.updated_seq = seq;
                 }
@@ -1223,7 +1420,7 @@ impl LedgerState {
             .orders
             .iter()
             .filter(|(_, order)| {
-                if order.state.is_terminal() {
+                if order.state.is_terminal() || is_grid_close_order(order.id) {
                     return false;
                 }
                 let Some(strategy_id) = self.grid_strategy_for_order(order) else {
@@ -1264,10 +1461,25 @@ impl LedgerState {
             return;
         };
         self.prune_terminal_grids_for_user(order.user);
-        let Some(level) = decode_grid_order_id(order.id).map(|(_, level, _)| level) else {
+        let Some(mut record) = self.grid_strategies.get(&strategy_id).cloned() else {
             return;
         };
-        let Some(mut record) = self.grid_strategies.get(&strategy_id).cloned() else {
+        if is_grid_close_order(order.id) {
+            let base_fee = if fee_asset == order.base_asset {
+                fee
+            } else {
+                Fixed::ZERO
+            };
+            let filled_delta = add_fixed(volume, base_fee).unwrap_or(volume);
+            self.journal_grid_strategy(strategy_id);
+            if let Ok(next) = add_fixed(Fixed::from_raw(record.filled_qty), neg(filled_delta)) {
+                record.filled_qty = next.raw().max(0);
+            }
+            record.updated_seq = seq;
+            self.grid_strategies.insert(strategy_id, record);
+            return;
+        }
+        let Some(level) = decode_grid_order_id(order.id).map(|(_, level, _)| level) else {
             return;
         };
         let Some(core_side) = (match order.side {
@@ -1703,15 +1915,20 @@ impl LedgerState {
             })
             .map_err(core_error)?;
             self.preflight_grid_children(&plan.effects, &record)?;
+            // The symbol mapping must exist before placement, otherwise the
+            // initial ladder silently falls back to symbol id 1 and the engine
+            // rejects every child for a multi-symbol ledger target.
+            self.grid_symbol_ids.insert(strategy_id, symbol_id);
             self.apply_grid_transfers(&plan.effects, user, strategy_id)?;
             let created = self.place_grid_children(&plan.effects, &mut record, seq)?;
             record.working_children = created;
             record.filled_qty = plan.state.filled_qty.raw();
             record.status = STATUS_ACTIVE;
             record.stop_reason = Some(reason_code(core_types::StopReason::Triggered));
+        } else {
+            self.grid_symbol_ids.insert(strategy_id, symbol_id);
         }
 
-        self.grid_symbol_ids.insert(strategy_id, symbol_id);
         self.grid_strategies.insert(strategy_id, record);
         self.grid_by_client
             .insert(client_strategy_id.to_string(), strategy_id);
@@ -1757,7 +1974,7 @@ impl LedgerState {
             self.journal_grid_strategy(strategy_id);
             let hint = (target != core_types::FenceTarget::None).then_some(fence_target);
             self.apply_grid_status_effects(&effects, &mut record, seq, hint);
-            self.maybe_complete_grid_drain(&mut record, seq);
+            self.maybe_complete_grid_drain(&mut record, seq, true);
             self.grid_strategies.insert(strategy_id, record.clone());
         }
         Ok(LedgerOutcome::Grid {
@@ -1954,8 +2171,17 @@ impl LedgerState {
             self.reconcile_grid_child_orders(strategy_id, record.cancelled_qty)?;
         let next_slice = self.next_grid_child_slice(strategy_id, record.next_slice);
         let next_slice_changed = next_slice > record.next_slice;
-        let dormant_levels =
+        let mut dormant_levels =
             self.reconciled_grid_dormant_levels(strategy_id, &record.dormant_levels);
+        // A live grid whose every level is dormant and that has no working
+        // children is wedged: opposite sides of a valid ladder cannot both
+        // cross the same market price. This happens when a snapshot/log
+        // replay recreates a child with the corrected symbol id but replays a
+        // rejection produced by the old wrong-symbol child. Clear the false
+        // marks so active-deficit fencing and a normal resume can recover it.
+        if working_children == 0 && dormant_levels.len() as u32 == record.params.grid_count {
+            dormant_levels.clear();
+        }
         let dormant_changed = dormant_levels != record.dormant_levels;
         let expected_children = record
             .params
@@ -1975,12 +2201,17 @@ impl LedgerState {
             && record.fence_target == crate::grid::FENCE_NONE
             && working_children == 0
             && (pending_child_missing || halted_child_missing);
+        let close_retry_due = record.status == STATUS_STOPPING
+            && record.fence_target == crate::grid::FENCE_CLOSE
+            && working_children == 0
+            && !self.has_live_grid_close_order(strategy_id);
         if !count_changed
             && !cancelled_changed
             && !next_slice_changed
             && !dormant_changed
             && !active_deficit
             && !acknowledgement_ready
+            && !close_retry_due
         {
             return Ok(LedgerOutcome::Grid {
                 strategy_id,
@@ -2043,7 +2274,7 @@ impl LedgerState {
             record.cancelled_qty = cancelled_qty;
         }
         record.updated_seq = seq;
-        self.maybe_complete_grid_drain(&mut record, seq);
+        self.maybe_complete_grid_drain(&mut record, seq, true);
 
         // Reconciliation is the explicit acknowledgement of a child-missing
         // halt. Clearing here only happens after the drain check above has
@@ -2086,7 +2317,9 @@ impl LedgerState {
         let mut retained_cancelled_qty = Fixed::ZERO;
         let mut first_missing: Option<OrderIntent> = None;
         for order in self.orders.values() {
-            if self.strategy_holds.get(&order.hold_id) != Some(&strategy_id) {
+            if self.strategy_holds.get(&order.hold_id) != Some(&strategy_id)
+                || is_grid_close_order(order.id)
+            {
                 continue;
             }
             if !order.state.is_terminal() {
@@ -2347,7 +2580,7 @@ impl LedgerState {
         record.decision_watermark = epoch;
         record.last_decision_id = Some(decision_id);
         record.updated_seq = seq;
-        self.maybe_complete_grid_drain(&mut record, seq);
+        self.maybe_complete_grid_drain(&mut record, seq, true);
         self.grid_strategies.insert(strategy_id, record.clone());
         Ok(LedgerOutcome::Grid {
             strategy_id,
@@ -2527,7 +2760,7 @@ impl LedgerState {
                     crate::grid::FENCE_STOP
                 };
                 self.apply_grid_status_effects(&effects, &mut record, seq, Some(hint));
-                self.maybe_complete_grid_drain(&mut record, seq);
+                self.maybe_complete_grid_drain(&mut record, seq, true);
                 self.grid_strategies.insert(strategy_id, record);
             }
         }
@@ -2667,6 +2900,412 @@ mod tests {
                 revision: 1
             }
         );
+    }
+
+    #[test]
+    fn immediate_create_uses_configured_symbol_id_for_initial_children() {
+        let mut state = enabled_state();
+        let mut command = create_command(Some(gbpusd_reference()));
+        if let LedgerCommand::CreateGrid { symbol_id, .. } = &mut command {
+            *symbol_id = 26;
+        }
+        let response = state.apply(&command);
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Grid {
+                strategy_id: 1,
+                revision: 1
+            }
+        );
+        assert_eq!(state.grid_symbol_ids.get(&1).copied(), Some(26));
+        let children: Vec<_> = state
+            .orders
+            .values()
+            .filter(|order| state.strategy_holds.get(&order.hold_id) == Some(&1))
+            .copied()
+            .collect();
+        assert_eq!(children.len(), 8);
+        assert!(
+            children
+                .iter()
+                .all(|order| order.engine_order.symbol_id == 26),
+            "initial ladder must carry the configured engine symbol id"
+        );
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn mismatched_symbol_rejection_is_not_dormant_and_legacy_marks_are_repaired() {
+        let mut state = enabled_state();
+        let mut command = create_command(Some(gbpusd_reference()));
+        if let LedgerCommand::CreateGrid { symbol_id, .. } = &mut command {
+            *symbol_id = 26;
+        }
+        assert!(state.apply(&command).is_ok());
+        let children: Vec<OrderId> = state
+            .orders
+            .values()
+            .filter(|order| state.strategy_holds.get(&order.hold_id) == Some(&1))
+            .map(|order| order.id)
+            .collect();
+        assert_eq!(children.len(), 8);
+        // Simulate the legacy bug: the ladder was built before the symbol map
+        // was populated and therefore carried the fallback symbol id 1.
+        for order_id in &children {
+            state
+                .orders
+                .get_mut(order_id)
+                .unwrap()
+                .engine_order
+                .symbol_id = 1;
+        }
+        for order_id in &children {
+            let response = state.apply(&LedgerCommand::RejectOrder {
+                order_id: *order_id,
+            });
+            assert!(response.is_ok(), "{response:?}");
+        }
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.working_children, 0);
+        assert!(
+            record.dormant_levels.is_empty(),
+            "a wrong-symbol rejection must not look like post-only dormancy: {:?}",
+            record.dormant_levels
+        );
+
+        // Legacy binaries recorded all levels dormant. Reconcile must clear
+        // those marks, fence the empty active grid and allow a fresh resume.
+        state.grid_strategies.get_mut(&1).unwrap().dormant_levels = (0..8).collect();
+        let reconciled = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert!(
+            matches!(
+                reconciled.outcome,
+                LedgerOutcome::Grid { strategy_id: 1, .. }
+            ),
+            "{:?}",
+            reconciled.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert!(record.dormant_levels.is_empty());
+        assert_eq!(record.status, STATUS_PAUSED);
+        assert_eq!(record.working_children, 0);
+
+        let resumed = state.apply(&LedgerCommand::ResumeGrid {
+            user: 7,
+            strategy_id: 1,
+            client_command_id: "resume-after-symbol-repair".to_string(),
+        });
+        assert!(
+            matches!(resumed.outcome, LedgerOutcome::Grid { strategy_id: 1, .. }),
+            "{:?}",
+            resumed.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_ACTIVE);
+        assert_eq!(record.working_children, 8);
+        assert!(record.dormant_levels.is_empty());
+        let live: Vec<_> = state
+            .orders
+            .values()
+            .filter(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&1) && !order.state.is_terminal()
+            })
+            .copied()
+            .collect();
+        assert_eq!(live.len(), 8);
+        assert!(live.iter().all(|order| order.engine_order.symbol_id == 26));
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn close_fence_places_market_sell_and_completes_with_dust_sweep() {
+        let mut state = enabled_state();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("USD"),
+                    amount: Fixed::from_units(100_000),
+                    external_ref: 9,
+                })
+                .is_ok()
+        );
+        let mut command = create_command(Some(gbpusd_reference()));
+        if let LedgerCommand::CreateGrid { symbol_id, .. } = &mut command {
+            *symbol_id = 26;
+        }
+        assert!(state.apply(&command).is_ok());
+        let base = crate::types::asset_id("GBP");
+        let user_before = state.available(7, base);
+        let total_base =
+            state.strategy_available(7, 1, base) + state.strategy_balance(7, 1, base, Bucket::Held);
+        let step = Fixed::from_raw(gbpusd_params().qty_step);
+        let sellable = floor_to_step(total_base, step);
+        let dust = total_base - sellable;
+        assert!(sellable > Fixed::ZERO);
+        assert!(
+            dust > Fixed::ZERO && dust < step,
+            "the fee-buffer remainder is below one lot: {dust}"
+        );
+
+        let fence = state.apply(&LedgerCommand::FenceGrid {
+            user: 7,
+            strategy_id: 1,
+            fence_target: crate::grid::FENCE_CLOSE,
+            reason: reason_code(core_types::StopReason::UserClose),
+            client_command_id: "close-1".to_string(),
+        });
+        assert!(matches!(fence.outcome, LedgerOutcome::Grid { .. }));
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.fence_target, crate::grid::FENCE_CLOSE);
+
+        cancel_grid_children(&mut state, 1, 8, 1);
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.working_children, 0);
+        assert_eq!(
+            record.pending_action.as_ref().map(|pending| pending.kind),
+            Some(PENDING_CLOSE)
+        );
+        let close_orders: Vec<OrderIntent> = state
+            .orders
+            .values()
+            .filter(|order| {
+                is_grid_close_order(order.id)
+                    && state.strategy_holds.get(&order.hold_id) == Some(&1)
+            })
+            .copied()
+            .collect();
+        assert_eq!(close_orders.len(), 1);
+        let close = close_orders[0];
+        assert_eq!(close.state, OrderState::PendingSubmit);
+        assert_eq!(close.side, OrderSide::Sell);
+        assert_eq!(close.volume, sellable);
+        assert_eq!(close.engine_order.live, OrderType::Market);
+        assert_eq!(close.engine_order.side, EngineOrderSide::Sell);
+        assert_eq!(close.engine_order.symbol_id, 26);
+        assert_eq!(state.strategy_available(7, 1, base), dust);
+        assert_eq!(state.strategy_balance(7, 1, base, Bucket::Held), sellable);
+        assert_eq!(
+            state
+                .outbox_traffic_class
+                .get(&(close.id, OutboxKind::Submit)),
+            Some(&TRAFFIC_RISK)
+        );
+        assert_eq!(state.validate(), Ok(()));
+
+        let price = gbpusd_reference();
+        place_manual(&mut state, 8, 9_000, OrderSide::Buy, price, sellable);
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: close.id,
+            engine_id: 1,
+            engine_sequence: 100,
+        });
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: 9_000,
+            engine_id: 1,
+            engine_sequence: 101,
+        });
+        let response = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 42,
+            engine_id: 1,
+            events: vec![crate::types::EngineEvent {
+                event_id: matchengine_raft::match_result::EventId {
+                    log_index: 200,
+                    ordinal: 0,
+                },
+                kind: crate::types::EngineEventKind::Fill,
+                order_sequence: 100,
+                counterparty_sequence: Some(101),
+                previous_sequence: None,
+                side: OrderSide::Sell,
+                price,
+                volume: sellable,
+                notional: Fixed::notional(price, sellable).unwrap(),
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: crate::types::FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: crate::types::FeeLeg::Quote,
+            }],
+        });
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Ingested { applied: 1, .. }),
+            "{:?}",
+            response.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_COMPLETED);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert_eq!(record.pending_action, None);
+        assert_eq!(record.terminal_seq, Some(state.seq));
+        assert_eq!(record.filled_qty, 0);
+        // The sub-lot dust was swept back to the parent, leaving the strategy
+        // account flat and the ledger balanced.
+        assert_eq!(state.strategy_available(7, 1, base), Fixed::ZERO);
+        assert_eq!(
+            state.strategy_balance(7, 1, base, Bucket::Held),
+            Fixed::ZERO
+        );
+        assert_eq!(state.available(7, base), user_before + dust);
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn reconcile_retries_a_stuck_close_drain() {
+        let mut state = enabled_state();
+        let mut command = create_command(Some(gbpusd_reference()));
+        if let LedgerCommand::CreateGrid { symbol_id, .. } = &mut command {
+            *symbol_id = 26;
+        }
+        assert!(state.apply(&command).is_ok());
+        let fence = state.apply(&LedgerCommand::FenceGrid {
+            user: 7,
+            strategy_id: 1,
+            fence_target: crate::grid::FENCE_CLOSE,
+            reason: reason_code(core_types::StopReason::UserClose),
+            client_command_id: "close-retry".to_string(),
+        });
+        assert!(matches!(fence.outcome, LedgerOutcome::Grid { .. }));
+        cancel_grid_children(&mut state, 1, 8, 1);
+        let close_id = state
+            .orders
+            .values()
+            .find(|order| is_grid_close_order(order.id))
+            .map(|order| order.id)
+            .expect("close order placed");
+        // Model an unfilled market close: bind it and let the engine cancel
+        // the remainder, leaving the strategy base balance still unclosed.
+        state.apply(&LedgerCommand::BindOrder {
+            order_id: close_id,
+            engine_id: 1,
+            engine_sequence: 100,
+        });
+        let cancelled = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 42,
+            engine_id: 1,
+            events: vec![crate::types::EngineEvent {
+                event_id: matchengine_raft::match_result::EventId {
+                    log_index: 200,
+                    ordinal: 0,
+                },
+                kind: crate::types::EngineEventKind::Cancelled,
+                order_sequence: 100,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: OrderSide::Sell,
+                price: Fixed::ZERO,
+                volume: Fixed::ZERO,
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: crate::types::FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: crate::types::FeeLeg::Quote,
+            }],
+        });
+        assert!(
+            matches!(
+                cancelled.outcome,
+                LedgerOutcome::Ingested { applied: 1, .. }
+            ),
+            "{:?}",
+            cancelled.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_STOPPING);
+        assert_eq!(record.fence_target, crate::grid::FENCE_CLOSE);
+        assert_eq!(
+            record.pending_action.as_ref().map(|pending| pending.kind),
+            Some(PENDING_CLOSE)
+        );
+        let response = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert!(
+            matches!(response.outcome, LedgerOutcome::Grid { strategy_id: 1, .. }),
+            "{:?}",
+            response.outcome
+        );
+        assert_eq!(
+            state
+                .orders
+                .values()
+                .filter(|order| {
+                    is_grid_close_order(order.id)
+                        && !order.state.is_terminal()
+                        && state.strategy_holds.get(&order.hold_id) == Some(&1)
+                })
+                .count(),
+            1
+        );
+        assert!(state.grid_strategies[&1].pending_action.is_some());
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn reconcile_repairs_an_all_dormant_empty_active_grid() {
+        let mut state = enabled_state();
+        let mut command = create_command(Some(gbpusd_reference()));
+        if let LedgerCommand::CreateGrid { symbol_id, .. } = &mut command {
+            *symbol_id = 26;
+        }
+        assert!(state.apply(&command).is_ok());
+        let children: Vec<OrderId> = state
+            .orders
+            .values()
+            .filter(|order| state.strategy_holds.get(&order.hold_id) == Some(&1))
+            .map(|order| order.id)
+            .collect();
+        for order_id in &children {
+            let response = state.apply(&LedgerCommand::RejectOrder {
+                order_id: *order_id,
+            });
+            assert!(response.is_ok(), "{response:?}");
+        }
+        // Simulate the pre-fix snapshot/log replay where these rejections
+        // looked like matching-symbol post-only dormancy on every level.
+        {
+            let record = state.grid_strategies.get_mut(&1).unwrap();
+            record.status = STATUS_ACTIVE;
+            record.dormant_levels = (0..8).collect();
+            record.working_children = 0;
+        }
+        let reconciled = state.apply(&LedgerCommand::ReconcileGridChildren {
+            user: 7,
+            strategy_id: 1,
+        });
+        assert!(
+            matches!(
+                reconciled.outcome,
+                LedgerOutcome::Grid { strategy_id: 1, .. }
+            ),
+            "{:?}",
+            reconciled.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert!(record.dormant_levels.is_empty());
+        assert_eq!(record.status, STATUS_PAUSED);
+        assert_eq!(record.working_children, 0);
+
+        let resumed = state.apply(&LedgerCommand::ResumeGrid {
+            user: 7,
+            strategy_id: 1,
+            client_command_id: "resume-after-all-dormant-repair".to_string(),
+        });
+        assert!(
+            matches!(resumed.outcome, LedgerOutcome::Grid { strategy_id: 1, .. }),
+            "{:?}",
+            resumed.outcome
+        );
+        let record = state.grid_strategies.get(&1).unwrap();
+        assert_eq!(record.status, STATUS_ACTIVE);
+        assert_eq!(record.working_children, 8);
+        assert!(record.dormant_levels.is_empty());
+        assert_eq!(state.validate(), Ok(()));
     }
 
     #[test]
@@ -2824,9 +3463,25 @@ mod tests {
         );
         assert!(state.outbox.iter().any(|(k, _)| k.1 == OutboxKind::Cancel));
 
-        let ids: Vec<_> = state.orders.keys().copied().collect();
+        let mut ids: Vec<_> = state.orders.keys().copied().collect();
         for id in ids {
             state.apply(&LedgerCommand::CancelIntent { order_id: id });
+            state.apply(&LedgerCommand::CancelOrder { order_id: id });
+        }
+        // Cancelling the last ladder child schedules a market close order for
+        // the strategy inventory; cancel that managed close too so this test
+        // can exercise the explicit manual pause/resume path.
+        ids = state
+            .orders
+            .values()
+            .filter(|order| {
+                state.strategy_holds.get(&order.hold_id) == Some(&1)
+                    && !order.state.is_terminal()
+                    && is_grid_close_order(order.id)
+            })
+            .map(|order| order.id)
+            .collect();
+        for id in ids {
             state.apply(&LedgerCommand::CancelOrder { order_id: id });
         }
         let record = state.grid_strategies.get_mut(&1).unwrap();

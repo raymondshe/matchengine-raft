@@ -113,13 +113,15 @@ export function App() {
 
   // Keep the page URL-addressable for deep links. The options page owns the
   // underlying/expiry/contract/tab parameters; leaving options strips them so
-  // spot/perp/wallet URLs never carry a stale options selection.
+  // spot/perp/wallet URLs never carry a stale options selection. The active
+  // trading user id is mirrored into `user_id` so a stale link parameter cannot
+  // disagree with the header input after a user switch or reload.
   useEffect(() => {
     writeStoredView(view);
     const url = new URL(window.location.href);
-    url.search = applyViewToSearch(url.search, view);
+    url.search = applyViewToSearch(url.search, view, userId);
     window.history.replaceState(null, "", url);
-  }, [view]);
+  }, [view, userId]);
 
   // The build watcher reports a new bundle instead of reloading silently;
   // the banner lets the trader reload when convenient and the persisted

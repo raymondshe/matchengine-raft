@@ -495,8 +495,9 @@ Run it with `./scripts/demo-local-mvp.sh --terminal` (spot + perpetual stack, te
 Grid trading is an **active product track** built on the spot ledger's strategy sub-accounts and the
 pure deterministic [`grid-core/`](./grid-core/README.md) state machine. The BFF `/api/v1/grids`
 routes and the Spot Grid terminal workspace (`?view=grid`) are live for existing spot targets
-(GBP/USD, SPYI/USD and XAU/USD): the terminal follows the standard spot-grid workflow with a live 5m chart and
-grid-level overlay, a numbered create ticket with indicative profit/order-size previews, and a
+(GBP/USD, SPYI/USD and XAU/USD): the terminal follows the standard spot-grid workflow with a live
+`1s/1m/5m/15m/30m/1H/4H/1D` chart, MA/EMA/BOLL/VWAP overlays and grid-level overlay, a numbered
+create ticket with indicative profit/order-size previews, and a
 filterable **My Grids** portfolio with lifecycle actions and live add/take funds. Fill-driven
 replenishment, replicated admission controls, the stateless grid observer, interactive chart range
 handles, per-strategy orders/fills/PnL/transfers detail, dedicated `GRID_*` stream frames,
@@ -516,8 +517,8 @@ rollout (#69e) and public grid API assurance (#69f) remain in progress; see the
 
 ![Live OrbStack Spot Grid terminal with GBP/USD range chart, spot-grid create ticket and active grid portfolio](./docs/grid/trading-terminal-grid.png)
 
-*The live OrbStack Spot Grid workspace: `/md/klines` 5m chart with grid/TP/SL overlays, the
-spot-grid create ticket, and the active GBP/USD strategy in **My Grids**.*
+*The live OrbStack Spot Grid workspace: `/md/klines` chart with MA/EMA/BOLL/VWAP and grid/TP/SL
+overlays, the spot-grid create ticket, and the active GBP/USD strategy in **My Grids**.*
 
 <a name="shared-foundation-for-all-services"></a>
 ## 🧱 Shared foundation for all services

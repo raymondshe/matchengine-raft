@@ -439,7 +439,7 @@ maker/taker 手续费。
 网格交易是当前活跃的**产品线**，构建在现货账本的策略子账户与纯确定性的
 [`grid-core/`](./grid-core/README.md) 状态机之上。BFF `/api/v1/grids` 路由和 Spot Grid 终端工作区
 （`?view=grid`）已在现有现货标的（GBP/USD、SPYI/USD、XAU/USD）上线：终端采用主流现货网格工作流，提供
-实时 5m K 线与网格价位覆盖、带指示性收益/单格下单量预览的分步创建票据，以及可筛选的 **My Grids**
+实时 `1s/1m/5m/15m/30m/1H/4H/1D` K 线、MA/EMA/BOLL/VWAP 指标与网格价位覆盖、带指示性收益/单格下单量预览的分步创建票据，以及可筛选的 **My Grids**
 策略组合、生命周期操作和运行中追加/提取资金。成交驱动补单、复制准入控制、无状态网格 observer、
 交互式图表区间控制、策略订单/成交/PnL/划转明细、专用网格私有流、修订式 TP/SL 编辑、drain/close
 告警与共享 bot 组件已实现；控制面接入与公共 API 保障仍在推进中；详见 [功能规范](./docs/grid/GRID_TRADING_FUNCTIONAL_SPEC.md)、
@@ -456,7 +456,7 @@ maker/taker 手续费。
 
 ![实时 OrbStack Spot Grid 终端：GBP/USD 区间图表、现货网格创建票据和运行中的网格组合](./docs/grid/trading-terminal-grid.png)
 
-*实时 OrbStack Spot Grid 工作区：`/md/klines` 5m K 线与网格/TP/SL 覆盖、现货网格创建票据，以及
+*实时 OrbStack Spot Grid 工作区：`/md/klines` K 线、MA/EMA/BOLL/VWAP 与网格/TP/SL 覆盖、现货网格创建票据，以及
 **My Grids** 中运行中的 GBP/USD 策略。*
 
 <a name="所有服务共用的基础"></a>

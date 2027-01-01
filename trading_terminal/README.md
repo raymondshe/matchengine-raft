@@ -206,8 +206,9 @@ reinvented:
   public and private feeds, with a 6 s stale-claim takeover and an explicit **Use here** takeover
   from the inactive-tab notice (#64j).
 - `src/lib/persistence.ts` / `src/lib/session.ts` — safe `localStorage` helpers for user id, last
-  view, market, chart interval and view filters, plus URL view canonicalization: leaving Options
-  strips `underlying`, `expiry`, `contract` and `tab` from spot/perp/wallet URLs and an explicit
+  view, market, chart interval and view filters, plus URL session canonicalization: the active
+  `user_id` is mirrored into the query (replacing stale values), leaving Options strips
+  `underlying`, `expiry`, `contract` and `tab` from spot/perp/wallet URLs and an explicit
   `?view=` wins over the `/options` pathname on reload (#64j).
 - `src/hooks/` — the desk state sync (initial/after-write/reconnect; no 1 s poll), debounced
   freeze preview (250 ms), options catalog chain built from exchangeInfo terms with one bulk
@@ -276,8 +277,11 @@ with **Reload** / **Later** actions instead of silently reloading mid-session.
 A tab that does not own the `LiveTabProvider` lease renders the same standing-by
 panel for every view — spots, perps, wallet and options — showing the persisted
 user id and a **Use here** takeover button, never an empty placeholder ticket or
-default user 1. Leaving Options strips its query parameters from spot/perp/wallet
-URLs, and an explicit `?view=` takes precedence over the `/options` pathname.
+default user 1. The active trading user id is mirrored into the URL `user_id`
+query and stale values are replaced on load/switch, so the address bar always
+matches the header input. Leaving Options strips its query parameters from
+spot/perp/wallet URLs, and an explicit `?view=` takes precedence over the
+`/options` pathname.
 
 **Push-first wallet and on-demand options margin (#64k).** The Wallet page reuses the desk
 private stream on its perp target: the connect `SNAPSHOT`/AssetHub asset frames push perp
@@ -533,13 +537,15 @@ options-cell fallback, not a second global feed.
 ### Grid mode
 
 The Spot Grid workspace (`?view=grid`) is the fifth product terminal. It follows the standard spot
-grid bot layout: a market hero and target selector, a 5m `/md/klines` chart with the configured
-price band, arithmetic grid levels and TP/SL lines (falling back to a ladder preview when history
-is unavailable), and a numbered create ticket for **Price Range**, **Number of Grids** (with
+grid bot layout: a market hero and target selector, a `/md/klines` chart offering the same
+`1s/1m/5m/15m/30m/1H/4H/1D` intervals and MA/EMA/BOLL/VWAP overlays as the spot terminal (with the
+configured price band, arithmetic grid levels and TP/SL lines, falling back to a ladder preview when
+history is unavailable), and a numbered create ticket for **Price Range**, **Number of Grids** (with
 slider and arithmetic badge), **Order Size**, optional TP/SL/range exit, indicative profit/grid
 and per-grid notional. The chart's **Lower** and **Upper** handles are draggable (pointer or
 arrow keys) and tick-snapped so the chart doubles as interactive price-range controls; **Fit**
-resets the recent 6h zoom. **My Grids** filters All/Live/History, visualises each strategy's range and
+resets the recent-bars zoom (last 72 windows). The selected interval and enabled indicators are
+remembered with the shared terminal chart preferences. **My Grids** defaults to the **Live** filter and also offers All/History, visualises each strategy's range and
 working children, exposes pause/resume/stop/close actions, and expands into balance and live
 add/take transfer controls. The terminal reuses the shared `lightweight-charts` stack, price
 formatting and time-axis helpers used by the spot/perp/options pages.
