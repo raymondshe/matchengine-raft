@@ -1,0 +1,97 @@
+{
+  "compiler": "0.8.39+commit.ce47f2c8.Emscripten.clang",
+  "source": "pragma solidity ^0.8.20; contract FixtureToken { mapping(address => uint256) public balanceOf; event Transfer(address indexed from,address indexed to,uint256 amount); function mint(address to,uint256 amount) external { balanceOf[to]+=amount; emit Transfer(address(0),to,amount); } function transfer(address to,uint256 amount) external returns(bool) { require(balanceOf[msg.sender]>=amount); balanceOf[msg.sender]-=amount; balanceOf[to]+=amount; emit Transfer(msg.sender,to,amount); return true; } }",
+  "runtime": "0x608060405234801561000f575f5ffd5b506004361061003f575f3560e01c806340c10f191461004357806370a0823114610058578063a9059cbb1461008a575b5f5ffd5b6100566100513660046101eb565b6100ad565b005b610077610066366004610213565b5f6020819052908152604090205481565b6040519081526020015b60405180910390f35b61009d6100983660046101eb565b61011d565b6040519015158152602001610081565b6001600160a01b0382165f90815260208190526040812080548392906100d4908490610247565b90915550506040518181526001600160a01b038316905f907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a35050565b335f90815260208190526040812054821115610137575f5ffd5b335f908152602081905260408120805484929061015590849061025a565b90915550506001600160a01b0383165f9081526020819052604081208054849290610181908490610247565b90915550506040518281526001600160a01b0384169033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a35060015b92915050565b80356001600160a01b03811681146101e6575f5ffd5b919050565b5f5f604083850312156101fc575f5ffd5b610205836101d0565b946020939093013593505050565b5f60208284031215610223575f5ffd5b61022c826101d0565b9392505050565b634e487b7160e01b5f52601160045260245ffd5b808201808211156101ca576101ca610233565b818103818111156101ca576101ca61023356fea2646970667358221220b42de702e2c59fe5c824f8e338798622fe4b9241b3fcc17c05ff0c74b94400f564736f6c63430008270033",
+  "tvm": {
+    "target": "istanbul",
+    "abi": [
+      {
+        "anonymous": false,
+        "inputs": [
+          {
+            "indexed": true,
+            "internalType": "address",
+            "name": "from",
+            "type": "address"
+          },
+          {
+            "indexed": true,
+            "internalType": "address",
+            "name": "to",
+            "type": "address"
+          },
+          {
+            "indexed": false,
+            "internalType": "uint256",
+            "name": "amount",
+            "type": "uint256"
+          }
+        ],
+        "name": "Transfer",
+        "type": "event"
+      },
+      {
+        "inputs": [
+          {
+            "internalType": "address",
+            "name": "",
+            "type": "address"
+          }
+        ],
+        "name": "balanceOf",
+        "outputs": [
+          {
+            "internalType": "uint256",
+            "name": "",
+            "type": "uint256"
+          }
+        ],
+        "stateMutability": "view",
+        "type": "function"
+      },
+      {
+        "inputs": [
+          {
+            "internalType": "address",
+            "name": "to",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "amount",
+            "type": "uint256"
+          }
+        ],
+        "name": "mint",
+        "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function"
+      },
+      {
+        "inputs": [
+          {
+            "internalType": "address",
+            "name": "to",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "amount",
+            "type": "uint256"
+          }
+        ],
+        "name": "transfer",
+        "outputs": [
+          {
+            "internalType": "bool",
+            "name": "",
+            "type": "bool"
+          }
+        ],
+        "stateMutability": "nonpayable",
+        "type": "function"
+      }
+    ],
+    "creation": "6080604052348015600f57600080fd5b506102b48061001f6000396000f3fe608060405234801561001057600080fd5b50600436106100415760003560e01c806340c10f191461004657806370a082311461005b578063a9059cbb1461008e575b600080fd5b6100596100543660046101f6565b6100b1565b005b61007b610069366004610220565b60006020819052908152604090205481565b6040519081526020015b60405180910390f35b6100a161009c3660046101f6565b610123565b6040519015158152602001610085565b6001600160a01b038216600090815260208190526040812080548392906100d9908490610258565b90915550506040518181526001600160a01b038316906000907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a35050565b3360009081526020819052604081205482111561013f57600080fd5b336000908152602081905260408120805484929061015e90849061026b565b90915550506001600160a01b0383166000908152602081905260408120805484929061018b908490610258565b90915550506040518281526001600160a01b0384169033907fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef9060200160405180910390a35060015b92915050565b80356001600160a01b03811681146101f157600080fd5b919050565b6000806040838503121561020957600080fd5b610212836101da565b946020939093013593505050565b60006020828403121561023257600080fd5b61023b826101da565b9392505050565b634e487b7160e01b600052601160045260246000fd5b808201808211156101d4576101d4610242565b818103818111156101d4576101d461024256fea26469706673582212207346f3eb0645511b4ac3adb035539f7e86fd4f0d483d250867cb761d5b636cdf64736f6c63430008270033"
+  }
+}

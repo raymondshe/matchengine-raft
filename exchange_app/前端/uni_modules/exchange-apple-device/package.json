@@ -1,0 +1,9 @@
+{
+  "id": "exchange-apple-device",
+  "displayName": "交易所 iOS 设备密钥",
+  "version": "1.0.0",
+  "description": "iOS 顾客端的设备签名与本机会话存储",
+  "engines": { "HBuilderX": "^4.25" },
+  "dcloudext": { "type": "uts" },
+  "uni_modules": { "dependencies": [] }
+}

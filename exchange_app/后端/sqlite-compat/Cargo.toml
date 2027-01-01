@@ -1,0 +1,17 @@
+[package]
+name = "libsqlite3-sys"
+version = "0.30.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+sqlite-native = { package = "libsqlite3-sys", version = "=0.40.0", default-features = false }
+
+[features]
+default = ["sqlite-native/default"]
+bundled = ["sqlite-native/bundled"]
+bundled_bindings = ["sqlite-native/bundled_bindings"]
+unlock_notify = ["sqlite-native/unlock_notify"]
+pkg-config = ["sqlite-native/pkg-config"]
+vcpkg = ["sqlite-native/vcpkg"]
+min_sqlite_version_3_14_0 = ["sqlite-native/default"]

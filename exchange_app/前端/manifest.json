@@ -1,0 +1,22 @@
+{
+  "name": "交易所 Pro",
+  "appid": "__UNI__7F4E9B2",
+  "description": "交易平台顾客端",
+  "versionName": "1.0.0",
+  "versionCode": "100",
+  "vueVersion": "3",
+  "transformPx": false,
+  "app-plus": {
+    "usingComponents": true,
+    "ssl": { "untrustedca": "refuse" },
+    "nvueStyleCompiler": "uni-app",
+    "compilerVersion": 3,
+    "splashscreen": { "alwaysShowBeforeRender": true, "autoclose": true, "waiting": false },
+    "statusbar": { "immersed": true, "style": "dark", "background": "#ffffff" },
+    "distribute": {
+      "android": { "permissions": ["<uses-permission android:name=\"android.permission.INTERNET\"/>"] },
+      "ios": {}
+    }
+  },
+  "h5": { "title": "交易所 Pro", "router": { "mode": "hash" } }
+}

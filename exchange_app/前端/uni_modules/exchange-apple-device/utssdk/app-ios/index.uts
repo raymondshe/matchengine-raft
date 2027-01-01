@@ -1,0 +1,21 @@
+export function publicDeviceKey(scope: string): string | null {
+  return AppleDeviceStore.publicKey(scope)
+}
+export function signDeviceRequest(scope: string, message: string): string | null {
+  return AppleDeviceStore.signature(scope, message)
+}
+export function readDeviceSession(scope: string): string | null {
+  return AppleDeviceStore.readSession(scope)
+}
+export function writeDeviceSession(scope: string, token: string): boolean {
+  return AppleDeviceStore.writeSession(scope, token)
+}
+export function deleteDeviceSession(scope: string, token: string): boolean {
+  return AppleDeviceStore.deleteSession(scope, token)
+}
+export function selectedImageHash(path: string): string | null {
+  return AppleDeviceStore.imageHash(path)
+}
+export function exportStatement(path: string, name: string, callback: (status: string) => void): void {
+  StatementExporter.present(path, name, callback)
+}
