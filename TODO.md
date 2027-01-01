@@ -22,13 +22,16 @@ persistent grid child index is part of #69e, off-apply projection payload captur
 #38b, and the multi-Raft waited-order ceiling remains tracked by #67f/#67i/#67k.
 
 The 2027-01-01 log-review and product pass landed lease-renewal ownership retention and supervised
-history-writer fence restarts (`matchengine-marketdata:0.5.0-histfix1`), spot-grid close-drain and
-child-placement/reconciliation repairs (`matchengine-ledger:0.5.0-gridclose1` on both spot ledgers),
-the General wallet consolidation with trimmed-event PostgreSQL history fallback, and the Grid
-workspace chart interval/indicator parity, URL `user_id` sync and Live-default filter
-(`matchengine-trading-terminal:0.5.0-gridlive1`). The operator lease-renewal retry and 45-second
-default in `k8s_control_plane/` are source-tested but not yet rolled in a control-plane image; the
-history writer's PVC quota/eviction and true two-writer split-brain drill remain open under #3.
+history-writer fence restarts (`matchengine-marketdata:0.5.0-histfix1`), the history-writer SQL
+optimization (`matchengine-marketdata:0.5.0-sqlopt2`: owned fence fast path, uncertainty-driven
+fence rechecks, 5 s routine `bar_state` checkpoints and 2 s micro-batched 1s bars), spot-grid
+close-drain and child-placement/reconciliation repairs (`matchengine-ledger:0.5.0-gridclose1` on
+both spot ledgers), the General wallet consolidation with trimmed-event PostgreSQL history
+fallback, and the Grid workspace chart interval/indicator parity, URL `user_id` sync and
+Live-default filter (`matchengine-trading-terminal:0.5.0-gridlive1`). The operator lease-renewal
+retry and 45-second default in `k8s_control_plane/` are source-tested but not yet rolled in a
+control-plane image; the history writer's PVC quota/eviction and true two-writer split-brain drill
+remain open under #3.
 
 The spot, perpetual, options and delivery-futures ledgers are separate OpenRaft services:
 `ledger/` (wire 10, snapshot 14), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`

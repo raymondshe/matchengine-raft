@@ -8,6 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -79,6 +80,66 @@ struct StateFingerprint {
 
 fn gap_refresh_due(last: Option<Instant>, interval: Duration) -> bool {
     !interval.is_zero() && last.is_some_and(|last| last.elapsed() >= interval)
+}
+
+/// Periodic 1s micro-batch boundary. Pending 1s rows are flushed together
+/// when the global delay elapses; per-key overdue checks preserve the bound
+/// when a row arrived just before a flush boundary.
+fn fast_flush_due(last: Option<Instant>, now: Instant, delay: Duration) -> bool {
+    delay.is_zero() || last.is_none_or(|at| now.saturating_duration_since(at) >= delay)
+}
+
+/// Material state changes that must be published to `bar_state` immediately
+/// rather than waiting for the routine five-second checkpoint cadence.
+fn checkpoint_change_requires_immediate(
+    previous: &StateFingerprint,
+    next: &StateFingerprint,
+) -> bool {
+    previous.first_ts_us != next.first_ts_us
+        || previous.revision != next.revision
+        || previous.repair_floor_seq != next.repair_floor_seq
+        || previous.fence != next.fence
+        || next.sealed_through_us < previous.sealed_through_us
+        || next.sealed_through_us / MIN_US != previous.sealed_through_us / MIN_US
+        || next.last_log < previous.last_log
+        || (next.last_log == previous.last_log && next.last_ord < previous.last_ord)
+}
+
+fn checkpoint_should_write(
+    force: bool,
+    dirty: bool,
+    previous: Option<&StateFingerprint>,
+    next: &StateFingerprint,
+    cadence_due: bool,
+) -> bool {
+    if force || dirty {
+        return true;
+    }
+    let Some(previous) = previous else {
+        return true;
+    };
+    if previous == next {
+        return false;
+    }
+    checkpoint_change_requires_immediate(previous, next) || cadence_due
+}
+
+/// Routine 1s micro-batch deferral keeps finality held between flushes, but it
+/// is normal operation rather than a fault worth warning about every batch.
+fn lagging_needs_warning(
+    store_available: bool,
+    input_incomplete: bool,
+    blocked_windows: usize,
+    recovery_pending: bool,
+    pending_rows: usize,
+    failed_flushes: bool,
+) -> bool {
+    !store_available
+        || input_incomplete
+        || blocked_windows > 0
+        || recovery_pending
+        || failed_flushes
+        || pending_rows == 0
 }
 /// Refresh the repair floor at most once a minute; each refresh is one
 /// MAX(seq) scan per materialized interval.
@@ -283,12 +344,17 @@ pub async fn start(
         })
         .collect();
 
+    let lease_uncertain = lease.as_ref().map(LeaseManager::uncertain_generation);
     let mut writer = WriterState {
         status: history_status.clone(),
         task_health: Some(task_health.clone()),
         repair_window_us: config.repair_window_secs.saturating_mul(1_000_000),
         gap_refresh: Duration::from_secs(config.gap_refresh_secs),
         last_gap_refresh: Some(Instant::now()),
+        flush_delay: Duration::from_millis(config.flush_delay_ms),
+        checkpoint_interval: Duration::from_millis(config.checkpoint_interval_ms),
+        last_fast_flush: Some(Instant::now()),
+        lease_uncertain,
         ..WriterState::default()
     };
     let merge_locks = super::MergeLocks::default();
@@ -454,8 +520,12 @@ pub async fn start(
 
     // Allocate the next process fence before replay/checkpoint. A replacement
     // writer starts above every durable fence; a stale writer sees the higher
-    // value on its next pre/post check and stops.
+    // value on its next pre/post check and stops. Every startup symbol must
+    // verify that durable fence once before its first steady-state write.
     writer.fence = max_fence.saturating_add(1);
+    for spec in symbols {
+        writer.fence_recheck.insert(spec.symbol.clone());
+    }
 
     // Replaying a day of JSONL trades is blocking file I/O; keep it off Tokio
     // workers and hand the opened spool back for the live blocking actor.
@@ -481,7 +551,15 @@ pub async fn start(
     // replacement pod with an empty spool must not expose the old finality
     // frontier while an interval is known to be missing rows.
     writer
-        .checkpoint(&store, &owns, &stats, seal_lag_us, &epoch, &history_status)
+        .checkpoint(
+            &store,
+            &owns,
+            &stats,
+            seal_lag_us,
+            &epoch,
+            &history_status,
+            true,
+        )
         .await;
 
     let task_store = store.clone();
@@ -518,6 +596,7 @@ pub async fn start(
                             bootstrap,
                             reply,
                         }) => {
+                            writer.sync_lease_uncertainty();
                             let added_symbol = spec.symbol.clone();
                             let result = add_symbol_state(
                                 &mut writer,
@@ -542,6 +621,7 @@ pub async fn start(
                             let _ = reply.send(result);
                         }
                         Some(HistoryControl::RemoveSymbol { symbol, reply }) => {
+                            writer.sync_lease_uncertainty();
                             remove_symbol_state(
                                 &mut writer,
                                 &task_store,
@@ -584,6 +664,7 @@ pub async fn start(
                             {
                                 tracing::warn!(%error, %symbol, "trade spool append dropped");
                             }
+                            writer.sync_lease_uncertainty();
                             writer
                                 .ingest(
                                     trade,
@@ -595,6 +676,7 @@ pub async fn start(
                                 .await;
                         }
                         HistoryEvent::Replay(trade) => {
+                            writer.sync_lease_uncertainty();
                             writer
                                 .ingest(
                                     trade,
@@ -634,6 +716,7 @@ pub async fn start(
                                     writer.incomplete_at.insert(symbol.clone(), at);
                                 }
                             }
+                            writer.checkpoint_dirty.insert(symbol.clone());
                             writer.incomplete_symbols.insert(symbol);
                         }
                     }
@@ -642,6 +725,7 @@ pub async fn start(
                     // feed drop trades.
                 }
                 _ = tick.tick(), if !stopping => {
+                    writer.sync_lease_uncertainty();
                     if task_spool.is_closed() {
                         task_health_writer.fail("history-spool", "spool actor stopped");
                     }
@@ -721,18 +805,81 @@ pub async fn start(
                         )
                         .await;
                     if task_store.available() {
-                        let keys: Vec<_> = writer.pending.keys().cloned().collect();
-                        for key in keys {
-                            if !task_store.available() {
-                                break;
+                        let flush_now = Instant::now();
+                        let fast_due = fast_flush_due(
+                            writer.last_fast_flush,
+                            flush_now,
+                            writer.flush_delay,
+                        );
+                        if fast_due {
+                            writer.last_fast_flush = Some(flush_now);
+                        }
+                        let mut keys: Vec<_> = writer.pending.keys().cloned().collect();
+                        keys.sort();
+                        let mut index = 0usize;
+                        while index < keys.len() && task_store.available() {
+                            let symbol = keys[index].0.clone();
+                            let start = index;
+                            while index < keys.len() && keys[index].0 == symbol {
+                                index += 1;
                             }
-                            if task_owns
-                                .get(&key.0)
+                            writer.sync_lease_uncertainty();
+                            if !task_owns
+                                .get(&symbol)
                                 .is_some_and(|flag| flag.load(Ordering::Acquire))
                             {
-                                flush_one(
+                                for _key in &keys[start..index] {
+                                    task_stats
+                                        .history_lease_skipped_flushes
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                writer.fence_recheck.insert(symbol.clone());
+                                writer.checkpoint_dirty.insert(symbol.clone());
+                                continue;
+                            }
+                            let due_keys: Vec<PendingKey> = keys[start..index]
+                                .iter()
+                                .filter(|key| writer.flush_key_due(key, flush_now, fast_due))
+                                .cloned()
+                                .collect();
+                            if due_keys.is_empty() {
+                                continue;
+                            }
+                            let mut fence_preverified = false;
+                            if writer.fence_recheck.contains(&symbol) {
+                                match task_store.fence_check(&symbol, writer.fence).await {
+                                    Ok(()) => {
+                                        fence_preverified = true;
+                                    }
+                                    Err(error)
+                                        if error.kind() == io::ErrorKind::PermissionDenied =>
+                                    {
+                                        writer.fence_out(
+                                            &symbol,
+                                            "stale storage fence before flush",
+                                        );
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %error,
+                                            %symbol,
+                                            "history fence pre-check failed; holding flush"
+                                        );
+                                        writer.checkpoint_dirty.insert(symbol.clone());
+                                        continue;
+                                    }
+                                }
+                            }
+                            let mut all_ok = true;
+                            for key in &due_keys {
+                                if !task_store.available() {
+                                    all_ok = false;
+                                    break;
+                                }
+                                all_ok &= flush_one(
                                     &task_store,
-                                    &key,
+                                    key,
                                     &mut writer,
                                     &task_merge_locks,
                                     &task_owns,
@@ -741,15 +888,33 @@ pub async fn start(
                                     &task_stats,
                                     &specs,
                                     batch_rows,
+                                    false,
                                 )
                                 .await;
-                            } else {
-                                task_stats
-                                    .history_lease_skipped_flushes
-                                    .fetch_add(1, Ordering::Relaxed);
                             }
-                            if !task_store.available() {
-                                break;
+                            if fence_preverified && all_ok && task_store.available() {
+                                match task_store.fence_check(&symbol, writer.fence).await {
+                                    Ok(()) => {
+                                        writer.fence_recheck.remove(&symbol);
+                                        writer.checkpoint_dirty.insert(symbol.clone());
+                                    }
+                                    Err(error)
+                                        if error.kind() == io::ErrorKind::PermissionDenied =>
+                                    {
+                                        writer.fence_out(
+                                            &symbol,
+                                            "stale storage fence after flush",
+                                        );
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %error,
+                                            %symbol,
+                                            "history fence post-check failed; holding state"
+                                        );
+                                        writer.checkpoint_dirty.insert(symbol.clone());
+                                    }
+                                }
                             }
                         }
                     }
@@ -783,6 +948,7 @@ pub async fn start(
                             seal_lag_us,
                             &task_epoch,
                             &task_status,
+                            false,
                         )
                         .await;
                     let prune_symbols: Vec<String> = {
@@ -802,6 +968,7 @@ pub async fn start(
                 .get(&key.0)
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
+                let fence_checks = writer.fence_recheck.contains(&key.0);
                 flush_one(
                     &task_store,
                     &key,
@@ -813,6 +980,7 @@ pub async fn start(
                     &task_stats,
                     &specs,
                     batch_rows,
+                    fence_checks,
                 )
                 .await;
             }
@@ -826,6 +994,7 @@ pub async fn start(
                 seal_lag_us,
                 &task_epoch,
                 &task_status,
+                true,
             )
             .await;
     });
@@ -1120,6 +1289,10 @@ async fn add_symbol_state(
                 && sealed_through_us > 0,
         },
     );
+    // A newly added symbol must verify its durable fence before its first
+    // write; the next checkpoint also forces this structural state row.
+    writer.fence_recheck.insert(symbol.clone());
+    writer.checkpoint_dirty.insert(symbol.clone());
     specs.insert(symbol.clone(), spec);
     owns.insert(symbol.clone(), lease);
     shared.insert(symbol, symbol_shared);
@@ -1154,6 +1327,7 @@ async fn remove_symbol_state(
             .get(symbol)
             .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
+            let fence_checks = writer.fence_recheck.contains(symbol);
             flush_one(
                 store,
                 &key,
@@ -1165,13 +1339,14 @@ async fn remove_symbol_state(
                 stats,
                 specs,
                 batch_rows,
+                fence_checks,
             )
             .await;
         }
     }
     // Persist the final durable cursor while the builder still exists.
     writer
-        .checkpoint(store, owns, stats, seal_lag_us, epoch, status)
+        .checkpoint(store, owns, stats, seal_lag_us, epoch, status, true)
         .await;
     writer.builders.remove(symbol);
     writer.cursors.remove(symbol);
@@ -1183,6 +1358,8 @@ async fn remove_symbol_state(
     writer.gap_probe_at.remove(symbol);
     writer.lagging_notified.remove(symbol);
     writer.pending.retain(|key, _| key.0 != symbol);
+    writer.pending_since.retain(|key, _| key.0 != symbol);
+    writer.checkpoint_dirty.remove(symbol);
     writer.failed_flushes.retain(|key| key.0 != symbol);
     writer.blocked_windows.retain(|key, _| key.0 != symbol);
     writer.retry_blocked.retain(|key, _| key.0 != symbol);
@@ -1240,6 +1417,25 @@ struct WriterState {
     /// publishing another state row or upsert, since another writer may have
     /// taken over during the pause.
     fence_recheck: HashSet<String>,
+    /// Lease renewal/ownership uncertainty counter and last observed value.
+    /// Any advance marks every symbol for a fence recheck before its next
+    /// write, preserving split-brain protection on renewal failures.
+    lease_uncertain: Option<Arc<AtomicU64>>,
+    observed_lease_uncertain: u64,
+    /// Structural state changes (gaps, revisions, recovery, lease/fence) that
+    /// require a `bar_state` checkpoint on the next pass instead of waiting
+    /// for the routine cadence.
+    checkpoint_dirty: HashSet<String>,
+    /// Last routine/final checkpoint pass, used to throttle steady-state
+    /// `bar_state` inserts while bars are already durable.
+    last_checkpoint_at: Option<Instant>,
+    /// Configured 1s micro-batch delay and routine checkpoint cadence.
+    flush_delay: Duration,
+    checkpoint_interval: Duration,
+    /// Earliest pending arrival per interval key, for bounded batching.
+    pending_since: HashMap<PendingKey, Instant>,
+    /// Last periodic 1s batch boundary.
+    last_fast_flush: Option<Instant>,
     /// Supervises the critical writer task; fencing requests a clean process
     /// restart because in-memory state must be rebuilt from durable rows.
     task_health: Option<Arc<TaskHealth>>,
@@ -1309,14 +1505,48 @@ struct WriterState {
 
 impl WriterState {
     fn queue_row(&mut self, symbol: &str, interval_ms: u64, row: BarRow) {
-        self.pending
-            .entry((symbol.to_string(), interval_ms))
-            .or_default()
-            .insert(row.ts_us, row);
+        let key = (symbol.to_string(), interval_ms);
+        let entry = self.pending.entry(key.clone()).or_default();
+        if entry.is_empty() {
+            self.pending_since.insert(key.clone(), Instant::now());
+        }
+        entry.insert(row.ts_us, row);
     }
 
     fn is_fenced(&self, symbol: &str) -> bool {
         self.fenced.contains(symbol)
+    }
+
+    /// Marks every symbol for fence verification when the Lease manager
+    /// reports a renewal failure/loss or renewed ownership.
+    fn sync_lease_uncertainty(&mut self) {
+        let Some(counter) = &self.lease_uncertain else {
+            return;
+        };
+        let current = counter.load(Ordering::Acquire);
+        if current == self.observed_lease_uncertain {
+            return;
+        }
+        self.observed_lease_uncertain = current;
+        for symbol in self.builders.keys() {
+            self.fence_recheck.insert(symbol.clone());
+            self.checkpoint_dirty.insert(symbol.clone());
+        }
+    }
+
+    /// Whether one pending interval key is due for flushing. 1m/5m rows keep
+    /// their normal tick/boundary schedule; healthy 1s rows accumulate for a
+    /// bounded micro-batch delay. Retry/repair keys flush immediately.
+    fn flush_key_due(&self, key: &PendingKey, now: Instant, fast_due: bool) -> bool {
+        if key.1 != SEC_MS || self.flush_delay.is_zero() || fast_due {
+            return true;
+        }
+        if self.failed_flushes.contains(key) {
+            return true;
+        }
+        self.pending_since
+            .get(key)
+            .is_some_and(|at| now.saturating_duration_since(*at) >= self.flush_delay)
     }
 
     /// Drops all local work for a symbol that lost the writer lease or saw a
@@ -1327,7 +1557,9 @@ impl WriterState {
             return;
         }
         self.fence_recheck.remove(symbol);
+        self.checkpoint_dirty.remove(symbol);
         self.pending.retain(|key, _| key.0 != symbol);
+        self.pending_since.retain(|key, _| key.0 != symbol);
         self.failed_flushes.retain(|key| key.0 != symbol);
         self.blocked_windows.retain(|key, _| key.0 != symbol);
         self.retry_blocked.retain(|key, _| key.0 != symbol);
@@ -1475,6 +1707,7 @@ impl WriterState {
             self.gap_repair_pending.remove(&symbol);
             match state::load_gaps(store, &symbol).await {
                 Ok(gaps) => {
+                    self.checkpoint_dirty.insert(symbol.clone());
                     let open: BTreeSet<GapKey> = gaps
                         .into_iter()
                         .filter(|gap| gap.open)
@@ -1545,6 +1778,7 @@ impl WriterState {
         for (key, window, cursor) in batch {
             let symbol = key.0.clone();
             let interval_ms = key.1;
+            self.checkpoint_dirty.insert(symbol.clone());
             self.revise_window(store, spool, &symbol, interval_ms, window, cursor, stats)
                 .await;
             if let Some(windows) = self.rewind_windows.get_mut(&key) {
@@ -1776,6 +2010,7 @@ impl WriterState {
         position: Cursor,
         stats: &Arc<Stats>,
     ) {
+        self.checkpoint_dirty.insert(symbol.to_string());
         let key = (symbol.to_string(), interval_ms);
         let from_ms = window_us / 1_000;
         let to_ms = from_ms.saturating_add(interval_ms);
@@ -1974,6 +2209,7 @@ impl WriterState {
         stats: &Arc<Stats>,
         reason: &str,
     ) {
+        self.checkpoint_dirty.insert(key.0.clone());
         if let Some(pending) = self.pending.get_mut(key) {
             pending.remove(&window_us);
         }
@@ -2049,12 +2285,19 @@ impl WriterState {
         seal_lag_us: u64,
         epoch: &str,
         status: &HistoryStatus,
+        force: bool,
     ) {
         let mut symbols: Vec<_> = self.builders.keys().cloned().collect();
         symbols.sort();
+        let now = Instant::now();
         let store_available = store.available();
+        let cadence_due = self.checkpoint_interval.is_zero()
+            || self
+                .last_checkpoint_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= self.checkpoint_interval);
         let mut repair_floor_budget = REPAIR_FLOOR_BATCH;
         for symbol in symbols {
+            self.sync_lease_uncertainty();
             if self.is_fenced(&symbol) {
                 continue;
             }
@@ -2066,6 +2309,7 @@ impl WriterState {
                 // ownership returns, the next state write must recheck the
                 // durable fence in case another writer advanced it.
                 self.fence_recheck.insert(symbol.clone());
+                self.checkpoint_dirty.insert(symbol.clone());
                 continue;
             }
             let observed = self.cursors.get(&symbol).copied().unwrap_or((0, 0));
@@ -2142,6 +2386,7 @@ impl WriterState {
                 .or_insert(0);
             if dropped_events > *seen_dropped {
                 *seen_dropped = dropped_events;
+                self.checkpoint_dirty.insert(symbol.clone());
                 self.incomplete_symbols.insert(symbol.clone());
                 self.incomplete_at
                     .entry(symbol.clone())
@@ -2175,6 +2420,7 @@ impl WriterState {
                 .await
                 {
                     Ok(()) => {
+                        self.checkpoint_dirty.insert(symbol.clone());
                         self.loss_gap_at.insert(symbol.clone(), loss_at);
                         self.durable_gap_symbols.insert(symbol.clone());
                         self.open_gaps
@@ -2208,7 +2454,18 @@ impl WriterState {
                 current_watermark.max(candidate_watermark)
             };
 
-            if lagging {
+            let failed_flushes = INTERVALS
+                .iter()
+                .any(|interval| self.failed_flushes.contains(&(symbol.clone(), *interval)));
+            let warn_lagging = lagging_needs_warning(
+                store_available,
+                input_incomplete,
+                blocked,
+                recovery_pending,
+                pending_rows,
+                failed_flushes,
+            );
+            if lagging && warn_lagging {
                 if self.lagging_notified.insert(symbol.clone()) {
                     tracing::warn!(
                         %symbol,
@@ -2223,7 +2480,7 @@ impl WriterState {
                         "history durable frontier lagging; finality held"
                     );
                 }
-            } else {
+            } else if !lagging || !warn_lagging {
                 self.lagging_notified.remove(&symbol);
             }
 
@@ -2285,6 +2542,7 @@ impl WriterState {
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
                 self.fence_recheck.insert(symbol.clone());
+                self.checkpoint_dirty.insert(symbol.clone());
                 progress.lagging = true;
                 progress.authoritative_finality = false;
                 status.update(&symbol, progress);
@@ -2305,6 +2563,7 @@ impl WriterState {
                             %symbol,
                             "history fence recheck failed; holding state write"
                         );
+                        self.checkpoint_dirty.insert(symbol.clone());
                         progress.lagging = true;
                         progress.authoritative_finality = false;
                         status.update(&symbol, progress);
@@ -2312,7 +2571,11 @@ impl WriterState {
                     }
                 }
             }
-            if self.last_written_state.get(&symbol) != Some(&fingerprint) {
+            let recovery_completing =
+                !lagging && recovery_target.is_some_and(|target| observed >= target);
+            let dirty = self.checkpoint_dirty.contains(&symbol) || recovery_completing;
+            let previous = self.last_written_state.get(&symbol);
+            if checkpoint_should_write(force, dirty, previous, &fingerprint, cadence_due) {
                 if let Err(error) = state::write_state(
                     store,
                     &symbol,
@@ -2328,12 +2591,14 @@ impl WriterState {
                 .await
                 {
                     tracing::warn!(%error, %symbol, "bar_state write failed");
+                    self.checkpoint_dirty.insert(symbol.clone());
                     progress.lagging = true;
                     progress.authoritative_finality = false;
                     status.update(&symbol, progress);
                     continue;
                 }
                 self.last_written_state.insert(symbol.clone(), fingerprint);
+                self.checkpoint_dirty.remove(&symbol);
             }
             self.persisted
                 .watermarks
@@ -2341,11 +2606,14 @@ impl WriterState {
             progress.durable_sealed_through_us = sealed_through_us;
             status.update(&symbol, progress.clone());
 
-            if !lagging && recovery_target.is_some_and(|target| observed >= target) {
+            if recovery_completing {
                 self.recovery_targets.remove(&symbol);
                 progress.recovery_target_cursor = None;
                 status.update(&symbol, progress.clone());
             }
+        }
+        if store_available && (force || cadence_due) {
+            self.last_checkpoint_at = Some(now);
         }
         let snapshot = status.snapshot();
         stats.history_lagging_symbols.store(
@@ -2600,6 +2868,7 @@ async fn flush_one(
     stats: &Arc<Stats>,
     specs: &HashMap<String, SymbolSpec>,
     batch_rows: usize,
+    fence_checks: bool,
 ) -> bool {
     let (symbol, &interval_ms) = (key.0.as_str(), &key.1);
     if !owns
@@ -2610,11 +2879,13 @@ async fn flush_one(
         // pending rows. Ownership may return on a later tick; the durable
         // fence check catches a real takeover before any state write.
         writer.fence_recheck.insert(symbol.to_string());
+        writer.checkpoint_dirty.insert(symbol.to_string());
         return false;
     }
     let Some(rows) = writer.pending.remove(key) else {
         return true;
     };
+    writer.pending_since.remove(key);
     let rows: Vec<BarRow> = rows.into_values().collect();
     let mut valid = Vec::with_capacity(rows.len());
     let mut rejected = Vec::new();
@@ -2625,6 +2896,7 @@ async fn flush_one(
         }
     }
     for (row, error) in &rejected {
+        writer.checkpoint_dirty.insert(symbol.to_string());
         if writer.block_row(key, row) {
             writer.status.adjust_blocked(symbol, 1);
         }
@@ -2667,23 +2939,29 @@ async fn flush_one(
     let rows = valid;
     let lock = merge_locks.lock(symbol);
     let merge = lock.lock().await;
-    let mut upsert_error = None;
-    for chunk in rows.chunks(batch_rows.max(1)) {
-        if let Err(error) = store
-            .upsert_fenced(interval_ms, symbol, chunk, writer.fence)
-            .await
-        {
-            upsert_error = Some(error);
-            break;
+    let mut write_result = Ok(());
+    if fence_checks {
+        write_result = store.fence_check(symbol, writer.fence).await;
+    }
+    if write_result.is_ok() {
+        for chunk in rows.chunks(batch_rows.max(1)) {
+            if let Err(error) = store.upsert_owned(interval_ms, symbol, chunk).await {
+                write_result = Err(error);
+                break;
+            }
         }
     }
-    if let Some(error) = upsert_error {
+    if write_result.is_ok() && fence_checks {
+        write_result = store.fence_check(symbol, writer.fence).await;
+    }
+    if let Err(error) = write_result {
         if error.kind() == io::ErrorKind::PermissionDenied {
             writer.fence_out(symbol, "stale storage fence");
             drop(merge);
             return false;
         }
         writer.failed_flushes.insert(key.clone());
+        writer.checkpoint_dirty.insert(symbol.to_string());
         tracing::error!(%error, %symbol, interval_ms, "historical bar upsert failed");
         // Keep the rows for the next tick: upserts are idempotent by key.
         let mut rows = rows.into_iter();
@@ -2691,6 +2969,7 @@ async fn flush_one(
         for row in rows.by_ref().take(MAX_PENDING_ROWS) {
             entry.insert(row.ts_us, row);
         }
+        let pending_not_empty = !entry.is_empty();
         let dropped: Vec<_> = rows.collect();
         if !dropped.is_empty() {
             for row in &dropped {
@@ -2714,26 +2993,32 @@ async fn flush_one(
                 "historical bar requeue limit reached; rows will be re-derived from the spool"
             );
         }
+        if pending_not_empty {
+            writer.pending_since.insert(key.clone(), Instant::now());
+        }
         return false;
     }
     if !owns
         .get(symbol)
         .is_some_and(|flag| flag.load(Ordering::Acquire))
     {
-        // The fenced upsert proved the durable fence was still ours before
-        // and after the write. Keep the successfully persisted rows in the
-        // local progress and re-verify the durable fence before publishing a
-        // checkpoint if another writer may have replaced us during the pause.
+        // The fenced/owned upsert proved the durable fence was still ours
+        // before and after the write (or ownership failed during it). Keep
+        // the successfully persisted rows in the local progress and re-verify
+        // the durable fence before publishing another state row.
         writer.fence_recheck.insert(symbol.to_string());
+        writer.checkpoint_dirty.insert(symbol.to_string());
     }
     if writer.failed_flushes.remove(key) {
         writer.gap_repair_pending.insert(symbol.to_string());
+        writer.checkpoint_dirty.insert(symbol.to_string());
     }
     if let Some(target) = writer.recovery_windows.get(key).copied()
         && rows.iter().any(|row| row.ts_us == target)
     {
         writer.recovery_windows.remove(key);
         writer.gap_repair_pending.insert(symbol.to_string());
+        writer.checkpoint_dirty.insert(symbol.to_string());
     }
     let recovered_windows: Vec<u64> = writer
         .blocked_windows
@@ -2831,6 +3116,7 @@ async fn flush_one(
     }
     if !recovered_windows.is_empty() || closed_any {
         writer.gap_repair_pending.insert(symbol.to_string());
+        writer.checkpoint_dirty.insert(symbol.to_string());
     }
     // REST/live row merge is complete; publishing and cursor bookkeeping do
     // not need to block the other writer path.
@@ -2955,6 +3241,195 @@ mod tests {
     }
 
     #[test]
+    fn fast_flush_delay_is_bounded_and_keeps_the_oldest_pending_timestamp() {
+        let now = Instant::now();
+        let delay = Duration::from_secs(2);
+        assert!(fast_flush_due(None, now, delay));
+        assert!(fast_flush_due(Some(now), now, Duration::ZERO));
+        assert!(!fast_flush_due(
+            Some(now),
+            now + Duration::from_secs(1),
+            delay
+        ));
+        assert!(fast_flush_due(Some(now), now + delay, delay));
+
+        let mut writer = WriterState {
+            flush_delay: delay,
+            ..WriterState::default()
+        };
+        let key = ("eurusd".to_string(), SEC_MS);
+        writer.queue_row("eurusd", SEC_MS, BarRow::new(1_000_000));
+        let first = *writer.pending_since.get(&key).expect("first pending time");
+        writer.queue_row("eurusd", SEC_MS, BarRow::new(2_000_000));
+        assert_eq!(
+            first,
+            *writer.pending_since.get(&key).expect("kept pending time")
+        );
+        assert!(!writer.flush_key_due(&key, first, false));
+        assert!(!writer.flush_key_due(&key, first + Duration::from_secs(1), false));
+        assert!(writer.flush_key_due(&key, first + delay, false));
+        assert!(writer.flush_key_due(&key, first, true));
+        let minute = ("eurusd".to_string(), MIN_MS);
+        assert!(writer.flush_key_due(&minute, first, false));
+        writer.failed_flushes.insert(key.clone());
+        assert!(writer.flush_key_due(&key, first, false));
+        writer.failed_flushes.clear();
+        writer.flush_delay = Duration::ZERO;
+        assert!(writer.flush_key_due(&key, first, false));
+    }
+
+    #[test]
+    fn lease_uncertainty_marks_every_symbol_for_fence_recheck() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut builders = HashMap::new();
+        builders.insert(
+            "eurusd".to_string(),
+            Builder::new("eurusd".to_string(), 1, 0),
+        );
+        builders.insert(
+            "btcusdt".to_string(),
+            Builder::new("btcusdt".to_string(), 2, 0),
+        );
+        let mut writer = WriterState {
+            lease_uncertain: Some(counter.clone()),
+            builders,
+            ..WriterState::default()
+        };
+        writer.sync_lease_uncertainty();
+        assert!(writer.fence_recheck.is_empty());
+        assert!(writer.checkpoint_dirty.is_empty());
+
+        counter.store(1, Ordering::Release);
+        writer.sync_lease_uncertainty();
+        assert_eq!(1, writer.observed_lease_uncertain);
+        for symbol in ["eurusd", "btcusdt"] {
+            assert!(writer.fence_recheck.contains(symbol));
+            assert!(writer.checkpoint_dirty.contains(symbol));
+        }
+        writer.fence_recheck.clear();
+        writer.checkpoint_dirty.clear();
+        writer.sync_lease_uncertainty();
+        assert!(writer.fence_recheck.is_empty());
+
+        counter.fetch_add(1, Ordering::AcqRel);
+        writer.sync_lease_uncertainty();
+        assert_eq!(2, writer.observed_lease_uncertain);
+        assert_eq!(2, writer.fence_recheck.len());
+        assert_eq!(2, writer.checkpoint_dirty.len());
+
+        let mut no_lease = WriterState::default();
+        no_lease.sync_lease_uncertainty();
+        assert!(no_lease.fence_recheck.is_empty());
+    }
+
+    fn fingerprint(sealed_through_us: u64, last_log: u64, last_ord: u32) -> StateFingerprint {
+        StateFingerprint {
+            sealed_through_us,
+            first_ts_us: 1_000,
+            revision: 0,
+            repair_floor_seq: 0,
+            last_log,
+            last_ord,
+            fence: 1,
+        }
+    }
+
+    #[test]
+    fn checkpoint_helpers_force_material_changes_but_throttle_routine_progress() {
+        let base = 60_000_000u64;
+        let previous = fingerprint(base, 1, 0);
+        assert!(!checkpoint_change_requires_immediate(
+            &previous,
+            &fingerprint(base + 1_000_000, 2, 0)
+        ));
+
+        let mut next = previous;
+        next.first_ts_us += 1;
+        assert!(checkpoint_change_requires_immediate(&previous, &next));
+        let mut next = previous;
+        next.revision = 1;
+        assert!(checkpoint_change_requires_immediate(&previous, &next));
+        let mut next = previous;
+        next.repair_floor_seq = 1;
+        assert!(checkpoint_change_requires_immediate(&previous, &next));
+        let mut next = previous;
+        next.fence = 2;
+        assert!(checkpoint_change_requires_immediate(&previous, &next));
+        assert!(checkpoint_change_requires_immediate(
+            &previous,
+            &fingerprint(base - 1, 1, 0)
+        ));
+        assert!(checkpoint_change_requires_immediate(
+            &previous,
+            &fingerprint(base + 60_000_000, 1, 0)
+        ));
+        assert!(checkpoint_change_requires_immediate(
+            &previous,
+            &fingerprint(base, 0, 0)
+        ));
+        assert!(!checkpoint_change_requires_immediate(
+            &previous,
+            &fingerprint(base, 1, 1)
+        ));
+        assert!(checkpoint_change_requires_immediate(
+            &fingerprint(base, 1, 1),
+            &fingerprint(base, 1, 0)
+        ));
+
+        let same = fingerprint(base, 1, 0);
+        assert!(checkpoint_should_write(false, false, None, &same, false));
+        assert!(checkpoint_should_write(
+            true,
+            false,
+            Some(&same),
+            &same,
+            false
+        ));
+        assert!(checkpoint_should_write(
+            false,
+            true,
+            Some(&same),
+            &same,
+            false
+        ));
+        assert!(!checkpoint_should_write(
+            false,
+            false,
+            Some(&same),
+            &same,
+            true
+        ));
+        assert!(!checkpoint_should_write(
+            false,
+            false,
+            Some(&same),
+            &fingerprint(base + 1_000_000, 2, 0),
+            false
+        ));
+        assert!(checkpoint_should_write(
+            false,
+            false,
+            Some(&same),
+            &fingerprint(base + 1_000_000, 2, 0),
+            true
+        ));
+        assert!(checkpoint_should_write(
+            false,
+            false,
+            Some(&same),
+            &fingerprint(base + 60_000_000, 2, 0),
+            false
+        ));
+        assert!(lagging_needs_warning(false, false, 0, false, 2, false));
+        assert!(!lagging_needs_warning(true, false, 0, false, 1, false));
+        assert!(lagging_needs_warning(true, true, 0, false, 1, false));
+        assert!(lagging_needs_warning(true, false, 1, false, 1, false));
+        assert!(lagging_needs_warning(true, false, 0, true, 1, false));
+        assert!(lagging_needs_warning(true, false, 0, false, 1, true));
+        assert!(lagging_needs_warning(true, false, 0, false, 0, false));
+    }
+
+    #[test]
     fn exact_identity_rejects_a_substituted_middle_fill() {
         let base = 1_735_689_600_000;
         let original = [
@@ -3044,6 +3519,7 @@ mod tests {
         writer.queue_row("eurusd", SEC_MS, BarRow::new(1_000_000));
         writer.failed_flushes.insert(("eurusd".to_string(), SEC_MS));
         writer.fence_recheck.insert("eurusd".to_string());
+        writer.checkpoint_dirty.insert("eurusd".to_string());
         writer
             .blocked_windows
             .entry(("eurusd".to_string(), SEC_MS))
@@ -3052,9 +3528,11 @@ mod tests {
         writer.fence_out("eurusd", "test takeover");
         assert!(writer.is_fenced("eurusd"));
         assert!(writer.pending.is_empty());
+        assert!(writer.pending_since.is_empty());
         assert!(writer.failed_flushes.is_empty());
         assert!(writer.blocked_windows.is_empty());
         assert!(writer.fence_recheck.is_empty());
+        assert!(writer.checkpoint_dirty.is_empty());
         let symbol = status.snapshot().remove("eurusd").unwrap();
         assert!(symbol.input_incomplete);
         assert!(symbol.lagging);

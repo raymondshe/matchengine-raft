@@ -821,10 +821,14 @@ notices no wider than 1 µs (legacy `0..1 µs` and same-watermark washed-out `fe
 are ignored, and initial discovery after a restart resumes durable history without a self-inflicted
 discovery gap. Ingest validation rejects non-positive OHLC prices and negative volumes before SQL
 construction, and `/klines` never fabricates zero-priced pre-listing candles (quiet windows only
-carry a previous close once a real row exists). A failed REST gap close is
-retried on the next poll while the gap stays open. The writer writes a `bar_state` row only when
-its values change (not every second for idle symbols), compacts `bar_state` to its newest row per
-symbol on `--history-state-prune-interval-secs`, and prunes closed gap notices older than
+carry a previous close once a real row exists). The `1s` writer batches nearby pending rows for at
+most `--history-flush-delay-ms` (default 2 s) into one subtable upsert while `1m`/`5m` keep their
+tick/boundary schedule; pending rows are bounded and all rows are flushed on shutdown/removal. A
+`bar_state` row is written immediately on startup/shutdown, interval-boundary crossing, revision,
+gap/recovery or lease/fence change, and routine watermark progress is checkpointed at most every
+`--history-checkpoint-interval-ms` (default 5 s). It still writes only when its values change, not
+every second for idle symbols. The writer compacts `bar_state` to its newest row per symbol on
+`--history-state-prune-interval-secs`, and prunes closed gap notices older than
 `--history-gap-retention-days` (open-gap symbols are skipped so a hole cannot be deleted). Each
 TDengine query has a `--tdengine-query-timeout-ms` deadline; transient errors open a shared circuit
 breaker after `--tdengine-failure-threshold` failures with exponential backoff
@@ -841,10 +845,15 @@ With history on, the service derives klines from trades instead of the engine's
 partial `Bar` frames, seeds the WebSocket subscribe replay from the stored rows
 and publishes the same unchanged `kline` payloads. A writable history service is
 rendered as one replica with `Recreate` and an HPA capped at one; the writer
-allocates a monotonic `bar_state.fence` and checks it before and after every
-upsert, so a stale writer is fenced out. The live writer and REST tail share a
-per-symbol merge lock across "read existing rows, upsert missing", so REST cannot
-overwrite a concurrently arrived live row. The REST tail follows Binance
+allocates a monotonic `bar_state.fence`, verifies it at startup and on every add
+or lease-recovery/uncertainty path, and keeps the fenced pre/post checks there.
+Once its Lease is healthy and the durable fence is verified, steady-state bar
+upserts take the owned fast path without two fence SELECTs per write. Lease
+renewal failure, timeout or holder loss immediately marks all symbols for a
+durable fence recheck before their next write, so a stale writer is still fenced
+out. The live writer and REST tail share a per-symbol merge lock across "read
+existing rows, upsert missing", so REST cannot overwrite a concurrently arrived
+live row. The REST tail follows Binance
 `/api/v3/klines` pagination and reports an incomplete page-cap result with the
 first unprocessed window; spool replay streams day files and repairs a torn
 tail on open. `/bars` and `/klines` clamp explicit start/end ranges to the
@@ -949,6 +958,8 @@ the chart header):
 | `--tdengine-keep-days` | `3650` | `KEEP` for the bar database |
 | `--tdengine-batch-rows` | `2000` | rows per subtable upsert statement |
 | `--history-seal-lag-ms` | `2000` | event-time lag before a closed window is sealed |
+| `--history-flush-delay-ms` | `2000` | maximum wait before batching pending `1s` rows into one upsert (`0` flushes every tick) |
+| `--history-checkpoint-interval-ms` | `5000` | routine `bar_state` checkpoint cadence (`0` writes every tick); structural/gap/lease changes still write immediately |
 | `--history-snapshot-bars` | `500` | WS subscribe-time bar replay depth |
 
 Engine-side Aeron flags (feature `market-data-aeron`):

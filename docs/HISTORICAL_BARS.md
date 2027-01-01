@@ -279,13 +279,18 @@ Failover safety comes from the bar row's own cursor, not from the Lease and not 
 - Upserts are idempotent by key: re-writing identical values rewrites the same row.
 
 The Lease is the failover signal, but it is not the storage fence. At startup the writer reads the
-newest `bar_state.fence` and allocates `max(fence) + 1`; every bar upsert checks that fence
-immediately before and after the SQL write. A writer that lost a takeover gets
-`PermissionDenied`, clears its pending aggregates, keeps finality non-authoritative, and requires a
-restart to rebuild from durable rows. The one-replica `Recreate` renderer prevents overlap in a
-normal rollout; the pre/post fence covers the partition window. A stale writer that races an
-in-flight upsert can still rewrite a row before the post-check notices, but it cannot advance its
-cursor or advertise finality, and the replacement re-reads the newest interval rows at startup.
+newest `bar_state.fence` and allocates `max(fence) + 1`, and verifies it before its first write;
+dynamic symbol adds and Lease recovery/uncertainty paths use pre/post fenced upserts around the
+symbol's write tick. On Lease renewal failure, timeout or holder loss, the shared Lease manager
+advances an uncertainty generation and the writer immediately marks every symbol for a durable
+fence recheck before its next write. Once the Lease is healthy and the fence is verified, steady
+state writes use the owned upsert fast path without two `bar_state` SELECTs per bar. A writer that
+lost a takeover gets `PermissionDenied`, clears its pending aggregates, keeps finality
+non-authoritative, and requires a restart to rebuild from durable rows. The one-replica `Recreate`
+renderer prevents overlap in a normal rollout; the fenced paths and Lease uncertainty trigger
+cover the partition window. A stale writer that races an in-flight upsert can still rewrite a row
+before the post-check notices, but it cannot advance its cursor or advertise finality, and the
+replacement re-reads the newest interval rows at startup.
 This is a storage-boundary guard, not a claim that TDengine `INSERT` is compare-and-set: true
 conditional writes are still a future improvement.
 
@@ -481,6 +486,8 @@ Flags actually wired in the current code (the table above is the full design voc
 | `--history-gap-page-limit` | `512` | Rows per paginated `bar_gaps` query |
 | `--history-gap-retention-days` | `30` | Closed gap audit retention (open gaps are never pruned) |
 | `--history-state-prune-interval-secs` | `300` | `bar_state` compaction cadence |
+| `--history-flush-delay-ms` | `2000` | maximum wait before batching pending `1s` rows into one upsert (`0` flushes every tick) |
+| `--history-checkpoint-interval-ms` | `5000` | routine `bar_state` checkpoint cadence (`0` writes every tick); structural, gap, revision, recovery and lease/fence changes write immediately |
 | `--history-max-seal-lag-secs` | `120` | History readiness seal-lag bound |
 
 The TDengine client is wrapped in one shared circuit breaker per process: transient failures
@@ -574,10 +581,11 @@ or a Parquet/CSV export can live in the existing object store; queries never tou
 - **Last write wins only inside one writer.** The live writer and REST tail hold the same per-symbol
   merge lock across the "read existing rows, decide missing, upsert" sequence, so REST cannot
   overwrite a live row that arrived between its check and its insert. Across writers, a monotonic
-  `bar_state.fence` is checked before and after every upsert; a stale writer cannot advance its
-  cursor or finality, and a detected takeover clears its pending work and requires a restart. The
-  fence is a storage-boundary guard, not an atomic compare-and-set; the one-replica `Recreate`
-  renderer bounds the overlap.
+  `bar_state.fence` is verified at startup/add and on Lease uncertainty or recovery, with pre/post
+  checks around fenced writes; healthy owned writes use the fast path. A stale writer still cannot
+  advance its cursor or finality, and a detected takeover clears its pending work and requires a
+  restart. The fence is a storage-boundary guard, not an atomic compare-and-set; the one-replica
+  `Recreate` renderer bounds the overlap.
 - **No cross-row transaction.** A revision writes the audit row first, then the `1s` row, then the
   `1m` row. A crash between them is repaired on startup by comparing each bar's `rev` with the
   newest `bar_revisions` row for `(open_ts, rev)`; a reader may briefly see the old `1m` with the new
@@ -1335,12 +1343,16 @@ The `CAST` columns are the exactness boundary (§7.2); no other read path decode
 - **`bar_state`** — one current row per symbol, carrying the event-time watermark, the first stored
   bar, the global revision counter, the repair floor, the last applied trade id and the writer
   epoch. The writer records the last written fingerprint and only appends a row when the values
-  change (idle symbols do not write one row per second); a separate maintenance task compacts
-  `bar_state` to the newest row per symbol every `--history-state-prune-interval-secs` (bounded
-  batches, eight symbols per second), which keeps the stable to one current row per symbol rather
-  than millions of historical checkpoints. `last_ord` is a TDengine `INT`: the persisted cursor is
-  clamped to `i32::MAX`, so a blocked window at ordinal `0` cannot write an out-of-range value that
-  makes the row unreadable.
+  change; routine watermark progress is throttled to `--history-checkpoint-interval-ms` (default
+  5 s), while startup/shutdown, interval-boundary crossing, revision, gap/recovery and lease/fence
+  changes write immediately (idle symbols do not write one row per second). Bars remain durable in
+  the interval tables while a routine checkpoint is deferred, and restart clamps `bar_state` to the
+  latest stored rows and replays the spool, so overlapping writes are idempotent. A separate
+  maintenance task compacts `bar_state` to the newest row per symbol every
+  `--history-state-prune-interval-secs` (bounded batches, eight symbols per second), which keeps
+  the stable to one current row per symbol rather than millions of historical checkpoints.
+  `last_ord` is a TDengine `INT`: the persisted cursor is clamped to `i32::MAX`, so a blocked
+  window at ordinal `0` cannot write an out-of-range value that makes the row unreadable.
 - **`bar_gaps`** — append-only and keyed by the time the gap was **noticed**, not by the gap's own
   window: TDengine deletes rows older than `KEEP`, and an unrepaired 2025 hole must not disappear
   from the table in 2035 merely because its bars aged out. `gap_start`/`gap_end` carry the missing
@@ -1616,9 +1628,10 @@ by an open/closed pair in `bar_gaps`. A closing row that fails after the bar row
 durable is queued and retried on the next poll (including an empty poll); the gap stays open until
 the retry succeeds, so a transient store error cannot leave it open forever or make the poll rewrite
 data that is already stored. Both the live writer and the REST tail use the same per-symbol merge
-lock and `upsert_fenced` path, so REST cannot overwrite a live row between its existence check and
-its insert and a stale writer cannot advance a fenced cursor. A gap in the **trade log position is
-not evidence of lost
+lock; the REST tail keeps `upsert_fenced`, while the live writer uses fenced checks at startup/add
+and Lease uncertainty/recovery and the owned fast path between verified checks, so REST cannot
+overwrite a live row between its existence check and its insert and a stale writer cannot advance a
+fenced cursor. A gap in the **trade log position is not evidence of lost
 frames** (non-trade Raft entries sit between fills); only an engine GAP frame, a typed
 source-loss/decode signal, or a dropped history-tap event marks inputs incomplete. A live input
 loss is written as an open range that is deliberately never exactly one materialized window wide;

@@ -716,6 +716,8 @@ fn mock_describe(table: &str) -> serde_json::Value {
 struct MockLease {
     url: String,
     state: Arc<Mutex<HashMap<String, Value>>>,
+    fail: Arc<AtomicBool>,
+    failed_requests: Arc<AtomicU64>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -729,24 +731,38 @@ async fn mock_lease_api() -> MockLease {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let state: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let fail = Arc::new(AtomicBool::new(false));
+    let failed_requests = Arc::new(AtomicU64::new(0));
     let task_state = state.clone();
+    let task_fail = fail.clone();
+    let task_failed = failed_requests.clone();
     let handle = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
             let state = task_state.clone();
+            let fail = task_fail.clone();
+            let failed_requests = task_failed.clone();
             tokio::spawn(async move {
-                mock_lease_request(stream, state).await;
+                mock_lease_request(stream, state, fail, failed_requests).await;
             });
         }
     });
-    MockLease { url, state, handle }
+    MockLease {
+        url,
+        state,
+        fail,
+        failed_requests,
+        handle,
+    }
 }
 
 async fn mock_lease_request(
     mut stream: tokio::net::TcpStream,
     state: Arc<Mutex<HashMap<String, Value>>>,
+    fail: Arc<AtomicBool>,
+    failed_requests: Arc<AtomicU64>,
 ) {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 8_192];
@@ -783,7 +799,13 @@ async fn mock_lease_request(
     let mut parts = request.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or("/").to_string();
-    let (status, body) = if method == "GET" {
+    let (status, body) = if fail.load(Ordering::SeqCst) {
+        failed_requests.fetch_add(1, Ordering::SeqCst);
+        (
+            "503 Service Unavailable",
+            "{\"code\":503,\"message\":\"injected lease failure\"}".to_string(),
+        )
+    } else if method == "GET" {
         match state.lock().unwrap().get(&path).cloned() {
             Some(value) => ("200 OK", value.to_string()),
             None => ("404 Not Found", "{}".to_string()),
@@ -843,6 +865,15 @@ async fn wait_lease_holder(state: &Arc<Mutex<HashMap<String, Value>>>, name: &st
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+fn configure_history_lease(config: &mut Config, lease: &MockLease, identity: &str) {
+    config.history.lease_name_prefix = Some("history".to_string());
+    config.history.lease_namespace = "test".to_string();
+    config.history.lease_identity = identity.to_string();
+    config.history.lease_endpoint = Some(lease.url.clone());
+    config.history.lease_ttl_secs = 10;
+    config.history.lease_renew_ms = 1_000;
 }
 
 fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Value {
@@ -5261,4 +5292,444 @@ async fn gap_loading_is_paginated_deduped_and_ignores_degenerate_loss_notices() 
         "unbounded gap query: {statements:?}"
     );
     assert!(statements.iter().skip(1).all(|sql| sql.contains("ts < ")));
+}
+
+#[tokio::test]
+async fn fast_bars_batch_within_delay_and_routine_state_checkpoints_throttle() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.batch_rows = 10;
+    config.history.flush_delay_ms = 1_500;
+    config.history.checkpoint_interval_ms = 10_000;
+    let (source_tx, source) = ready_source(32);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+    let state_inserts = |state: &MockHistoryState| {
+        state
+            .statements
+            .iter()
+            .filter(|sql| sql.starts_with("INSERT INTO bar_state_eurusd"))
+            .count()
+    };
+    let startup = mock.wait_for(|state| state.state.is_some()).await;
+    assert_eq!(1, state_inserts(&startup));
+
+    let first_ms = base + 10_000;
+    let second_ms = base + 11_000;
+    source_tx
+        .send(Ok(trade_message(history_trade(1, first_ms, "1", "1"))))
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(trade_message(history_trade(2, second_ms, "2", "1"))))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(MIN_MS, "eurusd".to_string(), base * 1_000))
+            && state
+                .bars
+                .contains_key(&(FIVE_MIN_MS, "eurusd".to_string(), base * 1_000))
+            && state
+                .state
+                .as_ref()
+                .is_some_and(|value| value.first_ts_us == first_ms * 1_000)
+            && state_inserts(state) >= 2
+    })
+    .await;
+    let deferred = mock.snapshot();
+    assert!(
+        !deferred
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), base * 1_000)),
+        "1s rows must wait for the micro-batch delay"
+    );
+    assert_eq!(
+        0,
+        deferred
+            .statements
+            .iter()
+            .filter(|sql| sql.starts_with("INSERT INTO bars_1s_"))
+            .count()
+    );
+    assert_eq!(2, state_inserts(&deferred));
+    let structural_state = deferred.state.as_ref().unwrap();
+    assert_eq!(0, structural_state.last_log);
+    assert!(structural_state.sealed_through_us < first_ms * 1_000);
+
+    let batched = mock
+        .wait_for(|state| {
+            state
+                .bars
+                .contains_key(&(SEC_MS, "eurusd".to_string(), first_ms * 1_000))
+                && state
+                    .bars
+                    .contains_key(&(SEC_MS, "eurusd".to_string(), second_ms * 1_000))
+        })
+        .await;
+    let fast_inserts: Vec<&String> = batched
+        .statements
+        .iter()
+        .filter(|sql| sql.starts_with("INSERT INTO bars_1s_"))
+        .collect();
+    assert_eq!(
+        1,
+        fast_inserts.len(),
+        "two 1s bars must share one batch insert: {fast_inserts:#?}"
+    );
+    let values = fast_inserts[0].split_once(" VALUES ").unwrap().1;
+    assert_eq!(2, tuples(values).len(), "batch carried two rows");
+    assert_eq!(2, state_inserts(&batched));
+    assert_eq!(0, batched.state.as_ref().unwrap().last_log);
+
+    service.shutdown().await;
+    let final_snapshot = mock.snapshot();
+    let final_state = final_snapshot.state.as_ref().expect("forced final state");
+    assert_eq!(3, state_inserts(&final_snapshot));
+    assert_eq!(2, final_state.last_log);
+    assert!(final_state.sealed_through_us >= second_ms * 1_000);
+    assert!(
+        final_snapshot.gaps.iter().all(|(_, _, open)| !*open),
+        "micro-batching must not create gaps: {:?}",
+        final_snapshot.gaps
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn revision_change_checkpoints_immediately_outside_the_cadence() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.flush_delay_ms = 0;
+    config.history.checkpoint_interval_ms = 10_000;
+    let (source_tx, source) = ready_source(32);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base + 60_000, "1", "1"))))
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(watermark_message(base + 300_000)))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .get(&(FIVE_MIN_MS, "eurusd".to_string(), base * 1_000))
+            .is_some_and(|row| row.sealed)
+    })
+    .await;
+    let before = mock.snapshot();
+    assert_eq!(1, before.state.as_ref().unwrap().last_log);
+    let state_inserts_before = before
+        .statements
+        .iter()
+        .filter(|sql| sql.starts_with("INSERT INTO bar_state_eurusd"))
+        .count();
+
+    source_tx
+        .send(Ok(trade_message(history_trade(2, base + 1_000, "2", "1"))))
+        .await
+        .unwrap();
+    let after = mock
+        .wait_for(|state| {
+            state
+                .bars
+                .get(&(FIVE_MIN_MS, "eurusd".to_string(), base * 1_000))
+                .is_some_and(|row| row.trades == 2 && row.rev == 1)
+                && state
+                    .state
+                    .as_ref()
+                    .is_some_and(|value| value.revision >= 1)
+        })
+        .await;
+    let state_inserts_after = after
+        .statements
+        .iter()
+        .filter(|sql| sql.starts_with("INSERT INTO bar_state_eurusd"))
+        .count();
+    assert!(
+        state_inserts_after > state_inserts_before,
+        "a bar revision must force an immediate bar_state checkpoint"
+    );
+    assert!(
+        after
+            .statements
+            .iter()
+            .any(|sql| sql.starts_with("INSERT INTO bar_revisions_")),
+        "revision audit row missing"
+    );
+    assert!(after.gaps.iter().all(|(_, _, open)| !*open));
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn crash_between_throttled_checkpoints_recovers_without_gaps_or_lost_finality() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let make_config = |checkpoint_interval_ms: u64| {
+        let mut config = mock_config(&mock, dir.clone());
+        config.history.flush_delay_ms = 0;
+        config.history.checkpoint_interval_ms = checkpoint_interval_ms;
+        config
+    };
+    let base = 1_735_689_600_000;
+    let first_ms = base + 10_000;
+    let second_ms = base + 11_000;
+    let (source_tx, source) = ready_source(32);
+    let service = start(make_config(10_000), vec![(mock_spec(), source)])
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(trade_message(history_trade(1, first_ms, "1", "1"))))
+        .await
+        .unwrap();
+    let warm = mock
+        .wait_for(|state| {
+            state
+                .state
+                .as_ref()
+                .is_some_and(|value| value.last_log == 1)
+                && state
+                    .bars
+                    .contains_key(&(SEC_MS, "eurusd".to_string(), first_ms * 1_000))
+        })
+        .await;
+    assert!(
+        warm.state
+            .as_ref()
+            .is_some_and(|value| value.sealed_through_us >= first_ms * 1_000)
+    );
+
+    source_tx
+        .send(Ok(trade_message(history_trade(2, second_ms, "2", "1"))))
+        .await
+        .unwrap();
+    let before_crash = mock
+        .wait_for(|state| {
+            state
+                .bars
+                .contains_key(&(SEC_MS, "eurusd".to_string(), second_ms * 1_000))
+        })
+        .await;
+    let state = before_crash.state.as_ref().unwrap();
+    assert_eq!(
+        1, state.last_log,
+        "routine checkpoint must throttle behind the second trade"
+    );
+    assert!(state.sealed_through_us >= first_ms * 1_000);
+    assert!(state.sealed_through_us < second_ms * 1_000);
+
+    // Drop only the checkpoint, simulating a crash between bar persistence and
+    // the throttled bar_state write.
+    mock.fail_all.store(true, Ordering::SeqCst);
+    service.shutdown().await;
+    mock.fail_all.store(false, Ordering::SeqCst);
+    let crashed = mock.snapshot();
+    assert_eq!(1, crashed.state.as_ref().unwrap().last_log);
+    assert!(
+        crashed
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), second_ms * 1_000))
+    );
+
+    let (_replacement_tx, replacement_source) = ready_source(8);
+    let replacement = start(make_config(10_000), vec![(mock_spec(), replacement_source)])
+        .await
+        .unwrap();
+    let recovered = mock
+        .wait_for(|state| {
+            state
+                .state
+                .as_ref()
+                .is_some_and(|value| value.last_log == 2)
+                && state
+                    .bars
+                    .get(&(SEC_MS, "eurusd".to_string(), second_ms * 1_000))
+                    .is_some_and(|row| row.trades == 1)
+        })
+        .await;
+    assert!(
+        recovered.gaps.iter().all(|(_, _, open)| !*open),
+        "recovered writer must not record gaps: {:?}",
+        recovered.gaps
+    );
+    let status = get_json(&replacement.addr, "/history/status")
+        .await
+        .unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], false);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], true);
+    replacement.shutdown().await;
+    let final_state = mock.snapshot().state.unwrap();
+    assert_eq!(2, final_state.last_log);
+    assert!(final_state.sealed_through_us >= first_ms * 1_000);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn renewal_failure_refreshes_fence_and_healthy_fast_path_resumes() {
+    let mock = MockHistory::start(&[]).await;
+    let lease = mock_lease_api().await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    configure_history_lease(&mut config, &lease, "writer-a");
+    let (source_tx, source) = ready_source(32);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    wait_lease_holder(&lease.state, "history-eurusd", "writer-a").await;
+    let base = 1_735_689_600_000;
+    let fence_selects = || {
+        mock.snapshot()
+            .statements
+            .iter()
+            .filter(|sql| sql.starts_with("SELECT ts, sealed_through"))
+            .count()
+    };
+
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), base * 1_000))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let healthy_fence_selects = fence_selects();
+    assert!(
+        healthy_fence_selects >= 2,
+        "startup should read state and verify its fence"
+    );
+    assert_eq!(
+        healthy_fence_selects,
+        fence_selects(),
+        "healthy steady-state uptakes must not fence SELECT"
+    );
+
+    lease.fail.store(true, Ordering::SeqCst);
+    source_tx
+        .send(Ok(trade_message(history_trade(2, base + 1_000, "2", "1"))))
+        .await
+        .unwrap();
+    let failure_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while lease.failed_requests.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < failure_deadline,
+            "lease renewal was never attempted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let recheck_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fence_selects() <= healthy_fence_selects {
+        assert!(
+            tokio::time::Instant::now() < recheck_deadline,
+            "renewal failure did not trigger a durable fence recheck"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), (base + 1_000) * 1_000))
+    })
+    .await;
+    let health = get_response(&service.addr, "/health").await.unwrap();
+    assert_eq!(
+        200, health.status,
+        "transient renewal failure must not fence"
+    );
+
+    lease.fail.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let resumed_baseline = fence_selects();
+    source_tx
+        .send(Ok(trade_message(history_trade(3, base + 2_000, "3", "1"))))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), (base + 2_000) * 1_000))
+    })
+    .await;
+    assert_eq!(
+        resumed_baseline,
+        fence_selects(),
+        "healthy ownership must return to the unfenced fast path"
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn stale_writer_fence_is_rejected_after_renewal_uncertainty() {
+    let mock = MockHistory::start(&[]).await;
+    let lease = mock_lease_api().await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    configure_history_lease(&mut config, &lease, "writer-a");
+    let (source_tx, source) = ready_source(32);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    wait_lease_holder(&lease.state, "history-eurusd", "writer-a").await;
+    let base = 1_735_689_600_000;
+    mock.wait_for(|state| state.state.is_some()).await;
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), base * 1_000))
+    })
+    .await;
+
+    lease.fail.store(true, Ordering::SeqCst);
+    {
+        let mut state = mock.state.lock().unwrap();
+        let durable = state.state.as_mut().expect("startup state");
+        durable.fence = 2;
+    }
+    source_tx
+        .send(Ok(trade_message(history_trade(2, base + 1_000, "2", "1"))))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let reason = service.failure_reason();
+        if reason.contains("history writer fenced") && reason.contains("stale storage fence") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stale writer was not fenced: {reason:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(*service.failure().borrow());
+    let snapshot = mock.snapshot();
+    assert!(
+        snapshot
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), base * 1_000))
+    );
+    assert!(
+        !snapshot
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), (base + 1_000) * 1_000)),
+        "a stale fence must reject new writes"
+    );
+    let health = get_response(&service.addr, "/health").await.unwrap();
+    assert_eq!(503, health.status);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
 }

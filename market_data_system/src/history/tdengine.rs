@@ -965,8 +965,22 @@ impl HistoryStore {
         fence: u64,
     ) -> io::Result<()> {
         self.fence_check(symbol, fence).await?;
-        self.upsert(interval_ms, symbol, rows).await?;
+        self.upsert_owned(interval_ms, symbol, rows).await?;
         self.fence_check(symbol, fence).await
+    }
+
+    /// Upserts rows after the caller has verified that it still owns the
+    /// symbol's Lease and its durable fence. The steady-state writer uses this
+    /// fast path so healthy bar writes issue one INSERT without two
+    /// `bar_state` SELECT round trips; uncertain ownership still goes through
+    /// `upsert_fenced`/explicit pre and post checks.
+    pub async fn upsert_owned(
+        &self,
+        interval_ms: u64,
+        symbol: &str,
+        rows: &[BarRow],
+    ) -> io::Result<()> {
+        self.upsert(interval_ms, symbol, rows).await
     }
 
     /// Upserts rows into one subtable. An existing `(symbol, ts)` is replaced,
@@ -2230,6 +2244,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(std::io::ErrorKind::PermissionDenied, error.kind());
+    }
+
+    #[tokio::test]
+    async fn owned_upsert_uses_one_request_without_fence_selects() {
+        let url = respond_once("200 OK", r#"{"code":0,"desc":"Success","data":[]}"#).await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let price = decimal::parse("1").unwrap();
+        let mut row = BarRow::new(1_735_776_000_000_000);
+        row.open = price;
+        row.high = price;
+        row.low = price;
+        row.close = price;
+        store
+            .upsert_owned(MIN_MS, "btc-usdt", std::slice::from_ref(&row))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

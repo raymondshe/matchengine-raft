@@ -16,6 +16,10 @@ pub const DEFAULT_HISTORY_SNAPSHOT_BARS: usize = 500;
 pub const MAX_HISTORY_SNAPSHOT_BARS: usize = 1_000;
 /// TDengine table identifiers are limited to 32 lowercase ASCII bytes.
 pub const MAX_TDENGINE_IDENTIFIER_LEN: usize = 32;
+/// Default maximum wait before batching pending 1s bar rows into one upsert.
+pub const DEFAULT_HISTORY_FLUSH_DELAY_MS: u64 = 2_000;
+/// Default maximum interval between routine `bar_state` checkpoints.
+pub const DEFAULT_HISTORY_CHECKPOINT_INTERVAL_MS: u64 = 5_000;
 
 /// Sanitizes a stream symbol for use as a TDengine table/tag identifier.
 ///
@@ -181,6 +185,13 @@ pub struct HistoryConfig {
     pub gap_retention_days: u64,
     /// How often the writer compacts `bar_state` to one current row/symbol.
     pub state_prune_interval_secs: u64,
+    /// Maximum wait before flushing pending 1s rows together; 0 flushes each
+    /// writer tick. 1m/5m intervals keep their boundary flush schedule.
+    pub flush_delay_ms: u64,
+    /// Maximum interval between routine `bar_state` checkpoints; 0 checkpoints
+    /// on every tick. Structural, gap, revision and lease changes still force
+    /// an immediate checkpoint.
+    pub checkpoint_interval_ms: u64,
     /// Maximum accepted delay between observed event time and durable sealed
     /// finality before history readiness reports degraded.
     pub max_seal_lag_secs: u64,
@@ -235,6 +246,8 @@ impl Default for HistoryConfig {
             gap_page_limit: 512,
             gap_retention_days: 30,
             state_prune_interval_secs: 300,
+            flush_delay_ms: DEFAULT_HISTORY_FLUSH_DELAY_MS,
+            checkpoint_interval_ms: DEFAULT_HISTORY_CHECKPOINT_INTERVAL_MS,
             max_seal_lag_secs: 120,
             lease_name_prefix: None,
             lease_namespace: "default".to_string(),
@@ -520,6 +533,9 @@ impl Config {
         // The test suite exercises the full catalogue, including extensions.
         self.extensions = true;
         self.lifecycle = true;
+        // Keep runtime tests immediate; timing tests override these explicitly.
+        self.history.flush_delay_ms = 0;
+        self.history.checkpoint_interval_ms = 0;
         self
     }
 
@@ -543,5 +559,23 @@ impl Config {
         self.bar_intervals_ms
             .retain(|interval| seen.insert(*interval));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_defaults_batch_fast_bars_and_throttle_checkpoints() {
+        let history = HistoryConfig::default();
+        assert_eq!(DEFAULT_HISTORY_FLUSH_DELAY_MS, 2_000);
+        assert_eq!(DEFAULT_HISTORY_CHECKPOINT_INTERVAL_MS, 5_000);
+        assert_eq!(2_000, history.flush_delay_ms);
+        assert_eq!(5_000, history.checkpoint_interval_ms);
+
+        let config = Config::for_test("127.0.0.1:0");
+        assert_eq!(0, config.history.flush_delay_ms);
+        assert_eq!(0, config.history.checkpoint_interval_ms);
     }
 }

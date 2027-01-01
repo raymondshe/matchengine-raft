@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -463,6 +464,10 @@ pub struct LeaseManager {
     handle: LeaseHandle,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+    /// Monotonic counter bumped whenever an owned Lease's renewal becomes
+    /// uncertain (failure, timeout or holder loss) or ownership is (re)acquired.
+    /// Writers use it to trigger a durable fence recheck before their next write.
+    uncertain: Arc<AtomicU64>,
 }
 
 enum LeaseCommand {
@@ -578,6 +583,8 @@ impl LeaseManager {
         let profile = config.profile;
         let ttl = Duration::from_secs(config.ttl_secs.max(5));
         let (command_tx, mut command_rx) = mpsc::channel::<LeaseCommand>(64);
+        let uncertain = Arc::new(AtomicU64::new(0));
+        let task_uncertain = uncertain.clone();
         let task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(renew_ms.max(1_000)));
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -596,7 +603,14 @@ impl LeaseManager {
                             .collect();
                         for (index, symbol, client, flag) in snapshot {
                             if renewals.len() >= MAX_CONCURRENT_RENEWALS {
-                                drain_renewals(&mut renewals, &mut clients, profile, ttl).await;
+                                drain_renewals(
+                                    &mut renewals,
+                                    &mut clients,
+                                    profile,
+                                    ttl,
+                                    &task_uncertain,
+                                )
+                                .await;
                             }
                             renewals.spawn(async move {
                                 let outcome =
@@ -604,7 +618,8 @@ impl LeaseManager {
                                 (index, symbol, flag, outcome)
                             });
                         }
-                        drain_renewals(&mut renewals, &mut clients, profile, ttl).await;
+                        drain_renewals(&mut renewals, &mut clients, profile, ttl, &task_uncertain)
+                            .await;
                     }
                     command = command_rx.recv() => {
                         match command {
@@ -683,6 +698,7 @@ impl LeaseManager {
             },
             stop: stop_tx,
             task,
+            uncertain,
         })
     }
 
@@ -695,6 +711,12 @@ impl LeaseManager {
 
     pub fn any_owned(&self) -> bool {
         self.flags.values().any(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Counter bumped on renewal failure, timeout, holder loss or renewed
+    /// ownership. Consumers recheck their durable fence when it advances.
+    pub fn uncertain_generation(&self) -> Arc<AtomicU64> {
+        self.uncertain.clone()
     }
 
     /// Cloneable control handle for late symbol registration.
@@ -718,11 +740,15 @@ fn apply_renewal_outcome(
     outcome: Result<io::Result<bool>, tokio::time::error::Elapsed>,
     now: Instant,
     ttl: Duration,
+    uncertain: &AtomicU64,
 ) {
     match outcome {
         Ok(Ok(true)) => {
             *last_ok = now;
-            flag.store(true, Ordering::Release);
+            let was_owned = flag.swap(true, Ordering::AcqRel);
+            if !was_owned {
+                uncertain.fetch_add(1, Ordering::Release);
+            }
             if *failing {
                 *failing = false;
                 tracing::info!(%symbol, "{}", profile.renewal_recovered());
@@ -731,6 +757,7 @@ fn apply_renewal_outcome(
         Ok(Ok(false)) => {
             *failing = false;
             if flag.swap(false, Ordering::AcqRel) {
+                uncertain.fetch_add(1, Ordering::Release);
                 tracing::warn!(%symbol, "{}", profile.lost());
             }
         }
@@ -741,8 +768,12 @@ fn apply_renewal_outcome(
                 return;
             }
             if expired {
+                let was_failing = *failing;
                 *failing = false;
                 if flag.swap(false, Ordering::AcqRel) {
+                    if !was_failing {
+                        uncertain.fetch_add(1, Ordering::Release);
+                    }
                     match &outcome {
                         Ok(Err(error)) => {
                             tracing::warn!(%symbol, %error, "{}", profile.renewal_failed())
@@ -755,6 +786,7 @@ fn apply_renewal_outcome(
                 }
             } else if !*failing {
                 *failing = true;
+                uncertain.fetch_add(1, Ordering::Release);
                 match &outcome {
                     Ok(Err(error)) => {
                         tracing::warn!(%symbol, %error, "{}", profile.renewal_retrying())
@@ -776,6 +808,7 @@ async fn drain_renewals(
     slots: &mut [LeaseSlot],
     profile: LeaseProfile,
     ttl: Duration,
+    uncertain: &AtomicU64,
 ) {
     while let Some(result) = renewals.join_next().await {
         match result {
@@ -790,6 +823,7 @@ async fn drain_renewals(
                         outcome,
                         Instant::now(),
                         ttl,
+                        uncertain,
                     );
                 } else {
                     // A release can only run between ticks, so a missing slot
@@ -799,6 +833,7 @@ async fn drain_renewals(
                 }
             }
             Err(error) => {
+                uncertain.fetch_add(1, Ordering::Release);
                 tracing::warn!(%error, "{} renewal task failed", profile.renewal_failed());
             }
         }
@@ -1195,6 +1230,7 @@ mod tests {
         .unwrap();
         assert!(manager.owns("eurusd").load(Ordering::Acquire));
         assert!(manager.owns("btc_usdt").load(Ordering::Acquire));
+        assert_eq!(0, manager.uncertain_generation().load(Ordering::Acquire));
         assert_eq!(
             current(&store, "historical-bars-eurusd")["spec"]["holderIdentity"],
             "pod-a"
@@ -1299,6 +1335,7 @@ mod tests {
         let base = Instant::now();
         let mut last_ok = base;
         let mut failing = false;
+        let uncertain = AtomicU64::new(0);
         let ttl = Duration::from_secs(15);
         apply_renewal_outcome(
             &flag,
@@ -1309,9 +1346,11 @@ mod tests {
             Ok(Err(io::Error::other("api unavailable"))),
             base + Duration::from_secs(10),
             ttl,
+            &uncertain,
         );
         assert!(flag.load(Ordering::Acquire));
         assert!(failing);
+        assert_eq!(1, uncertain.load(Ordering::Acquire));
         apply_renewal_outcome(
             &flag,
             "eurusd",
@@ -1321,9 +1360,11 @@ mod tests {
             Ok(Err(io::Error::other("api unavailable"))),
             base + Duration::from_secs(15),
             ttl,
+            &uncertain,
         );
         assert!(!flag.load(Ordering::Acquire));
         assert!(!failing);
+        assert_eq!(1, uncertain.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1331,6 +1372,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let mut last_ok = Instant::now() - Duration::from_secs(30);
         let mut failing = true;
+        let uncertain = AtomicU64::new(0);
         let now = Instant::now();
         apply_renewal_outcome(
             &flag,
@@ -1341,10 +1383,12 @@ mod tests {
             Ok(Ok(true)),
             now,
             Duration::from_secs(15),
+            &uncertain,
         );
         assert!(flag.load(Ordering::Acquire));
         assert!(!failing);
         assert_eq!(last_ok, now);
+        assert_eq!(1, uncertain.load(Ordering::Acquire));
         apply_renewal_outcome(
             &flag,
             "eurusd",
@@ -1354,9 +1398,54 @@ mod tests {
             Ok(Ok(false)),
             now,
             Duration::from_secs(15),
+            &uncertain,
         );
         assert!(!flag.load(Ordering::Acquire));
         assert!(!failing);
+        assert_eq!(2, uncertain.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn renewal_failure_uncertainty_bumps_once_per_failing_episode() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let base = Instant::now();
+        let mut last_ok = base;
+        let mut failing = false;
+        let uncertain = AtomicU64::new(0);
+        let ttl = Duration::from_secs(15);
+        let mut apply = |outcome, at, failing: &mut bool| {
+            apply_renewal_outcome(
+                &flag,
+                "eurusd",
+                LeaseProfile::Writer,
+                &mut last_ok,
+                failing,
+                outcome,
+                base + at,
+                ttl,
+                &uncertain,
+            );
+        };
+        apply(
+            Ok(Err(io::Error::other("api unavailable"))),
+            Duration::from_secs(1),
+            &mut failing,
+        );
+        apply(
+            Ok(Err(io::Error::other("api unavailable"))),
+            Duration::from_secs(2),
+            &mut failing,
+        );
+        assert_eq!(1, uncertain.load(Ordering::Acquire));
+        apply(Ok(Ok(true)), Duration::from_secs(3), &mut failing);
+        assert!(!failing);
+        assert_eq!(1, uncertain.load(Ordering::Acquire));
+        apply(
+            Ok(Err(io::Error::other("api unavailable"))),
+            Duration::from_secs(4),
+            &mut failing,
+        );
+        assert_eq!(2, uncertain.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -1375,6 +1464,7 @@ mod tests {
             failing: false,
         }];
         let last_ok = slots[0].last_ok;
+        let uncertain = AtomicU64::new(0);
         let mut renewals = JoinSet::new();
         let flag = slots[0].flag.clone();
         renewals.spawn(async move { (0, "eurusd".to_string(), flag, Err(elapsed_error)) });
@@ -1383,11 +1473,13 @@ mod tests {
             &mut slots,
             LeaseProfile::Writer,
             Duration::from_secs(15),
+            &uncertain,
         )
         .await;
         assert!(slots[0].flag.load(Ordering::Acquire));
         assert!(slots[0].failing);
         assert_eq!(slots[0].last_ok, last_ok);
+        assert_eq!(1, uncertain.load(Ordering::Acquire));
 
         // The second failed tick beyond the TTL clears ownership.
         let elapsed_error =
@@ -1403,10 +1495,12 @@ mod tests {
             &mut slots,
             LeaseProfile::Writer,
             Duration::from_secs(15),
+            &uncertain,
         )
         .await;
         assert!(!slots[0].flag.load(Ordering::Acquire));
         assert!(!slots[0].failing);
+        assert_eq!(1, uncertain.load(Ordering::Acquire));
         handle.abort();
     }
 }

@@ -373,6 +373,20 @@ struct Opt {
     /// Cadence for compacting bar_state to one current row per symbol.
     #[clap(long, default_value_t = 300)]
     history_state_prune_interval_secs: u64,
+    /// Maximum wait before flushing pending 1s bars together; 0 flushes every tick.
+    #[clap(
+        long,
+        env = "MARKET_DATA_HISTORY_FLUSH_DELAY_MS",
+        default_value_t = 2000
+    )]
+    history_flush_delay_ms: u64,
+    /// Maximum interval between routine bar_state checkpoints; 0 writes every tick.
+    #[clap(
+        long,
+        env = "MARKET_DATA_HISTORY_CHECKPOINT_INTERVAL_MS",
+        default_value_t = 5000
+    )]
+    history_checkpoint_interval_ms: u64,
     /// Maximum seal lag before history readiness reports degraded.
     #[clap(long, default_value_t = 120)]
     history_max_seal_lag_secs: u64,
@@ -809,6 +823,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.history.gap_page_limit = opt.history_gap_page_limit.clamp(32, 10_000);
     config.history.gap_retention_days = opt.history_gap_retention_days.max(1);
     config.history.state_prune_interval_secs = opt.history_state_prune_interval_secs.max(10);
+    config.history.flush_delay_ms = opt.history_flush_delay_ms.min(60_000);
+    config.history.checkpoint_interval_ms = opt.history_checkpoint_interval_ms.min(300_000);
     config.history.max_seal_lag_secs = opt.history_max_seal_lag_secs;
     config.history.lease_name_prefix = opt.history_lease_prefix.filter(|name| !name.is_empty());
     config.history.lease_namespace = opt
