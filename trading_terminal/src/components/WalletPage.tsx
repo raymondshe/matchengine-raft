@@ -9,12 +9,12 @@ import { useMarketFeed } from "../hooks/useMarketFeed";
 import type {
   DeskAssets,
   DeskBackends,
-  DeskPerpPosition,
+  DeskBalance,
   DeskPerpState,
   DeskTransferAccount,
   DeskWalletTransfer,
 } from "../lib/types";
-import { formatAmount, formatAmountCompact } from "../lib/format";
+import { addAmounts, formatAmount, formatAmountCompact } from "../lib/format";
 import { humanizeDeskError } from "../lib/deskErrors";
 import {
   parseStoredChoice,
@@ -27,7 +27,12 @@ import {
   writeStorage,
 } from "../lib/persistence";
 import { copyText } from "../lib/clipboard";
-import { visibleBalances } from "../lib/walletView";
+import {
+  deliveryPositionUnrealizedPnl,
+  positionUnrealizedPnl,
+  visibleBalances,
+  walletProductTitle,
+} from "../lib/walletView";
 import { formatLocalDateTime, formatLocalTime } from "../lib/time";
 import { csvCell, downloadCsv } from "../lib/deskHistory";
 import {
@@ -88,18 +93,46 @@ function shortId(id: string): string {
   return id.length > 12 ? `…${id.slice(-10)}` : id;
 }
 
-function timeOf(ms: number): string {
-  return formatLocalDateTime(ms);
+function WalletBalanceTable({
+  balances,
+  empty,
+  label,
+}: {
+  balances: DeskBalance[];
+  empty: string;
+  label: string;
+}) {
+  if (balances.length === 0) {
+    return <div className="empty small">{empty}</div>;
+  }
+  return (
+    <table className="wallet-mini-table" aria-label={label}>
+      <thead>
+        <tr>
+          <th>Asset</th>
+          <th className="num">Available</th>
+          <th className="num">Locked</th>
+        </tr>
+      </thead>
+      <tbody>
+        {balances.map((balance) => (
+          <tr key={balance.asset}>
+            <td className="wallet-asset">{balance.asset}</td>
+            <td className="num mono" title={formatAmount(balance.free)}>
+              {formatAmountCompact(balance.free)}
+            </td>
+            <td className="num mono" title={formatAmount(balance.locked)}>
+              {formatAmountCompact(balance.locked)}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
 }
 
-function positionUpnl(entry: DeskPerpPosition): number | null {
-  const size = Number(entry.position.size);
-  const mark = Number(entry.mark?.mark ?? 0);
-  const open = Number(entry.position.entry_price);
-  if (!Number.isFinite(size) || size === 0 || !Number.isFinite(mark) || mark <= 0) {
-    return null;
-  }
-  return (mark - open) * size;
+function timeOf(ms: number): string {
+  return formatLocalDateTime(ms);
 }
 
 function signClass(value: number): string {
@@ -286,6 +319,7 @@ export function WalletPage({
   const [toDate, setToDate] = useState(() => readStorage(WALLET_TO_KEY) ?? "");
   const [hideZero, setHideZero] = useState(() => readStorage(WALLET_HIDE_ZERO_KEY) === "1");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const transferPanelRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     writeStorage(WALLET_DIRECTION_KEY, filter);
   }, [filter]);
@@ -358,6 +392,7 @@ export function WalletPage({
     () => displayForInfo(symbols.find((entry) => entry.symbol === perpSymbolId)),
     [symbols, perpSymbolId],
   );
+  const deliveryDisplay = displayForInfo(deliverySymbolInfo);
 
   // Clear stale notices and history paging whenever the route or user changes
   // (TERM-205). The form keeps its amount only when the route stays valid.
@@ -399,6 +434,30 @@ export function WalletPage({
     if (account === "perp") return wallet.perpAssets?.ledger === true;
     if (account === "delivery") return wallet.deliveryAssets?.ledger === true;
     return wallet.optionsAssets?.ledger === true;
+  };
+  const nextDerivative =
+    ACCOUNTS.find(
+      (account) => account !== "spot" && accountPresent(account),
+    ) ?? null;
+  const startTransfer = (
+    fromAccount: DeskTransferAccount,
+    toAccount: DeskTransferAccount,
+  ) => {
+    if (
+      fromAccount === toAccount ||
+      !accountPresent(fromAccount) ||
+      !accountPresent(toAccount)
+    ) {
+      return;
+    }
+    setFrom(fromAccount);
+    setTo(toAccount);
+    requestAnimationFrame(() =>
+      transferPanelRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      }),
+    );
   };
 
   const derivativeAsset = (account: DeskTransferAccount): string | null => {
@@ -595,6 +654,55 @@ export function WalletPage({
   const openDeliveryPositions = (wallet.deliveryState?.positions ?? []).filter(
     (entry) => Number(entry.position.size) !== 0,
   );
+  const perpCollateralTotal = perpQuote
+    ? addAmounts(perpQuote.free, perpQuote.locked)
+    : "0";
+  const deliveryCollateralTotal = deliveryQuote
+    ? addAmounts(deliveryQuote.free, deliveryQuote.locked)
+    : "0";
+  const optionsCollateralTotal = optionsQuote
+    ? addAmounts(optionsQuote.free, optionsQuote.locked)
+    : "0";
+  const perpMarginUsed = openPositions.reduce(
+    (sum, entry) => sum + (Number(entry.position.margin) || 0),
+    0,
+  );
+  const perpUpnlValues = openPositions
+    .map((entry) => positionUnrealizedPnl(entry))
+    .filter((value): value is number => value !== null);
+  const perpUpnl =
+    perpUpnlValues.length > 0
+      ? perpUpnlValues.reduce((sum, value) => sum + value, 0)
+      : null;
+  const deliveryMarginUsed = openDeliveryPositions.reduce(
+    (sum, entry) => sum + (Number(entry.position.margin) || 0),
+    0,
+  );
+  const deliveryUpnlValues = openDeliveryPositions
+    .map((entry) =>
+      deliveryPositionUnrealizedPnl(
+        entry,
+        wallet.deliveryTarget?.delivery_multiplier,
+      ),
+    )
+    .filter((value): value is number => value !== null);
+  const deliveryRiskUpnl = Number(
+    wallet.deliveryState?.account_risk?.unrealized_pnl,
+  );
+  const deliveryUpnl =
+    deliveryUpnlValues.length > 0
+      ? deliveryUpnlValues.reduce((sum, value) => sum + value, 0)
+      : openDeliveryPositions.length > 0 && Number.isFinite(deliveryRiskUpnl)
+        ? deliveryRiskUpnl
+        : null;
+  const displayUpnl = (
+    value: number | null,
+    asset: string,
+    decimals = 6,
+  ): string =>
+    value === null
+      ? "—"
+      : `${value >= 0 ? "+" : ""}${formatAmountCompact(value.toFixed(decimals))} ${asset}`;
 
   const accountRows = useMemo(() => {
     const rows: {
@@ -700,8 +808,8 @@ export function WalletPage({
     <main className="wallet-page" id="terminal-main">
       <div className="wallet-page-head">
         <div>
-          <h1>Wallet</h1>
-          <p>Spot, perpetual, delivery and options collateral with transfers across all accounts.</p>
+          <h1>General wallet</h1>
+          <p>All spot, perpetual, delivery and options accounts with transfers and history.</p>
         </div>
         <div className="wallet-updated muted small">
           <span>user {userId}</span>
@@ -787,140 +895,261 @@ export function WalletPage({
         </div>
       ) : null}
 
-      <div className="wallet-summary-grid">
-        <section className="wallet-card">
+      <div className="wallet-product-grid">
+        <section
+          className="wallet-card wallet-product-card spot-wallet"
+          aria-label={walletProductTitle("spot")}
+        >
           <div className="wallet-card-head">
-            <h3>Spot account</h3>
-            <span className="badge neutral">
-              {wallet.spotBalances.length} asset{wallet.spotBalances.length === 1 ? "" : "s"}
+            <div className="wallet-product-title">
+              <h3>{walletProductTitle("spot")}</h3>
+              <span className="muted small">Cash and trading balances</span>
+            </div>
+            <span className={`badge ${wallet.spotAssets?.ledger ? "good" : "warn"}`}>
+              {wallet.spotAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
-          {spotBalancesView.length ? (
-            spotBalancesView.map((balance) => (
-              <div className="wallet-balance-row" key={balance.asset}>
-                <span className="wallet-asset">{balance.asset}</span>
-                <span className="mono" title={formatAmount(balance.free)}>
-                  {formatAmountCompact(balance.free)}
-                </span>
-              </div>
-            ))
-          ) : (
-            <div className="empty small">
-              {hideZero && wallet.spotBalances.length > 0
+          <WalletBalanceTable
+            balances={spotBalancesView}
+            empty={
+              hideZero && wallet.spotBalances.length > 0
                 ? "All spot balances are zero."
-                : "No spot balance view."}
-            </div>
-          )}
-          <div className="wallet-card-foot muted small">
-            available · spot account
+                : "No spot balance view."
+            }
+            label="Spot wallet balances"
+          />
+          <div className="wallet-product-foot">
+            <span className="muted small">
+              {spotBalancesView.length} asset
+              {spotBalancesView.length === 1 ? "" : "s"} · spot ledger
+            </span>
+            {nextDerivative ? (
+              <button
+                type="button"
+                className="wallet-product-action"
+                onClick={() => startTransfer("spot", nextDerivative)}
+              >
+                Transfer to {accountShort(nextDerivative)}
+              </button>
+            ) : null}
           </div>
         </section>
 
-        <section className="wallet-card">
+        <section
+          className="wallet-card wallet-product-card perpetual-wallet"
+          aria-label={walletProductTitle("perpetual")}
+        >
           <div className="wallet-card-head">
-            <h3>Perp collateral</h3>
+            <div className="wallet-product-title">
+              <h3>{walletProductTitle("perpetual")}</h3>
+              <span className="muted small">Isolated collateral</span>
+            </div>
             <span className={`badge ${wallet.perpAssets?.ledger ? "good" : "warn"}`}>
               {wallet.perpAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
-          {perpBalancesView.length ? (
-            perpBalancesView.map((balance) => (
-              <div className="wallet-balance-row" key={balance.asset}>
-                <span className="wallet-asset">{balance.asset}</span>
-                <span className="mono" title={formatAmount(balance.free)}>
-                  {formatAmountCompact(balance.free)}
-                </span>
-              </div>
-            ))
-          ) : (
-            <div className="empty small">
-              {hideZero && (wallet.perpAssets?.balances.length ?? 0) > 0
-                ? "All perp collateral balances are zero."
-                : "No perp collateral for this user."}
+          <div className="wallet-product-stats" aria-label="Perpetual wallet summary">
+            <div className="wallet-product-stat">
+              <span>Wallet balance</span>
+              <strong className="mono">
+                {perpQuote
+                  ? `${formatAmountCompact(perpCollateralTotal)} ${perpAsset}`
+                  : "—"}
+              </strong>
             </div>
-          )}
-          <div className="wallet-card-foot muted small">
-            {openPositions.length} open position{openPositions.length === 1 ? "" : "s"} ·
-            margin {formatAmountCompact(
-              openPositions
-                .reduce((sum, entry) => sum + Number(entry.position.margin), 0)
-                .toFixed(6),
-            )}
+            <div className="wallet-product-stat">
+              <span>Available</span>
+              <strong className="mono">
+                {perpQuote ? `${formatAmountCompact(perpQuote.free)} ${perpAsset}` : "—"}
+              </strong>
+            </div>
+            <div className="wallet-product-stat">
+              <span>Margin used</span>
+              <strong className="mono">
+                {formatAmountCompact(perpMarginUsed.toFixed(6))} {perpAsset}
+              </strong>
+            </div>
+            <div className="wallet-product-stat">
+              <span>Unrealized PnL</span>
+              <strong className={`mono ${perpUpnl === null ? "" : signClass(perpUpnl)}`}>
+                {displayUpnl(perpUpnl, perpAsset)}
+              </strong>
+            </div>
+          </div>
+          <WalletBalanceTable
+            balances={perpBalancesView}
+            empty={
+              hideZero && (wallet.perpAssets?.balances.length ?? 0) > 0
+                ? "All perp collateral balances are zero."
+                : "No perp collateral for this user."
+            }
+            label="Perpetual wallet balances"
+          />
+          <div className="wallet-product-foot">
+            <span className="muted small">
+              {openPositions.length} open position
+              {openPositions.length === 1 ? "" : "s"}
+            </span>
+            {wallet.spotTarget && accountPresent("perp") ? (
+              <button
+                type="button"
+                className="wallet-product-action"
+                onClick={() => startTransfer("spot", "perp")}
+              >
+                Fund from Spot
+              </button>
+            ) : null}
           </div>
         </section>
 
-        <section className="wallet-card">
+        <section
+          className="wallet-card wallet-product-card delivery-wallet"
+          aria-label={walletProductTitle("delivery")}
+        >
           <div className="wallet-card-head">
-            <h3>Delivery collateral</h3>
+            <div className="wallet-product-title">
+              <h3>{walletProductTitle("delivery")}</h3>
+              <span className="muted small">Inverse base-coin collateral</span>
+            </div>
             <span className={`badge ${wallet.deliveryAssets?.ledger ? "good" : "warn"}`}>
               {wallet.deliveryAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
-          {deliveryBalancesView.length ? (
-            deliveryBalancesView.map((balance) => (
-              <div className="wallet-balance-row" key={balance.asset}>
-                <span className="wallet-asset">{balance.asset}</span>
-                <span className="mono" title={formatAmount(balance.free)}>
-                  {formatAmountCompact(balance.free)}
-                </span>
-              </div>
-            ))
-          ) : (
-            <div className="empty small">
-              {hideZero && (wallet.deliveryAssets?.balances.length ?? 0) > 0
-                ? "All delivery collateral balances are zero."
-                : "No delivery collateral for this user."}
+          <div className="wallet-product-stats" aria-label="Delivery wallet summary">
+            <div className="wallet-product-stat">
+              <span>Wallet balance</span>
+              <strong className="mono">
+                {deliveryQuote
+                  ? `${formatAmountCompact(deliveryCollateralTotal)} ${deliveryAsset}`
+                  : "—"}
+              </strong>
             </div>
-          )}
-          <div className="wallet-card-foot muted small">
-            {wallet.deliveryTarget
-              ? `${openDeliveryPositions.length} open position${openDeliveryPositions.length === 1 ? "" : "s"} · ${
-                  wallet.deliveryTarget.delivery_display_alias ??
-                  wallet.deliveryTarget.label ??
-                  wallet.deliveryTarget.id
-                } · inverse ${deliveryAsset} margin`
-              : "configure a delivery target"}
+            <div className="wallet-product-stat">
+              <span>Available</span>
+              <strong className="mono">
+                {deliveryQuote
+                  ? `${formatAmountCompact(deliveryQuote.free)} ${deliveryAsset}`
+                  : "—"}
+              </strong>
+            </div>
+            <div className="wallet-product-stat">
+              <span>Margin used</span>
+              <strong className="mono">
+                {formatAmountCompact(deliveryMarginUsed.toFixed(8))} {deliveryAsset}
+              </strong>
+            </div>
+            <div className="wallet-product-stat">
+              <span>Unrealized PnL</span>
+              <strong className={`mono ${deliveryUpnl === null ? "" : signClass(deliveryUpnl)}`}>
+                {displayUpnl(deliveryUpnl, deliveryAsset, 8)}
+              </strong>
+            </div>
+          </div>
+          <WalletBalanceTable
+            balances={deliveryBalancesView}
+            empty={
+              hideZero && (wallet.deliveryAssets?.balances.length ?? 0) > 0
+                ? "All delivery collateral balances are zero."
+                : "No delivery collateral for this user."
+            }
+            label="Delivery wallet balances"
+          />
+          <div className="wallet-product-foot">
+            <span className="muted small">
+              {wallet.deliveryTarget
+                ? `${openDeliveryPositions.length} open position${openDeliveryPositions.length === 1 ? "" : "s"} · ${
+                    wallet.deliveryTarget.delivery_display_alias ??
+                    wallet.deliveryTarget.label ??
+                    wallet.deliveryTarget.id
+                  }`
+                : "configure a delivery target"}
+            </span>
+            {wallet.spotTarget && accountPresent("delivery") ? (
+              <button
+                type="button"
+                className="wallet-product-action"
+                onClick={() => startTransfer("spot", "delivery")}
+              >
+                Fund from Spot
+              </button>
+            ) : null}
           </div>
         </section>
 
-        <section className="wallet-card">
+        <section
+          className="wallet-card wallet-product-card options-wallet"
+          aria-label={walletProductTitle("options")}
+        >
           <div className="wallet-card-head">
-            <h3>Options collateral</h3>
+            <div className="wallet-product-title">
+              <h3>{walletProductTitle("options")}</h3>
+              <span className="muted small">Premiums and stress margin</span>
+            </div>
             <span className={`badge ${wallet.optionsAssets?.ledger ? "good" : "warn"}`}>
               {wallet.optionsAssets?.ledger ? "active" : "unavailable"}
             </span>
           </div>
-          {optionsBalancesView.length ? (
-            optionsBalancesView.map((balance) => (
-              <div className="wallet-balance-row" key={balance.asset}>
-                <span className="wallet-asset">{balance.asset}</span>
-                <span className="mono" title={formatAmount(balance.free)}>
-                  {formatAmountCompact(balance.free)}
-                </span>
-              </div>
-            ))
-          ) : (
-            <div className="empty small">
-              {hideZero && (wallet.optionsAssets?.balances.length ?? 0) > 0
-                ? "All options collateral balances are zero."
-                : "No options collateral for this user."}
+          <div className="wallet-product-stats" aria-label="Options wallet summary">
+            <div className="wallet-product-stat">
+              <span>Wallet balance</span>
+              <strong className="mono">
+                {optionsQuote
+                  ? `${formatAmountCompact(optionsCollateralTotal)} ${optionsAsset}`
+                  : "—"}
+              </strong>
             </div>
-          )}
-          <div className="wallet-card-foot muted small">
-            {wallet.optionsTarget
-              ? `${wallet.optionsTarget.options_underlying ?? wallet.optionsTarget.id} · premiums and stress margin`
-              : "configure an options target"}
+            <div className="wallet-product-stat">
+              <span>Available</span>
+              <strong className="mono">
+                {optionsQuote
+                  ? `${formatAmountCompact(optionsQuote.free)} ${optionsAsset}`
+                  : "—"}
+              </strong>
+            </div>
+          </div>
+          <WalletBalanceTable
+            balances={optionsBalancesView}
+            empty={
+              hideZero && (wallet.optionsAssets?.balances.length ?? 0) > 0
+                ? "All options collateral balances are zero."
+                : "No options collateral for this user."
+            }
+            label="Options wallet balances"
+          />
+          <div className="wallet-product-foot">
+            <span className="muted small">
+              {wallet.optionsTarget
+                ? `${wallet.optionsTarget.options_underlying ?? wallet.optionsTarget.id} · stress-margin collateral`
+                : "configure an options target"}
+            </span>
+            {wallet.spotTarget && accountPresent("options") ? (
+              <button
+                type="button"
+                className="wallet-product-action"
+                onClick={() => startTransfer("spot", "options")}
+              >
+                Fund from Spot
+              </button>
+            ) : null}
           </div>
         </section>
       </div>
 
-      <RiskPanel
-        state={wallet.perpState}
-        quote={perpAsset}
-        markPrice={walletMark ?? activeMark}
-      />
+      <section className="wallet-section" aria-label="Perpetual risk and funding">
+        <div className="wallet-section-head">
+          <h2>Perpetual risk &amp; funding</h2>
+          <span className="muted small">
+            {wallet.perpTarget?.label ?? wallet.perpTarget?.id ?? "selected perp market"}
+          </span>
+        </div>
+        <RiskPanel
+          state={wallet.perpState}
+          quote={perpAsset}
+          markPrice={walletMark ?? activeMark}
+        />
+      </section>
 
-      <section className="panel wallet-transfer-panel">
+      <section ref={transferPanelRef} className="panel wallet-transfer-panel" id="wallet-transfer">
         <div className="panel-head">
           <h2>Fund transfer</h2>
           <span className="muted small">
@@ -1062,7 +1291,174 @@ export function WalletPage({
         </div>
       </section>
 
-      <div className="wallet-lower-grid">
+      <div className={`wallet-lower-grid${wallet.deliveryTarget ? "" : " no-delivery-positions"}`}>
+        <section className="panel wallet-positions-panel wallet-perp-positions-panel">
+          <div className="panel-head">
+            <h2>Perp positions</h2>
+            <span className="muted small">{openPositions.length} open</span>
+          </div>
+          <div className="wallet-history-scroll">
+            <table className="wallet-table compact">
+              <thead>
+                <tr>
+                  <th>Side</th>
+                  <th className="num">Size</th>
+                  <th className="num">Entry</th>
+                  <th className="num">Mark</th>
+                  <th className="num">Margin</th>
+                  <th className="num">Liq.</th>
+                  <th className="num">uPnL</th>
+                </tr>
+              </thead>
+              <tbody>
+                {openPositions.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="empty small">No open positions.</td>
+                  </tr>
+                ) : (
+                  openPositions.map((entry) => {
+                    const size = Number(entry.position.size);
+                    const upnl = positionUnrealizedPnl(entry);
+                    return (
+                      <tr key={`${entry.position.user}-${entry.position.instrument}`}>
+                        <td className={size > 0 ? "buy" : "sell"}>
+                          {size > 0 ? "Long" : "Short"}
+                        </td>
+                        <td className="num mono" title={formatAmount(entry.position.size)}>
+                          {formatSymbolQuantity(entry.position.size.replace(/^-/, ""), positionDisplay)}
+                        </td>
+                        <td className="num mono" title={formatAmount(entry.position.entry_price)}>
+                          {formatSymbolPrice(entry.position.entry_price, positionDisplay)}
+                        </td>
+                        <td className="num mono" title={entry.mark?.mark ? formatAmount(entry.mark.mark) : undefined}>
+                          {entry.mark?.mark ? formatSymbolPrice(entry.mark.mark, positionDisplay) : "—"}
+                        </td>
+                        <td className="num mono" title={formatAmount(entry.position.margin)}>
+                          {formatSymbolQuote(entry.position.margin, positionDisplay)}
+                        </td>
+                        <td className="num mono" title={formatAmount(entry.position.liquidation_price)}>
+                          {formatSymbolPrice(entry.position.liquidation_price, positionDisplay)}
+                        </td>
+                        <td className={`num mono ${upnl === null ? "" : signClass(upnl)}`}>
+                          {upnl === null ? "—" : formatSymbolQuote(String(upnl), positionDisplay)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {wallet.deliveryTarget ? (
+          <section className="panel wallet-positions-panel wallet-delivery-positions-panel">
+            <div className="panel-head">
+              <h2>Delivery positions</h2>
+              <span className="muted small">
+                {openDeliveryPositions.length} open
+              </span>
+            </div>
+            <div className="wallet-history-scroll">
+              <table className="wallet-table compact">
+                <thead>
+                  <tr>
+                    <th>Side</th>
+                    <th className="num">Contracts</th>
+                    <th className="num">Entry</th>
+                    <th className="num">Mark</th>
+                    <th className="num">Margin</th>
+                    <th className="num">Liq.</th>
+                    <th className="num">uPnL</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {openDeliveryPositions.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="empty small">
+                        No open delivery positions.
+                      </td>
+                    </tr>
+                  ) : (
+                    openDeliveryPositions.map((entry) => {
+                      const size = Number(entry.position.size);
+                      const upnl = deliveryPositionUnrealizedPnl(
+                        entry,
+                        wallet.deliveryTarget?.delivery_multiplier,
+                      );
+                      return (
+                        <tr key={`delivery-${entry.position.user}-${entry.position.instrument}`}>
+                          <td className={size > 0 ? "buy" : "sell"}>
+                            {size > 0 ? "Long" : "Short"}
+                          </td>
+                          <td
+                            className="num mono"
+                            title={formatAmount(entry.position.size)}
+                          >
+                            {formatSymbolQuantity(
+                              entry.position.size.replace(/^-/, ""),
+                              deliveryDisplay,
+                            )}
+                          </td>
+                          <td
+                            className="num mono"
+                            title={formatAmount(entry.position.entry_price)}
+                          >
+                            {formatSymbolPrice(
+                              entry.position.entry_price,
+                              deliveryDisplay,
+                            )}
+                          </td>
+                          <td
+                            className="num mono"
+                            title={
+                              entry.mark?.mark
+                                ? formatAmount(entry.mark.mark)
+                                : undefined
+                            }
+                          >
+                            {entry.mark?.mark
+                              ? formatSymbolPrice(
+                                  entry.mark.mark,
+                                  deliveryDisplay,
+                                )
+                              : "—"}
+                          </td>
+                          <td
+                            className="num mono"
+                            title={formatAmount(entry.position.margin)}
+                          >
+                            {formatAmountCompact(entry.position.margin)}{" "}
+                            {deliveryAsset}
+                          </td>
+                          <td
+                            className="num mono"
+                            title={formatAmount(
+                              entry.position.liquidation_price,
+                            )}
+                          >
+                            {formatSymbolPrice(
+                              entry.position.liquidation_price,
+                              deliveryDisplay,
+                            )}
+                          </td>
+                          <td
+                            className={`num mono ${upnl === null ? "" : signClass(upnl)}`}
+                          >
+                            {upnl === null
+                              ? "—"
+                              : `${upnl >= 0 ? "+" : ""}${formatAmountCompact(upnl.toFixed(8))} ${deliveryAsset}`}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        ) : null}
+
         <section className="panel wallet-history-panel">
           <div className="panel-head">
             <h2>Asset history</h2>
@@ -1212,115 +1608,54 @@ export function WalletPage({
           </div>
         </section>
 
-        <aside className="wallet-side-column">
-          <section className="panel wallet-positions-panel">
-            <div className="panel-head">
-              <h2>Perp positions</h2>
-              <span className="muted small">{openPositions.length} open</span>
-            </div>
-            <div className="wallet-history-scroll">
+        <section className="panel wallet-all-panel">
+          <div className="panel-head">
+            <h2>All accounts</h2>
+            <span className="muted small">user {userId}</span>
+          </div>
+          <div className="wallet-history-scroll">
             <table className="wallet-table compact">
               <thead>
                 <tr>
-                  <th>Side</th>
-                  <th className="num">Size</th>
-                  <th className="num">Entry</th>
-                  <th className="num">Mark</th>
-                  <th className="num">Margin</th>
-                  <th className="num">Liq.</th>
-                  <th className="num">uPnL</th>
+                  <th>Account</th>
+                  <th>Asset</th>
+                  <th className="num">Free</th>
+                  <th className="num">Locked</th>
                 </tr>
               </thead>
               <tbody>
-                {openPositions.length === 0 ? (
+                {accountRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="empty small">No open positions.</td>
+                    <td colSpan={4} className="empty small">
+                      {wallet.loading ? "Loading balances…" : "No balances for this user."}
+                    </td>
                   </tr>
                 ) : (
-                  openPositions.map((entry) => {
-                    const size = Number(entry.position.size);
-                    const upnl = positionUpnl(entry);
-                    return (
-                      <tr key={`${entry.position.user}-${entry.position.instrument}`}>
-                        <td className={size > 0 ? "buy" : "sell"}>
-                          {size > 0 ? "Long" : "Short"}
-                        </td>
-                        <td className="num mono" title={formatAmount(entry.position.size)}>
-                          {formatSymbolQuantity(entry.position.size.replace(/^-/, ""), positionDisplay)}
-                        </td>
-                        <td className="num mono" title={formatAmount(entry.position.entry_price)}>
-                          {formatSymbolPrice(entry.position.entry_price, positionDisplay)}
-                        </td>
-                        <td className="num mono" title={entry.mark?.mark ? formatAmount(entry.mark.mark) : undefined}>
-                          {entry.mark?.mark ? formatSymbolPrice(entry.mark.mark, positionDisplay) : "—"}
-                        </td>
-                        <td className="num mono" title={formatAmount(entry.position.margin)}>
-                          {formatSymbolQuote(entry.position.margin, positionDisplay)}
-                        </td>
-                        <td className="num mono" title={formatAmount(entry.position.liquidation_price)}>
-                          {formatSymbolPrice(entry.position.liquidation_price, positionDisplay)}
-                        </td>
-                        <td className={`num mono ${upnl === null ? "" : signClass(upnl)}`}>
-                          {upnl === null ? "—" : formatSymbolQuote(String(upnl), positionDisplay)}
-                        </td>
-                      </tr>
-                    );
-                  })
+                  accountRows.map((row) => (
+                    <tr key={`${row.account}-${row.asset}`}>
+                      <td>
+                        {row.account}
+                        <span className="muted small">
+                          {" "}· {row.account === "Spot" ? "cash" : "collateral"}
+                        </span>
+                      </td>
+                      <td className="wallet-asset">{row.asset}</td>
+                      <td className="num mono" title={formatAmount(row.free)}>
+                        {formatAmountCompact(row.free)}
+                      </td>
+                      <td className="num mono" title={formatAmount(row.locked)}>
+                        {formatAmountCompact(row.locked)}
+                      </td>
+                    </tr>
+                  ))
                 )}
               </tbody>
             </table>
-            </div>
-          </section>
-
-          <section className="panel wallet-all-panel">
-            <div className="panel-head">
-              <h2>All accounts</h2>
-              <span className="muted small">user {userId}</span>
-            </div>
-            <div className="wallet-history-scroll">
-              <table className="wallet-table compact">
-                <thead>
-                  <tr>
-                    <th>Account</th>
-                    <th>Asset</th>
-                    <th className="num">Free</th>
-                    <th className="num">Locked</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {accountRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="empty small">
-                        {wallet.loading ? "Loading balances…" : "No balances for this user."}
-                      </td>
-                    </tr>
-                  ) : (
-                    accountRows.map((row) => (
-                      <tr key={`${row.account}-${row.asset}`}>
-                        <td>
-                          {row.account}
-                          <span className="muted small">
-                            {" "}· {row.account === "Spot" ? "cash" : "collateral"}
-                          </span>
-                        </td>
-                        <td className="wallet-asset">{row.asset}</td>
-                        <td className="num mono" title={formatAmount(row.free)}>
-                          {formatAmountCompact(row.free)}
-                        </td>
-                        <td className="num mono" title={formatAmount(row.locked)}>
-                          {formatAmountCompact(row.locked)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <div className="wallet-card-foot muted small">
-              Balances are shared across markets and shown once per account.
-            </div>
-          </section>
-        </aside>
+          </div>
+          <div className="wallet-card-foot muted small">
+            Balances are shared across markets and shown once per account.
+          </div>
+        </section>
       </div>
     </main>
   );

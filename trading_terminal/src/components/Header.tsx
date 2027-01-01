@@ -381,7 +381,7 @@ export function Header({
         </div>
       ) : (
         <div className="wallet-header-context">
-          <strong>Collateral wallet</strong>
+          <strong>General wallet</strong>
           <span className="muted small">spot · perpetual · delivery · options</span>
         </div>
       )}

@@ -323,6 +323,16 @@ export function useWallet(
     }
   }, [live, perpTarget?.id, touch, userId]);
 
+  const seenFeedHistory = useRef(perpFeed.historyVersion);
+  useEffect(() => {
+    if (perpFeed.historyVersion === seenFeedHistory.current) return;
+    seenFeedHistory.current = perpFeed.historyVersion;
+    if (perpTarget?.id) {
+      void loadPerpState();
+      void loadPerpAssets();
+    }
+  }, [perpFeed.historyVersion, perpTarget?.id, loadPerpState, loadPerpAssets]);
+
   const loadDeliveryState = useCallback(async () => {
     const targetId = deliveryTarget?.id;
     if (!targetId || !live) return;

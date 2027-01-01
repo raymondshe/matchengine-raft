@@ -239,13 +239,19 @@ reinvented:
 
 The terminal uses the standard exchange trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
-on the spread, amend via a form, and the ledger-backed wallet strip and ticket
-`Max` described below. Order-book snapshots carry up to 20 levels per side
+on the spread, amend via a form and ticket `Max` described below. Trade views contain no
+embedded wallet panel: every wallet surface lives on the separate **General wallet** tab, one
+card per product — **Spot wallet**, **Perpetual wallet** (wallet balance, available, margin used,
+unrealized PnL and balances), **Delivery wallet** (inverse base-coin collateral and unrealized
+PnL) and **Options wallet** (premium/stress-margin collateral) — plus perp risk/funding,
+the cross-account transfer form, filterable history, perp and delivery positions and the
+all-accounts table. Each product card links directly into the transfer form prefilled from or
+to that account. Order-book snapshots carry up to 20 levels per side
 (engine `--market-data-depth` default 20) and the ladder renders the deeper
 levels when the book has them.
 
 **Responsive layout (#64h).** At 1440 px the fixed side columns keep the
-assets, book and wallet tables inside their panels (fixed-layout compact
+book and wallet tables inside their panels (fixed-layout compact
 tables, wrapped book controls). On phones (`<= 767 px`) the app is a full-height
 shell with internally scrolling views and 44×44 px touch targets: the header
 keeps a compact last/Bid/Ask/Spread line; spot and perp tickets move into a
@@ -312,9 +318,12 @@ for a buy, base for a sell) and a `Max` button. `Max` floors to the symbol's
 quote-volume orders), so the value always passes the engine's tick/lot check.
 On a symbol that is not ledger-enforced, such as GBP/USD, the wallet still
 shows the selected pair plus the enforced pair while the ticket shows
-`ledger off`.
+`ledger off`. When the private raw-event tail is trimmed, the terminal refreshes
+user-scoped REST state and reloads the History tab's trade/order tables from the
+PostgreSQL-backed `allOrders`/`myTrades` endpoints instead of pausing for new
+events; the raw event stream is kept as a live-tail debug view.
 
-![Collateral wallet page with spot and perp balances, margin ratio, ADL rank and spot↔perp transfers](../docs/trading-terminal-wallet.png)
+![General wallet page with spot and perp balances, margin ratio, ADL rank and spot↔perp transfers](../docs/trading-terminal-wallet.png)
 
 ### Perpetual mode
 

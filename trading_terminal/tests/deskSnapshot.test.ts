@@ -169,3 +169,17 @@ test("terminal source uses user-scoped websocket/order APIs, never state or back
   assert.match(desk, /desk\.getOpenOrders/);
   assert.equal(/setInterval\(/.test(desk), false);
 });
+test("trimmed private-event resync refreshes PostgreSQL-backed history instead of waiting", () => {
+  const cwd = process.cwd();
+  const root = existsSync(join(cwd, "src/hooks/usePrivateFeed.ts"))
+    ? cwd
+    : join(cwd, "trading_terminal");
+  const read = (path: string) => readFileSync(join(root, path), "utf8");
+  const feed = read("src/hooks/usePrivateFeed.ts");
+  assert.equal(/Event history trimmed|setWarning\([^\n]*waiting for new events/.test(feed), false);
+  assert.match(feed, /setHistoryVersion\(\(value\) => value \+ 1\)/);
+  assert.match(read("src/hooks/useDesk.ts"), /privateFeed\.historyVersion/);
+  const panel = read("src/components/DeskHistoryPanel.tsx");
+  assert.match(panel, /\[scope, tab, load, historyVersion\]/);
+  assert.match(panel, /PostgreSQL history/);
+});

@@ -39,6 +39,8 @@ interface Props {
   display: SymbolDisplay;
   events: DeskEvent[];
   cursor: { log_index: number; ordinal: number } | null;
+  /** Bumps when the live raw-event tail was trimmed; reload PostgreSQL-backed history. */
+  historyVersion?: number;
   paused: boolean;
   togglePause: () => void;
   resetEvents: () => void;
@@ -108,6 +110,7 @@ export function DeskHistoryPanel({
   display,
   events,
   cursor,
+  historyVersion = 0,
   paused,
   togglePause,
   resetEvents,
@@ -228,7 +231,7 @@ export function DeskHistoryPanel({
       setOrdersState({ ...EMPTY_ORDERS_PAGE, scope });
     }
     void load(tab, false);
-  }, [scope, tab, load]);
+  }, [scope, tab, load, historyVersion]);
 
   useEffect(
     () => () => {
@@ -466,8 +469,11 @@ export function DeskHistoryPanel({
       {debug ? (
         <details className="history-debug">
           <summary className="muted small">
-            Raw engine event stream (debug) · {events.length} retained
+            Raw live event tail (debug) · {events.length} retained
           </summary>
+        <div className="muted small">
+          Durable fills and orders are loaded from PostgreSQL history; the raw engine tail is live-only.
+        </div>
         <div className="event-controls">
           <span className="muted small">
             {cursor ? `cursor ${cursor.log_index}:${cursor.ordinal}` : "waiting for events"}

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AssetsPanel } from "./components/AssetsPanel";
 import { Chart } from "./components/Chart";
 import { ContractStats } from "./components/ContractStats";
 import { DeliveryInfoBar } from "./components/DeliveryInfoBar";
@@ -434,7 +433,6 @@ export function App() {
               >
                 ✕
               </button>
-              <AssetsPanel desk={desk} userId={userId} />
               <Ticket
                 desk={desk}
                 userId={userId}

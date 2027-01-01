@@ -37,6 +37,9 @@ export interface PrivateFeedState {
   cursor: EventId | null;
   connected: boolean;
   warning: string | null;
+  /** Increments when the live event tail was trimmed or skipped; callers
+   * refresh durable REST state/history instead of waiting for new events. */
+  historyVersion: number;
   reset: () => void;
 }
 
@@ -125,6 +128,7 @@ export function usePrivateFeed(
   const [cursor, setCursor] = useState<EventId | null>(null);
   const [connected, setConnected] = useState(false);
   const [warning, setWarning] = useState<string | null>(null);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [generation, setGeneration] = useState(0);
   const sessionKey = `${target}:${userId}`;
   const [dataSession, setDataSession] = useState(sessionKey);
@@ -240,14 +244,19 @@ export function usePrivateFeed(
         // per-user history the server sends right after it, or events already
         // shown when a second socket attaches. Only a retention trim (or a
         // brand-new session with no events) clears the table.
-        if (reason === "trimmed" || !cursorRef.current) {
+        const trimmed = reason === "trimmed";
+        if (trimmed || !cursorRef.current) {
           eventsRef.current.clear();
           setEvents([]);
         }
         cursorRef.current = next;
         setCursor(next);
-        if (reason === "trimmed") {
-          setWarning("Event history trimmed; waiting for new events.");
+        if (trimmed) {
+          // The raw engine-event tail is gone, but durable order/fill history
+          // lives in PostgreSQL behind the REST history endpoints. Trigger a
+          // fresh read instead of leaving the UI waiting for new events.
+          setWarning(null);
+          setHistoryVersion((value) => value + 1);
         }
         return;
       }
@@ -257,7 +266,10 @@ export function usePrivateFeed(
       const hadCursor = cursorRef.current;
       if (hadCursor && oldest && compareId(oldest, hadCursor) > 0) {
         eventsRef.current.clear();
-        setWarning("Event history trimmed; reloaded from the oldest event.");
+        // The cursor jumped to a newer retained floor. Refresh durable REST
+        // state/history from PostgreSQL alongside the raw debug tail.
+        setWarning(null);
+        setHistoryVersion((value) => value + 1);
       }
       for (const event of page.events ?? []) {
         eventsRef.current.set(eventKey(event.event_id), event);
@@ -375,6 +387,7 @@ export function usePrivateFeed(
     cursor: sameSession ? cursor : null,
     connected: sameSession ? connected : false,
     warning: sameSession ? warning : null,
+    historyVersion,
     reset,
   };
 }

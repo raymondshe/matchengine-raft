@@ -354,6 +354,7 @@ export function OrdersPanel({
           display={display}
           events={desk.events}
           cursor={desk.cursor}
+          historyVersion={desk.historyVersion}
           paused={desk.paused}
           togglePause={desk.togglePause}
           resetEvents={desk.resetEvents}

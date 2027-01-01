@@ -73,6 +73,8 @@ export interface DeskSnapshot {
   isDelivery: boolean;
   events: DeskEvent[];
   cursor: { log_index: number; ordinal: number } | null;
+  /** Bumps when the live event tail was trimmed; durable history should reload. */
+  historyVersion: number;
   paused: boolean;
   /** True after repeated state-poll failures; surfaced quietly in the footer. */
   reconnecting: boolean;
@@ -535,6 +537,17 @@ export function useDesk(
       onAccount: applyAccountUpdate,
     },
   );
+
+  // A trimmed raw-event cursor can have skipped executionReport frames. The
+  // authoritative open orders/perp account and PostgreSQL-backed trade/order
+  // history are durable, so reconcile from REST instead of waiting for the
+  // next live event.
+  const seenHistoryVersion = useRef(privateFeed.historyVersion);
+  useEffect(() => {
+    if (privateFeed.historyVersion === seenHistoryVersion.current) return;
+    seenHistoryVersion.current = privateFeed.historyVersion;
+    void refreshStateRef.current();
+  }, [privateFeed.historyVersion]);
 
   // Scoped write/reconciliation snapshot from user-scoped openOrders and
   // perp-account endpoints. Initial/reconnect state arrives over the private
@@ -1084,6 +1097,7 @@ export function useDesk(
     isDelivery,
     events: privateFeed.events,
     cursor: privateFeed.cursor,
+    historyVersion: privateFeed.historyVersion,
     paused,
     reconnecting,
     catalogError: backends ? null : catalogError,
