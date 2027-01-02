@@ -790,6 +790,7 @@ impl<'a> PageProjection<'a> {
         let snapshot = self.order(order_id).ok_or(PerpErrorCode::UnknownOrder)?;
         let position = self.position_size(snapshot.user, snapshot.instrument);
         if snapshot.reduce_only
+            && !snapshot.state.is_terminal()
             && (position == Fixed::ZERO
                 || position.raw().signum() == snapshot.side.sign()
                 || volume > position.abs())
@@ -1196,6 +1197,60 @@ impl PerpState {
             PerpCommand::PlacePerpIntent { .. }
                 | PerpCommand::PlacePerpIntentWithClientOrderId { .. }
         )
+    }
+
+    /// A router page is a run of event/posting commands followed by the
+    /// trailing empty `ApplyPerpPostings` cursor sentinel. The sentinel means
+    /// "advance to this page boundary only after the local page work
+    /// succeeded"; it must never be applied after an earlier rejection.
+    fn is_router_page_batch(commands: &[PerpCommand]) -> bool {
+        matches!(
+            commands.last(),
+            Some(PerpCommand::ApplyPerpPostings { postings, .. }) if postings.is_empty()
+        ) && commands[..commands.len().saturating_sub(1)]
+            .iter()
+            .all(|command| {
+                matches!(
+                    command,
+                    PerpCommand::ApplyPerpEvents { .. } | PerpCommand::ApplyPerpPostings { .. }
+                )
+            })
+    }
+
+    fn router_page_failure(response: &PerpResponse) -> Option<PerpErrorCode> {
+        match &response.outcome {
+            PerpOutcome::Ingested { .. } | PerpOutcome::PostingsIngested { .. } => None,
+            PerpOutcome::Rejected { code } => Some(*code),
+            _ => Some(PerpErrorCode::InvalidOrder),
+        }
+    }
+
+    /// Consume a page command without executing it after an earlier command in
+    /// the same router page has already failed. The rejection response and
+    /// projection entry describe the command that was skipped, while the page
+    /// cursor remains at the last successfully applied event.
+    fn reject_router_page_command(
+        &mut self,
+        command: &PerpCommand,
+        code: PerpErrorCode,
+    ) -> PerpResponse {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let capture = self.projection_enabled;
+        if capture {
+            self.projection_touched = Some(ProjectionTouched::default());
+        }
+        let response = PerpResponse {
+            seq,
+            outcome: PerpOutcome::Rejected { code },
+            records: Vec::new(),
+            batch: Vec::new(),
+        };
+        if capture {
+            let touched = self.projection_touched.take().unwrap_or_default();
+            self.record_projection_entry(command, &response, touched);
+        }
+        response
     }
 
     fn placement_undo(&self, command: &PerpCommand) -> Option<PlacementUndo> {
@@ -2256,8 +2311,21 @@ impl PerpState {
                     batch,
                 };
             }
-            let batch: Vec<PerpResponse> =
-                commands.iter().map(|command| self.apply(command)).collect();
+            let router_page = Self::is_router_page_batch(commands);
+            let mut batch = Vec::with_capacity(commands.len());
+            let mut failure = None;
+            for command in commands {
+                let response = if router_page && let Some(code) = failure {
+                    self.reject_router_page_command(command, code)
+                } else {
+                    let response = self.apply(command);
+                    if router_page && failure.is_none() {
+                        failure = Self::router_page_failure(&response);
+                    }
+                    response
+                };
+                batch.push(response);
+            }
             return PerpResponse {
                 seq: self.seq,
                 outcome: PerpOutcome::Batch {
@@ -4580,7 +4648,12 @@ impl PerpState {
             .get(&(snapshot.user, snapshot.instrument))
             .copied()
             .unwrap_or_else(|| Position::empty(snapshot.user, snapshot.instrument));
+        // A fill on an already-terminal order is a late settlement of an
+        // engine match that already happened (for example a cancel response
+        // raced the fill). Refusing it would strand the target on a page that
+        // can never apply, so only live reduce-only orders retain the guard.
         if snapshot.reduce_only
+            && !snapshot.state.is_terminal()
             && (old.size == Fixed::ZERO
                 || old.size.raw().signum() == snapshot.side.sign()
                 || volume > old.size.abs())

@@ -2092,6 +2092,23 @@ kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   --addr ledger-ha.match-eu-1.svc.cluster.local:7100 open-target --target 13
 ```
 
+**Perp router close-only recovery.** A rejected perp router page does not advance that cell's
+cursor: later commands in the same page batch, including the trailing empty cursor command, are
+rejected without execution. The target still latches close-only on every cell, so recovery must
+resolve the rejection rather than reset a cursor:
+
+1. Inspect the gate on each cell (`perp-cli --perp-addr <cell-api> target-status --target <target>`).
+2. Cancel the offending stale open order(s) through the normal cancel route or
+   `perp-cli --perp-addr <cell-api> cancel --order-id <id>`, then check that the ledger order is
+   terminal. If the engine has already filled it, its cancel response is `order_not_found`; the
+   dispatcher's terminal `CancelPerpOrder` settles the stale order. A terminal order still accepts
+   the late engine fill, including a reduce-only order, without reopening.
+3. Clear the gate on **every** owning cell; each cell has its own replicated gate:
+   `perp-cli --perp-addr <cell-api> open-target --target <target> --reason "operator reopen"`.
+4. Restart the halted router. It resumes from the minimum persisted cell cursor and replays the
+   rejected page. If the underlying order/position mismatch is still present, the page rejects
+   again and re-latches close-only; it is never silently skipped.
+
 Rapid successive amends are ordered safely (#45g): `ConfirmAmend` is idempotent, and the ingestor
 confirms a pending amend only when the engine's `Amended` event matches its terms. When the
 dispatcher/BFF already confirmed that amend or a later one, the ingestor treats the event as

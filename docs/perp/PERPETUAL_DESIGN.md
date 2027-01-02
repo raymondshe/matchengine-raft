@@ -222,9 +222,13 @@ main competitive gap (D19). See [`PERPETUAL_INDUSTRY_NOTES.md`](./PERPETUAL_INDU
    not on the fill path.
 
 **Reduce-only (D10):** risk-layer reservation v1 — derived `(user, instrument, side)` open-volume
-index reserves position size; fill decrements/rechecks and rejects a flip guard crossing; cancel/
-expiry releases; engine sees a normal reduce-only order. Revisit engine flag only if races prove
-material; current v1 path rejects a fill that would open the opposite side.
+index reserves position size; a fill on a live order decrements/rechecks and rejects a flip guard
+crossing; cancel/expiry releases; engine sees a normal reduce-only order. A late fill on an already
+terminal order settles the engine match without reopening the order, including reduce-only orders,
+so an operator can terminalize a stale order and replay the rejected router page. The live-order
+guard still rejects an engine-side race that over-fills a resting reduce-only order; the 2027-01-02
+router incident makes an engine-position-aware reduce-only guard a follow-up, while the current
+path stays fail-closed and no longer advances the cursor past a rejected page.
 
 ## 6. Sharding, routing and bridge contracts
 

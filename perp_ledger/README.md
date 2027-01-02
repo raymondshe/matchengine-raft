@@ -224,7 +224,10 @@ backup/failover remain TODO #38b–#38e/#39c.
   dispatcher has bound the new engine sequence or terminated the order: an
   amended order's old sequence keeps its binding, and a late fill on a
   terminal order settles volume/position without reopening it (becoming
-  `filled` if it completes the order). Rebinding an unchanged order/sequence
+  `filled` if it completes the order). That late-fill rule includes reduce-only
+  orders: the live-order position guard no longer blocks settlement once the
+  ledger order is terminal, so cancelling the stale order and replaying the
+  page reconciles the engine's matched fill. Rebinding an unchanged order/sequence
   does not append a duplicate binding, keeping the 1,000,000-entry log
   comfortably above the default 262,144-event engine retention window. This
   prevents a cancel from an order the ledger never tracked (for example during
@@ -241,8 +244,8 @@ backup/failover remain TODO #38b–#38e/#39c.
   v1 perp intent path rejects stop-shaped engine orders until the ingestor can
   bind stop-child sequences. Reduce-only placements, amends and triggers
   reserve sibling open volume through a derived `(user, instrument, side)`
-  index (O(1), rebuilt on load), and a fill that would flip a reduce-only
-  position is rejected before the order is mutated; the runtime
+  index (O(1), rebuilt on load), and a fill on a live reduce-only order that
+  would flip its position is rejected before the order is mutated; the runtime
   active-liquidation index keeps a mass-crash
   scan O(1) per decision. The `conditional`, `conditionals`, `triggerable` and
   `decision` JSON reads render 128-bit ids as strings, so BFF-generated ids
@@ -252,7 +255,11 @@ backup/failover remain TODO #38b–#38e/#39c.
   resolves sequences through every cell's binding log, applies same-cell pages
   atomically through `ApplyPerpEvents` and splits cross-cell fills into two
   idempotent `ApplyPerpPostings` (taker/maker role, own fee). Each page advances
-  a page-aligned cursor on every owning cell; a sequence unbound past the grace
+  a page-aligned cursor on every owning cell. A router page batch stops at its
+  first rejected command: later commands in that batch are rejected without
+  execution, including the trailing empty cursor command, so the cell cursor
+  stays at the last successfully applied event until the page is replayed. A
+  sequence unbound past the grace
   window, a rejected page or an expired cursor moves the target close-only on
   every cell. A restart resumes from the minimum cell cursor and skips cells
   that already applied the page; a restarted worker that sees the replicated

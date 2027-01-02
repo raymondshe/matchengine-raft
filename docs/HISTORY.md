@@ -2,6 +2,52 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2027-01-02 — Perp router rejected-page cursor safety and terminal late-fill recovery (rolled).**
+  - **Incident:** a resting reduce-only buy on target 1 was filled after a normal
+    opposite order had already reduced the user's position. `ApplyPerpEvents`
+    rejected the page with `InvalidOrder`, but the router's trailing empty
+    `ApplyPerpPostings` cursor sentinel still ran in the same non-placement batch
+    and advanced the persisted cell cursor past the rejected page. After the
+    operator reopened the target and restarted the router, the rejected
+    fills/lifecycle events were silently skipped and stale ledger orders/positions
+    remained.
+  - **Page-batch guard:** `PerpState::apply` now recognizes a router page batch
+    (event/posting commands followed by the empty cursor sentinel). After the
+    first rejection, later commands in that page batch — including the sentinel —
+    are consumed with rejection responses and projection entries but are not
+    executed. Their sequence numbers and response count remain intact. Earlier
+    successful commands keep their own cursors at their last event, but the page
+    boundary is never committed. A restart after resolving the cause replays from
+    the preserved cursor. No wire or snapshot version change.
+  - **Late-fill recovery:** the reduce-only flip guard still applies to live
+    orders, but a late fill on an already-terminal order now settles
+    volume/position without reopening it, including reduce-only orders, matching
+    the documented late-fill contract in both `PageProjection` validation and
+    the real fill path. Operators can cancel the stale open order(s) through the
+    normal route until terminal, clear the gate on every cell, and restart the
+    halted router; the rejected page then replays and settles the engine fills.
+    If the mismatch is still present the page rejects and re-latches close-only
+    instead of being skipped. The match-time engine-side reduce-only race remains
+    fail-closed and an engine-position-aware guard remains the follow-up.
+  - **Checks:** `perp_ledger` fmt/clippy, Rust 1.95 check, 184 library tests and
+    the full `--locked` suite (including router splitting, router HA leader
+    failover, projection, scale and status suites) passed. New regressions cover
+    a rejected page preserving the cursor, retry succeeding after terminal
+    cancel, and later commands/sentinel not executing after an earlier failure.
+    Updated the perp README, V1 contract, design note and RUNBOOK recovery
+    procedure; `check-docs.py`, `check-pins.py` and `git diff --check` pass.
+  - **Rollout:** built and tagged `matchengine-perp-ledger:0.5.0-routerfix1`;
+    upgraded `quick-perp-ledger` and `quick-perp-ledger-1` through the manager
+    public perp-ledger upgrade API at 05:40:20Z. Both services reached `Ready`
+    with 1/1 voters and managed workers Ready on the new image; the router and
+    projectors stayed on their existing images because the fix is in the ledger
+    state machine. Manager health remains `ready=true`, `errors=0`, warnings 18,
+    operator `ok` and 17/17 watches; both cells report target 1
+    `close_only=false`. The rejected page from the original incident was already
+    past its persisted cursor and cannot be retroactively replayed by this
+    deployment; the lab's stale ledger orders are gone and no historical state
+    rewrite was performed.
+
 - **2027-01-02 — OrbStack log-review follow-ups, scheduled backups, audited history repair and spot terminal History fix (rolled).**
   - **Log-review follow-ups:** `delivery-mark` routine checkpoint/publish lines are DEBUG with
     lifecycle/failure/recovery at INFO/WARN (`matchengine-delivery-ledger:0.5.0-logreview5`; tests

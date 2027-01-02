@@ -7185,6 +7185,235 @@ fn failed_reduce_only_fill_is_atomic() {
 }
 
 #[test]
+fn rejected_router_page_preserves_cursor_and_retries_after_terminal_cancel() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 10, 10))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 20, 10))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(10, 1)).is_ok());
+    assert!(state.apply(&bind(20, 2)).is_ok());
+    let opening = EventId {
+        log_index: 1,
+        ordinal: 0,
+    };
+    assert!(
+        state
+            .apply(&PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
+            })
+            .is_ok()
+    );
+    assert_eq!(state.engine_cursor(1, 1), Some(opening));
+
+    // A reduce-only sell and normal opposing orders. The normal sell closes
+    // user 7's long position in the page; the following reduce-only fill would
+    // then open a new short, so its validation rejects the whole event page.
+    assert!(
+        state
+            .apply(&place(30, 7, OrderSide::Sell, 100, 1, 10, true, 30, 1))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(31, 7, OrderSide::Sell, 100, 1, 10, false, 31, 10))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(40, 8, OrderSide::Buy, 100, 1, 10, false, 40, 10))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(41, 8, OrderSide::Buy, 100, 1, 10, false, 41, 10))
+            .is_ok()
+    );
+    for (order_id, sequence) in [(30, 3), (31, 4), (40, 5), (41, 6)] {
+        assert!(state.apply(&bind(order_id, sequence)).is_ok());
+    }
+    let sentinel = EventId {
+        log_index: 4,
+        ordinal: 0,
+    };
+    let page = || PerpCommand::Batch {
+        commands: vec![
+            PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![
+                    fill(2, 4, 5, OrderSide::Sell, 100, 1),
+                    fill(3, 3, 6, OrderSide::Sell, 100, 1),
+                ]),
+            },
+            PerpCommand::ApplyPerpPostings {
+                target: 1,
+                engine_id: 1,
+                cursor: sentinel,
+                postings: Vec::new(),
+            },
+        ],
+    };
+    let first = state.apply(&page());
+    assert_eq!(first.batch.len(), 2);
+    assert!(matches!(
+        first.batch[0].outcome,
+        PerpOutcome::Rejected {
+            code: PerpErrorCode::InvalidOrder
+        }
+    ));
+    assert!(matches!(
+        first.batch[1].outcome,
+        PerpOutcome::Rejected {
+            code: PerpErrorCode::InvalidOrder
+        }
+    ));
+    assert_eq!(first.batch[1].seq, first.batch[0].seq + 1);
+    assert_eq!(state.engine_cursor(1, 1), Some(opening));
+    assert_eq!(
+        state.position_view(7, 1).unwrap().position.size,
+        Fixed::from_units(1)
+    );
+    assert_eq!(state.order(31).unwrap().filled_volume, Fixed::ZERO);
+    state.validate().unwrap();
+
+    // Operator recovery: terminalize the stale reduce-only order after its
+    // engine fill, then replay the same page from the preserved cursor. The
+    // late fill now settles without reopening a terminal order.
+    assert!(
+        state
+            .apply(&PerpCommand::CancelPerpOrder { order_id: 30 })
+            .is_ok()
+    );
+    assert_eq!(state.order(30).unwrap().state, OrderState::Cancelled);
+    let replay = state.apply(&page());
+    assert_eq!(replay.batch.len(), 2);
+    assert!(replay.batch.iter().all(PerpResponse::is_ok), "{replay:?}");
+    assert_eq!(state.engine_cursor(1, 1), Some(sentinel));
+    assert_eq!(state.order(31).unwrap().state, OrderState::Filled);
+    assert_eq!(state.order(30).unwrap().state, OrderState::Filled);
+    assert_eq!(
+        state.position_view(7, 1).unwrap().position.size,
+        Fixed::from_units(-1)
+    );
+    assert_eq!(
+        state.reserved_reduce_volume(7, 1, OrderSide::Sell, 0),
+        Fixed::ZERO
+    );
+    state.validate().unwrap();
+}
+
+#[test]
+fn router_page_batch_does_not_execute_commands_after_a_rejection() {
+    let mut state = two_user_state();
+    for (order_id, user, side, sequence) in [
+        (10, 7, OrderSide::Buy, 1),
+        (20, 8, OrderSide::Sell, 2),
+        (30, 7, OrderSide::Buy, 3),
+        (40, 8, OrderSide::Sell, 4),
+    ] {
+        assert!(
+            state
+                .apply(&place(
+                    order_id, user, side, 100, 1, 10, false, order_id, 10
+                ))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(order_id, sequence)).is_ok());
+    }
+
+    let valid = fill(10, 1, 2, OrderSide::Buy, 100, 1);
+    let invalid = fill(11, 999, 1_000, OrderSide::Buy, 100, 1);
+    let valid_posting = crate::types::PerpPosting {
+        event_id: EventId {
+            log_index: 12,
+            ordinal: 0,
+        },
+        kind: PerpEventKind::Fill,
+        order_sequence: 3,
+        counterparty_sequence: Some(4),
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(1),
+        notional: Fixed::from_units(100),
+        fee: Fixed::ZERO,
+        role: PostingRole::Taker,
+    };
+    let response = state.apply(&PerpCommand::Batch {
+        commands: vec![
+            PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![valid]),
+            },
+            PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: std::sync::Arc::new(vec![invalid]),
+            },
+            PerpCommand::ApplyPerpPostings {
+                target: 1,
+                engine_id: 1,
+                cursor: EventId {
+                    log_index: 12,
+                    ordinal: 0,
+                },
+                postings: vec![valid_posting],
+            },
+            PerpCommand::ApplyPerpPostings {
+                target: 1,
+                engine_id: 1,
+                cursor: EventId {
+                    log_index: 13,
+                    ordinal: 0,
+                },
+                postings: Vec::new(),
+            },
+        ],
+    });
+    assert_eq!(response.batch.len(), 4);
+    assert!(matches!(
+        response.batch[0].outcome,
+        PerpOutcome::Ingested { applied: 1, .. }
+    ));
+    assert!(matches!(
+        response.batch[1].outcome,
+        PerpOutcome::Rejected {
+            code: PerpErrorCode::UnknownSequence
+        }
+    ));
+    assert!(
+        response.batch[2..].iter().all(|response| matches!(
+            response.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::UnknownSequence
+            }
+        )),
+        "{response:?}"
+    );
+    assert_eq!(
+        state.engine_cursor(1, 1),
+        Some(EventId {
+            log_index: 10,
+            ordinal: 0,
+        })
+    );
+    assert_eq!(state.order(10).unwrap().state, OrderState::Filled);
+    assert_eq!(state.order(30).unwrap().filled_volume, Fixed::ZERO);
+    assert!(!state.posting_applied(1, 12, 0));
+    state.validate().unwrap();
+}
+
+#[test]
 fn confirming_an_amend_after_a_full_fill_does_not_resurrect_the_reservation() {
     let mut state = two_user_state();
     fill_order(
