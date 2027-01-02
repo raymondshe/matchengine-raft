@@ -53,8 +53,8 @@ use crate::render::{
     DELIVERY_LEDGER_SERVICE_LABEL, LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL,
     OPTION_LEDGER_SERVICE_LABEL, ORDER_SYSTEM_LABEL, PERP_LEDGER_SERVICE_LABEL, Profile,
     RenderOptions, TRADING_TERMINAL_LABEL, escalate_ledger_voter_memory,
-    normalize_ledger_voter_resources, render_delivery_ledger_service, render_ledger_service,
-    render_market_data_service, render_option_ledger_service_with_live,
+    normalize_ledger_voter_resources, render_delivery_ledger_service_with_live,
+    render_ledger_service, render_market_data_service, render_option_ledger_service_with_live,
     render_order_system_with_live, render_perp_ledger_service, render_shard,
     render_trading_terminal,
 };
@@ -4103,7 +4103,12 @@ async fn reconcile_once(
         }
     }
     for service in view.catalog.delivery_ledger_services.values() {
-        match render_delivery_ledger_service(&view.catalog, &service.name, None) {
+        match render_delivery_ledger_service_with_live(
+            &view.catalog,
+            &service.name,
+            None,
+            &view.live_contracts,
+        ) {
             Ok(objects) => {
                 for object in objects.into_iter().filter(|object| !object.is_null()) {
                     let key = workload_key(&object)?;
@@ -4228,7 +4233,7 @@ async fn reconcile_once(
     let ledger_observations = observe_ledger_services(client, &view.catalog, http).await;
     let perp_ledger_observations = observe_perp_ledger_services(client, &view.catalog).await;
     let delivery_ledger_observations =
-        observe_delivery_ledger_services(client, &view.catalog).await;
+        observe_delivery_ledger_services(client, &view.catalog, http).await;
     let option_ledger_observations =
         observe_option_ledger_services(client, &view.catalog, http).await;
     let trading_terminal_statuses = observe_trading_terminals(client, &view.catalog).await;
@@ -4316,6 +4321,7 @@ async fn reconcile_once(
             &observations,
             &market_data_observations,
             &option_ledger_observations,
+            &delivery_ledger_observations,
         )
         .await
         {
@@ -4360,6 +4366,7 @@ async fn project_live_contracts(
     observations: &Observations,
     market_data: &BTreeMap<String, MarketDataObservation>,
     option_ledger: &BTreeMap<String, OptionLedgerObservation>,
+    delivery_ledger: &BTreeMap<String, PerpLedgerObservation>,
 ) -> Result<usize> {
     let now_ms = crate::store::now_epoch().saturating_mul(1_000);
     let projection = crate::billboard::project_with_current(
@@ -4367,6 +4374,7 @@ async fn project_live_contracts(
         observations,
         market_data,
         option_ledger,
+        delivery_ledger,
         &view.live_contracts,
         now_ms,
     );
@@ -8631,10 +8639,14 @@ async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Res
 }
 
 #[derive(Debug, Clone, Default)]
-struct PerpLedgerObservation {
+pub struct PerpLedgerObservation {
     replicas: u16,
     ready_replicas: u16,
     error: Option<String>,
+    /// Replicated contract statuses from the ledger console summary. Delivery
+    /// cells use these for the LiveContract lifecycle projection; perpetual
+    /// cells leave the map empty.
+    pub(crate) ledger_contracts: BTreeMap<u32, String>,
 }
 
 async fn observe_perp_ledger_services(
@@ -8863,6 +8875,7 @@ async fn rollout_delivery_ledger_services(client: &Client, catalog: &Catalog) ->
 async fn observe_delivery_ledger_services(
     client: &Client,
     catalog: &Catalog,
+    http: &reqwest::Client,
 ) -> BTreeMap<String, PerpLedgerObservation> {
     let mut observations = BTreeMap::new();
     for service in catalog.delivery_ledger_services.values() {
@@ -8881,6 +8894,9 @@ async fn observe_delivery_ledger_services(
             Err(kube::Error::Api(error)) if error.code == 404 => {}
             Err(error) => observation.error = Some(format!("{name}: {error}")),
         }
+        observation.ledger_contracts = fetch_delivery_ledger_statuses(http, service, namespace)
+            .await
+            .unwrap_or_default();
         observations.insert(service.name.clone(), observation);
     }
     observations
@@ -14447,6 +14463,7 @@ mod tests {
             replicas: 3,
             ready_replicas: 3,
             error: None,
+            ..Default::default()
         };
         let status = delivery_ledger_service_status(&service, &ready, false);
         assert_eq!(status.phase, Phase::Ready);
@@ -14465,6 +14482,7 @@ mod tests {
             replicas: 3,
             ready_replicas: 1,
             error: None,
+            ..Default::default()
         };
         let status = delivery_ledger_service_status(&service, &partial, false);
         assert_eq!(status.phase, Phase::Progressing);
@@ -14482,6 +14500,7 @@ mod tests {
                 replicas: 0,
                 ready_replicas: 0,
                 error: None,
+                ..Default::default()
             },
             false,
         );

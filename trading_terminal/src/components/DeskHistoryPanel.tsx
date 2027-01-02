@@ -2,9 +2,9 @@
 // and a collapsible debug view of the raw engine event window.
 //
 // History is intentionally request-based, not live: the table loads when the
-// view/tab/filter changes and otherwise only on an explicit Refresh click, so
-// a busy order flow never spins the backend or flashes the table. Existing
-// rows stay mounted while a refresh is in flight.
+// view/tab/filter changes, when a trimmed resync bumps `historyVersion`, and on
+// an explicit Refresh click, so a busy order flow never spins the backend or
+// flashes the table. Existing rows stay mounted while a refresh is in flight.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { moveTabFocus } from "../lib/a11y";
@@ -366,6 +366,7 @@ export function DeskHistoryPanel({
       </div>
       {activeState.error ? <div className="result-banner bad">{activeState.error}</div> : null}
       {tab === "trades" ? (
+        <div className="history-table-scroll">
         <table className="data-table history-table">
           <thead>
             <tr>
@@ -412,7 +413,9 @@ export function DeskHistoryPanel({
             )}
           </tbody>
         </table>
+        </div>
       ) : (
+        <div className="history-table-scroll">
         <table className="data-table history-table">
           <thead>
             <tr>
@@ -453,6 +456,7 @@ export function DeskHistoryPanel({
             )}
           </tbody>
         </table>
+        </div>
       )}
       {activeState.hasMore ? (
         <div className="history-more">

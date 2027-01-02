@@ -13,12 +13,23 @@
 # variable proxy_pass), so the terminal pod can start before/after either
 # backend without failing its own startup.
 
+# Automated market makers poll the desk at ~100 requests/second. Logging every
+# successful response rotates the pod's log several times per hour and buries
+# operational signal, so keep access logs only for client/server errors.
+# (WebSocket upgrades still get an entry on their closing status.)
+map $status $terminal_access_log {
+    ~^[45] 1;
+    default 0;
+}
+
 server {
     listen 8080;
     server_name _;
 
     root /usr/share/nginx/html;
     index index.html;
+
+    access_log /var/log/nginx/access.log combined if=$terminal_access_log;
 
     gzip on;
     gzip_types text/css application/javascript application/json image/svg+xml;

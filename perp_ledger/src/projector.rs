@@ -2,10 +2,8 @@
 
 use std::fmt;
 use std::time::Duration;
+use std::time::Instant;
 
-use matchengine_raft::order_book::OrderType;
-use matchengine_raft::order_book::TimeInForce;
-use matchengine_raft::order_book::VolumeUnit;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_postgres::Client;
@@ -14,22 +12,24 @@ use tokio_postgres::Transaction;
 
 use crate::client::ClientError;
 use crate::client::PerpLedgerClient;
-use crate::projection::ProjectedFill;
-use crate::projection::ProjectedOrder;
-use crate::projection::ProjectionDelta;
 use crate::projection::ProjectionEntry;
 use crate::projection::ProjectionFeedPage;
-use crate::projection::ProjectionSnapshot;
-use crate::projection::fixed_decimal;
-use crate::projection::id_decimal;
-use crate::projection::order_side_code;
-use crate::types::BridgeTransfer;
 
 /// Ordered SQL migrations embedded in the binary.
-pub const MIGRATIONS: &[(&str, &str)] = &[(
-    "perp_0001_history",
-    include_str!("../migrations/perp_0001_history.sql"),
-)];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "perp_0001_history",
+        include_str!("../migrations/perp_0001_history.sql"),
+    ),
+    (
+        "perp_0002_fill_order_sequence_index",
+        include_str!("../migrations/perp_0002_fill_order_sequence_index.sql"),
+    ),
+    (
+        "perp_0003_backfill_zero_timestamps",
+        include_str!("../migrations/perp_0003_backfill_zero_timestamps.sql"),
+    ),
+];
 
 /// Advisory-lock key serializing schema migrations across projector replicas.
 const MIGRATION_LOCK_KEY: i64 = 0x5052_504a_4850_524a;
@@ -97,6 +97,12 @@ pub struct ProjectorConfig {
     pub stream: String,
     pub batch_size: u32,
     pub poll_ms: u64,
+    /// Maximum buffered feed entries committed in one PostgreSQL transaction.
+    pub commit_max_entries: usize,
+    /// Approximate buffered payload bytes that force a commit.
+    pub commit_max_bytes: usize,
+    /// Maximum age of the oldest buffered entry before one commit.
+    pub commit_max_age_ms: u64,
 }
 
 impl Default for ProjectorConfig {
@@ -105,6 +111,9 @@ impl Default for ProjectorConfig {
             stream: "perp-ledger".to_string(),
             batch_size: 512,
             poll_ms: 200,
+            commit_max_entries: 1024,
+            commit_max_bytes: 4 * 1024 * 1024,
+            commit_max_age_ms: 1000,
         }
     }
 }
@@ -252,7 +261,7 @@ pub async fn apply_page(
             let snapshot = page.snapshot.as_ref().ok_or_else(|| {
                 ProjectorError::Protocol("replace plan without snapshot".to_string())
             })?;
-            replace_stream(&transaction, stream, snapshot).await?;
+            crate::projector_batch::replace_stream(&transaction, stream, snapshot).await?;
             set_checkpoint(&transaction, stream, seq).await?;
             ProjectorProgress {
                 checkpoint: seq,
@@ -264,9 +273,7 @@ pub async fn apply_page(
             entries,
             checkpoint,
         } => {
-            for entry in &entries {
-                write_entry(&transaction, stream, entry).await?;
-            }
+            crate::projector_batch::write_entries(&transaction, stream, &entries).await?;
             set_checkpoint(&transaction, stream, checkpoint).await?;
             ProjectorProgress {
                 checkpoint,
@@ -297,369 +304,6 @@ async fn set_checkpoint(
     Ok(())
 }
 
-async fn write_entry(
-    transaction: &Transaction<'_>,
-    stream: &str,
-    entry: &ProjectionEntry,
-) -> Result<(), ProjectorError> {
-    let seq = seq_i64(entry.seq)?;
-    let entry_no = i32::try_from(entry.entry_no).map_err(|_| {
-        ProjectorError::Protocol(format!("entry_no {} exceeds integer", entry.entry_no))
-    })?;
-    let hash = entry.payload_hash();
-    let hash_slice = &hash[..];
-    let inserted = transaction
-        .execute(
-            "INSERT INTO perp_ledger_journal (stream, ledger_seq, entry_no, payload_hash)\n\
-             VALUES ($1, $2, $3, $4)\n\
-             ON CONFLICT (stream, ledger_seq, entry_no) DO NOTHING",
-            &[&stream, &seq, &entry_no, &hash_slice],
-        )
-        .await?;
-    if inserted == 0 {
-        let existing = transaction
-            .query_one(
-                "SELECT payload_hash FROM perp_ledger_journal\n\
-                 WHERE stream = $1 AND ledger_seq = $2 AND entry_no = $3",
-                &[&stream, &seq, &entry_no],
-            )
-            .await?;
-        let existing: Vec<u8> = existing.get(0);
-        if existing.as_slice() != hash_slice {
-            return Err(ProjectorError::Protocol(format!(
-                "perp ledger journal payload hash mismatch at {stream} seq {} entry {}",
-                entry.seq, entry.entry_no
-            )));
-        }
-    }
-    transaction
-        .execute(
-            "INSERT INTO perp_ledger_entries\n\
-             (stream, ledger_seq, entry_no, ok, command_payload, response_payload)\n\
-             VALUES ($1, $2, $3, $4, $5, $6)\n\
-             ON CONFLICT (stream, ledger_seq, entry_no) DO NOTHING",
-            &[
-                &stream,
-                &seq,
-                &entry_no,
-                &entry.ok,
-                &entry.command_payload,
-                &entry.response_payload,
-            ],
-        )
-        .await?;
-    apply_delta(transaction, stream, seq, &entry.delta).await
-}
-
-async fn replace_stream(
-    transaction: &Transaction<'_>,
-    stream: &str,
-    snapshot: &ProjectionSnapshot,
-) -> Result<(), ProjectorError> {
-    let seq = seq_i64(snapshot.seq)?;
-    let delta = snapshot.clone().into_replace_delta();
-    apply_delta(transaction, stream, seq, &delta).await
-}
-
-fn order_kind_code(live: OrderType) -> i16 {
-    match live {
-        OrderType::Limit => 0,
-        OrderType::Market => 1,
-    }
-}
-
-fn volume_unit_code(unit: VolumeUnit) -> i16 {
-    match unit {
-        VolumeUnit::Base => 0,
-        VolumeUnit::Quote => 1,
-    }
-}
-
-fn time_in_force_label(tif: TimeInForce) -> &'static str {
-    match tif {
-        TimeInForce::Gtc | TimeInForce::Day => "GTC",
-        TimeInForce::Ioc => "IOC",
-        TimeInForce::Fok => "FOK",
-        TimeInForce::Gtd(_) => "GTD",
-    }
-}
-
-async fn apply_delta(
-    transaction: &Transaction<'_>,
-    stream: &str,
-    seq: i64,
-    delta: &ProjectionDelta,
-) -> Result<(), ProjectorError> {
-    for chunk in delta.orders.chunks(32) {
-        futures::future::try_join_all(chunk.iter().map(|(order_id, projected)| {
-            upsert_order(transaction, stream, seq, *order_id, projected)
-        }))
-        .await?;
-    }
-    for chunk in delta.fills.chunks(32) {
-        futures::future::try_join_all(
-            chunk
-                .iter()
-                .map(|fill| upsert_fill(transaction, stream, seq, fill)),
-        )
-        .await?;
-    }
-    for chunk in delta.transfers.chunks(32) {
-        futures::future::try_join_all(
-            chunk
-                .iter()
-                .map(|(_, transfer)| upsert_transfer(transaction, stream, seq, transfer)),
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-async fn upsert_order(
-    transaction: &Transaction<'_>,
-    stream: &str,
-    seq: i64,
-    order_id: u128,
-    projected: &ProjectedOrder,
-) -> Result<(), ProjectorError> {
-    let order_id = id_decimal(order_id);
-    let intent = &projected.intent;
-    let user = intent.user.to_string();
-    let target = projected.target.to_string();
-    let instrument = intent.instrument.to_string();
-    let client_key = id_decimal(intent.client_key);
-    let side = order_side_code(intent.side);
-    let price = fixed_decimal(intent.price);
-    let volume = fixed_decimal(intent.volume);
-    let filled = fixed_decimal(intent.filled_volume);
-    let state = intent.state.as_str();
-    let engine_id = intent.engine_id.map(|id| id.to_string());
-    let engine_sequence = intent.engine_sequence.map(|id| id.to_string());
-    let client_order_id = projected.client_order_id.as_deref();
-    let engine_timestamp = i64::try_from(intent.engine_order.timestamp).map_err(|_| {
-        ProjectorError::Protocol(format!(
-            "engine timestamp {} exceeds bigint",
-            intent.engine_order.timestamp
-        ))
-    })?;
-    let order_kind = order_kind_code(intent.engine_order.live);
-    let post_only = intent.engine_order.post_only;
-    let time_in_force = time_in_force_label(intent.engine_order.tif);
-    let stop_price = fixed_decimal(intent.engine_order.stop_price);
-    let display_volume = fixed_decimal(intent.engine_order.display_volume);
-    let volume_unit = volume_unit_code(intent.engine_order.volume_unit);
-    let requested_volume = fixed_decimal(intent.engine_order.requested_volume);
-    let leverage = i32::try_from(intent.leverage).map_err(|_| {
-        ProjectorError::Protocol(format!("leverage {} exceeds integer", intent.leverage))
-    })?;
-    let created_seq = seq_i64(intent.created_seq)?;
-    let updated_seq = seq_i64(intent.updated_seq)?;
-    transaction
-        .execute(
-            "INSERT INTO perp_order_history\n\
-             (stream, order_id, user_id, target_id, instrument_id, client_key, side,\n\
-              price, volume, filled_volume, state, cancel_pending, pending_amend,\n\
-              engine_id, engine_sequence, client_order_id, engine_timestamp, order_kind,\n\
-              post_only, time_in_force, stop_price, display_volume, volume_unit,\n\
-              requested_volume, leverage, reduce_only, created_seq, updated_seq, last_seq)\n\
-             VALUES ($1, CAST($2::text AS numeric(39, 0)), CAST($3::text AS numeric(39, 0)),\n\
-                     CAST($4::text AS numeric(39, 0)), CAST($5::text AS numeric(39, 0)),\n\
-                     CAST($6::text AS numeric(39, 0)), $7,\n\
-                     CAST($8::text AS numeric(39, 18)), CAST($9::text AS numeric(39, 18)),\n\
-                     CAST($10::text AS numeric(39, 18)), $11, $12, $13,\n\
-                     CAST($14::text AS numeric(39, 0)), CAST($15::text AS numeric(39, 0)),\n\
-                     $16, $17, $18, $19, $20,\n\
-                     CAST($21::text AS numeric(39, 18)), CAST($22::text AS numeric(39, 18)),\n\
-                     $23, CAST($24::text AS numeric(39, 18)), $25, $26, $27, $28, $29)\n\
-             ON CONFLICT (stream, order_id) DO UPDATE\n\
-             SET user_id = EXCLUDED.user_id, target_id = EXCLUDED.target_id,\n\
-                 instrument_id = EXCLUDED.instrument_id, client_key = EXCLUDED.client_key,\n\
-                 side = EXCLUDED.side, price = EXCLUDED.price, volume = EXCLUDED.volume,\n\
-                 filled_volume = EXCLUDED.filled_volume, state = EXCLUDED.state,\n\
-                 cancel_pending = EXCLUDED.cancel_pending,\n\
-                 pending_amend = EXCLUDED.pending_amend, engine_id = EXCLUDED.engine_id,\n\
-                 engine_sequence = EXCLUDED.engine_sequence,\n\
-                 client_order_id = EXCLUDED.client_order_id,\n\
-                 engine_timestamp = EXCLUDED.engine_timestamp,\n\
-                 order_kind = EXCLUDED.order_kind, post_only = EXCLUDED.post_only,\n\
-                 time_in_force = EXCLUDED.time_in_force, stop_price = EXCLUDED.stop_price,\n\
-                 display_volume = EXCLUDED.display_volume, volume_unit = EXCLUDED.volume_unit,\n\
-                 requested_volume = EXCLUDED.requested_volume, leverage = EXCLUDED.leverage,\n\
-                 reduce_only = EXCLUDED.reduce_only, created_seq = EXCLUDED.created_seq,\n\
-                 updated_seq = EXCLUDED.updated_seq, last_seq = EXCLUDED.last_seq",
-            &[
-                &stream,
-                &order_id,
-                &user,
-                &target,
-                &instrument,
-                &client_key,
-                &side,
-                &price,
-                &volume,
-                &filled,
-                &state,
-                &intent.cancel_pending,
-                &intent.pending_amend.is_some(),
-                &engine_id,
-                &engine_sequence,
-                &client_order_id,
-                &engine_timestamp,
-                &order_kind,
-                &post_only,
-                &time_in_force,
-                &stop_price,
-                &display_volume,
-                &volume_unit,
-                &requested_volume,
-                &leverage,
-                &intent.reduce_only,
-                &created_seq,
-                &updated_seq,
-                &seq,
-            ],
-        )
-        .await?;
-    Ok(())
-}
-
-async fn upsert_fill(
-    transaction: &Transaction<'_>,
-    stream: &str,
-    seq: i64,
-    fill: &ProjectedFill,
-) -> Result<(), ProjectorError> {
-    let target = fill.target.to_string();
-    let engine_id = fill.engine_id.to_string();
-    let log_index = fill.log_index.to_string();
-    let ordinal = i32::try_from(fill.ordinal).map_err(|_| {
-        ProjectorError::Protocol(format!("fill ordinal {} exceeds integer", fill.ordinal))
-    })?;
-    let order_id = id_decimal(fill.order_id);
-    let order_sequence = fill.order_sequence.to_string();
-    let user = fill.user.to_string();
-    let instrument = fill.instrument.to_string();
-    let client_order_id = fill.client_order_id.as_deref();
-    let side = order_side_code(fill.side);
-    let is_maker = fill.is_maker;
-    let price = fixed_decimal(fill.price);
-    let volume = fixed_decimal(fill.volume);
-    let notional = fixed_decimal(fill.notional);
-    let fee = fixed_decimal(fill.fee);
-    let fee_asset = i64::from(fill.fee_asset);
-    let realized_pnl = fixed_decimal(fill.realized_pnl);
-    let time_ms = i64::try_from(fill.time_ms).map_err(|_| {
-        ProjectorError::Protocol(format!("fill time {} exceeds bigint", fill.time_ms))
-    })?;
-    let trade_id = fill.trade_id().to_string();
-    transaction
-        .execute(
-            "INSERT INTO perp_fills\n\
-             (stream, target_id, engine_id, log_index, ordinal, order_id, order_sequence,\n\
-              user_id, instrument_id, client_order_id, side, is_maker, price, volume,\n\
-              notional, fee, fee_asset, realized_pnl, time_ms, trade_id, last_seq)\n\
-             VALUES ($1, CAST($2::text AS numeric(39, 0)), CAST($3::text AS numeric(39, 0)),\n\
-                     CAST($4::text AS numeric(39, 0)), $5, CAST($6::text AS numeric(39, 0)),\n\
-                     CAST($7::text AS numeric(39, 0)), CAST($8::text AS numeric(39, 0)),\n\
-                     CAST($9::text AS numeric(39, 0)), $10, $11, $12,\n\
-                     CAST($13::text AS numeric(39, 18)), CAST($14::text AS numeric(39, 18)),\n\
-                     CAST($15::text AS numeric(39, 18)), CAST($16::text AS numeric(39, 18)),\n\
-                     $17, CAST($18::text AS numeric(39, 18)), $19,\n\
-                     CAST($20::text AS numeric(39, 0)), $21)\n\
-             ON CONFLICT (stream, target_id, engine_id, log_index, ordinal, order_id)\n\
-             DO UPDATE SET order_sequence = EXCLUDED.order_sequence,\n\
-                           instrument_id = EXCLUDED.instrument_id,\n\
-                           client_order_id = EXCLUDED.client_order_id,\n\
-                           is_maker = EXCLUDED.is_maker, fee = EXCLUDED.fee,\n\
-                           fee_asset = EXCLUDED.fee_asset, realized_pnl = EXCLUDED.realized_pnl,\n\
-                           time_ms = EXCLUDED.time_ms, trade_id = EXCLUDED.trade_id,\n\
-                           last_seq = EXCLUDED.last_seq",
-            &[
-                &stream,
-                &target,
-                &engine_id,
-                &log_index,
-                &ordinal,
-                &order_id,
-                &order_sequence,
-                &user,
-                &instrument,
-                &client_order_id,
-                &side,
-                &is_maker,
-                &price,
-                &volume,
-                &notional,
-                &fee,
-                &fee_asset,
-                &realized_pnl,
-                &time_ms,
-                &trade_id,
-                &seq,
-            ],
-        )
-        .await?;
-    Ok(())
-}
-
-async fn upsert_transfer(
-    transaction: &Transaction<'_>,
-    stream: &str,
-    seq: i64,
-    transfer: &BridgeTransfer,
-) -> Result<(), ProjectorError> {
-    let transfer_id = id_decimal(transfer.transfer_id);
-    let user = transfer.user.to_string();
-    let asset = i64::from(transfer.asset);
-    let amount = fixed_decimal(transfer.amount);
-    let direction = transfer.direction.as_str();
-    let state = transfer.state.as_str();
-    let reason = transfer.reason.as_str();
-    let created_ms = i64::try_from(transfer.created_ms).map_err(|_| {
-        ProjectorError::Protocol(format!(
-            "transfer created_ms {} exceeds bigint",
-            transfer.created_ms
-        ))
-    })?;
-    let updated_ms = i64::try_from(transfer.updated_ms).map_err(|_| {
-        ProjectorError::Protocol(format!(
-            "transfer updated_ms {} exceeds bigint",
-            transfer.updated_ms
-        ))
-    })?;
-    let updated_seq = seq_i64(transfer.updated_seq)?;
-    transaction
-        .execute(
-            "INSERT INTO perp_transfers\n\
-             (stream, transfer_id, user_id, asset_id, amount, direction, state, reason,\n\
-              created_ms, updated_ms, updated_seq, last_seq)\n\
-             VALUES ($1, CAST($2::text AS numeric(39, 0)), CAST($3::text AS numeric(39, 0)),\n\
-                     $4, CAST($5::text AS numeric(39, 18)), $6, $7, $8, $9, $10, $11, $12)\n\
-             ON CONFLICT (stream, transfer_id) DO UPDATE\n\
-             SET user_id = EXCLUDED.user_id, asset_id = EXCLUDED.asset_id,\n\
-                 amount = EXCLUDED.amount, direction = EXCLUDED.direction,\n\
-                 state = EXCLUDED.state, reason = EXCLUDED.reason,\n\
-                 created_ms = EXCLUDED.created_ms, updated_ms = EXCLUDED.updated_ms,\n\
-                 updated_seq = EXCLUDED.updated_seq, last_seq = EXCLUDED.last_seq",
-            &[
-                &stream,
-                &transfer_id,
-                &user,
-                &asset,
-                &amount,
-                &direction,
-                &state,
-                &reason,
-                &created_ms,
-                &updated_ms,
-                &updated_seq,
-                &seq,
-            ],
-        )
-        .await?;
-    Ok(())
-}
-
 async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, wait: Duration) {
     if *shutdown.borrow() {
         return;
@@ -670,16 +314,121 @@ async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, wait: Duration) 
     }
 }
 
+const ENTRY_BASE_BYTES: usize = 128;
+const ENTRY_ROW_BYTES: usize = 256;
+
+fn projection_entry_bytes(entry: &ProjectionEntry) -> usize {
+    entry.command_payload.len()
+        + entry.response_payload.len()
+        + ENTRY_BASE_BYTES
+        + (entry.delta.orders.len() + entry.delta.fills.len() + entry.delta.transfers.len())
+            * ENTRY_ROW_BYTES
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BatchLimits {
+    max_entries: usize,
+    max_bytes: usize,
+    max_age: Duration,
+}
+
+#[derive(Debug, Default)]
+struct BatchAccumulator {
+    entries: Vec<ProjectionEntry>,
+    bytes: usize,
+    started_at: Option<Instant>,
+}
+
+impl BatchAccumulator {
+    fn push(&mut self, mut entries: Vec<ProjectionEntry>, now: Instant) {
+        if self.entries.is_empty() && !entries.is_empty() {
+            self.started_at = Some(now);
+        }
+        self.bytes += entries.iter().map(projection_entry_bytes).sum::<usize>();
+        self.entries.append(&mut entries);
+    }
+
+    fn should_flush(&self, limits: &BatchLimits, now: Instant) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.entries.len() >= limits.max_entries
+            || self.bytes >= limits.max_bytes
+            || limits.max_age.is_zero()
+            || self
+                .started_at
+                .is_some_and(|start| now.saturating_duration_since(start) >= limits.max_age)
+    }
+
+    fn wait_duration(&self, limits: &BatchLimits, poll: Duration, now: Instant) -> Duration {
+        if self.entries.is_empty() {
+            return poll;
+        }
+        let elapsed = self
+            .started_at
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        limits.max_age.saturating_sub(elapsed).min(poll)
+    }
+
+    fn take(&mut self) -> Vec<ProjectionEntry> {
+        let entries = std::mem::take(&mut self.entries);
+        self.bytes = 0;
+        self.started_at = None;
+        entries
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.started_at = None;
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+async fn flush_accumulated(
+    client: &mut Client,
+    stream: &str,
+    committed_checkpoint: u64,
+    accumulator: &mut BatchAccumulator,
+) -> Result<ProjectorProgress, ProjectorError> {
+    let entries = accumulator.take();
+    let head_seq = entries
+        .last()
+        .map_or(committed_checkpoint, |entry| entry.seq);
+    let page = ProjectionFeedPage {
+        after_seq: committed_checkpoint,
+        head_seq,
+        floor_seq: 0,
+        entries,
+        snapshot: None,
+    };
+    apply_page(client, stream, &page).await
+}
+
 pub async fn run(
     ledger: PerpLedgerClient,
     database_url: String,
     config: ProjectorConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), ProjectorError> {
-    let batch_size = config.batch_size.clamp(1, 4096);
+    let page_size = config.batch_size.clamp(1, 4096);
     let poll = Duration::from_millis(config.poll_ms.max(1));
+    let limits = BatchLimits {
+        max_entries: config.commit_max_entries.max(1),
+        max_bytes: config.commit_max_bytes.max(1),
+        max_age: Duration::from_millis(config.commit_max_age_ms),
+    };
     let mut client: Option<Client> = None;
     let mut current_checkpoint = 0u64;
+    let mut fetch_checkpoint = 0u64;
+    let mut accumulator = BatchAccumulator::default();
     loop {
         if *shutdown.borrow() {
             return Ok(());
@@ -695,6 +444,8 @@ pub async fn run(
                     match checkpoint(&connected, &config.stream).await {
                         Ok(value) => {
                             current_checkpoint = value.unwrap_or(0);
+                            fetch_checkpoint = current_checkpoint;
+                            accumulator.clear();
                             client = Some(connected);
                             tracing::info!(
                                 stream = %config.stream,
@@ -716,7 +467,55 @@ pub async fn run(
                 }
             }
         }
-        let page = match ledger.projection_feed(current_checkpoint, batch_size).await {
+
+        if accumulator.should_flush(&limits, Instant::now()) {
+            let entries = accumulator.len();
+            let bytes = accumulator.bytes;
+            let age_ms = accumulator
+                .started_at
+                .map_or(0, |started| started.elapsed().as_millis());
+            let Some(active) = client.as_mut() else {
+                continue;
+            };
+            match flush_accumulated(active, &config.stream, current_checkpoint, &mut accumulator)
+                .await
+            {
+                Ok(progress) => {
+                    current_checkpoint = progress.checkpoint;
+                    fetch_checkpoint = current_checkpoint;
+                    if progress.did_work() {
+                        tracing::debug!(
+                            stream = %config.stream,
+                            checkpoint = progress.checkpoint,
+                            entries = progress.applied_entries,
+                            batch_entries = entries,
+                            batch_bytes = bytes,
+                            batch_age_ms = age_ms,
+                            "perp projection batch applied"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        stream = %config.stream,
+                        "perp projection batch failed; retrying"
+                    );
+                    accumulator.clear();
+                    fetch_checkpoint = current_checkpoint;
+                    if matches!(
+                        &error,
+                        ProjectorError::Postgres(pg) if pg.as_db_error().is_none()
+                    ) {
+                        client = None;
+                    }
+                    wait_or_shutdown(&mut shutdown, poll).await;
+                }
+            }
+            continue;
+        }
+
+        let page = match ledger.projection_feed(fetch_checkpoint, page_size).await {
             Ok(page) => page,
             Err(error) => {
                 tracing::warn!(%error, "perp projection feed failed; retrying");
@@ -724,39 +523,120 @@ pub async fn run(
                 continue;
             }
         };
-        let Some(active) = client.as_mut() else {
-            continue;
-        };
-        match apply_page(active, &config.stream, &page).await {
-            Ok(progress) => {
-                let changed = progress.checkpoint != current_checkpoint || progress.did_work();
-                current_checkpoint = progress.checkpoint;
-                if progress.did_work() {
-                    if progress.replaced {
+
+        if page.snapshot.is_some() {
+            if !accumulator.is_empty() {
+                let entries = accumulator.len();
+                let bytes = accumulator.bytes;
+                let age_ms = accumulator
+                    .started_at
+                    .map_or(0, |started| started.elapsed().as_millis());
+                let Some(active) = client.as_mut() else {
+                    continue;
+                };
+                match flush_accumulated(
+                    active,
+                    &config.stream,
+                    current_checkpoint,
+                    &mut accumulator,
+                )
+                .await
+                {
+                    Ok(progress) => {
+                        current_checkpoint = progress.checkpoint;
+                        fetch_checkpoint = current_checkpoint;
+                        if progress.did_work() {
+                            tracing::debug!(
+                                stream = %config.stream,
+                                checkpoint = progress.checkpoint,
+                                entries = progress.applied_entries,
+                                batch_entries = entries,
+                                batch_bytes = bytes,
+                                batch_age_ms = age_ms,
+                                "perp projection batch applied before snapshot"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            stream = %config.stream,
+                            "perp projection batch before snapshot failed; retrying"
+                        );
+                        accumulator.clear();
+                        fetch_checkpoint = current_checkpoint;
+                        if matches!(
+                            &error,
+                            ProjectorError::Postgres(pg) if pg.as_db_error().is_none()
+                        ) {
+                            client = None;
+                        }
+                        wait_or_shutdown(&mut shutdown, poll).await;
+                    }
+                }
+                continue;
+            }
+            let Some(active) = client.as_mut() else {
+                continue;
+            };
+            match apply_page(active, &config.stream, &page).await {
+                Ok(progress) => {
+                    current_checkpoint = progress.checkpoint;
+                    fetch_checkpoint = current_checkpoint;
+                    if progress.did_work() {
                         tracing::info!(
                             stream = %config.stream,
                             checkpoint = progress.checkpoint,
                             entries = progress.applied_entries,
                             "perp projection snapshot replaced"
                         );
-                    } else {
-                        tracing::debug!(
-                            stream = %config.stream,
-                            checkpoint = progress.checkpoint,
-                            entries = progress.applied_entries,
-                            "perp projection batch applied"
-                        );
                     }
                 }
-                if !changed || !progress.did_work() {
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        stream = %config.stream,
+                        "perp projection snapshot failed; retrying"
+                    );
+                    accumulator.clear();
+                    fetch_checkpoint = current_checkpoint;
+                    if matches!(
+                        &error,
+                        ProjectorError::Postgres(pg) if pg.as_db_error().is_none()
+                    ) {
+                        client = None;
+                    }
                     wait_or_shutdown(&mut shutdown, poll).await;
                 }
             }
-            Err(error) => {
-                tracing::warn!(%error, "perp projection batch failed; retrying from checkpoint");
-                client = None;
-                wait_or_shutdown(&mut shutdown, poll).await;
+            continue;
+        }
+
+        if page.entries.is_empty() {
+            let wait = accumulator.wait_duration(&limits, poll, Instant::now());
+            if !wait.is_zero() {
+                wait_or_shutdown(&mut shutdown, wait).await;
             }
+            continue;
+        }
+
+        let page_len = page.entries.len();
+        let last_seq = page
+            .entries
+            .last()
+            .map_or(fetch_checkpoint, |entry| entry.seq);
+        let now = Instant::now();
+        accumulator.push(page.entries, now);
+        fetch_checkpoint = last_seq;
+        if accumulator.should_flush(&limits, now) {
+            continue;
+        }
+        if page_len == page_size as usize {
+            continue;
+        }
+        let wait = accumulator.wait_duration(&limits, poll, now);
+        if !wait.is_zero() {
+            wait_or_shutdown(&mut shutdown, wait).await;
         }
     }
 }
@@ -775,6 +655,7 @@ pub fn spawn(
 mod tests {
     use super::*;
     use crate::projection::ProjectionDelta;
+    use crate::projection::ProjectionSnapshot;
 
     fn entry(seq: u64) -> ProjectionEntry {
         ProjectionEntry {
@@ -806,7 +687,7 @@ mod tests {
 
     #[test]
     fn migrations_include_history_schema() {
-        assert_eq!(MIGRATIONS.len(), 1);
+        assert_eq!(MIGRATIONS.len(), 3);
         assert!(
             MIGRATIONS[0]
                 .1
@@ -827,6 +708,12 @@ mod tests {
                 .1
                 .contains("CREATE TABLE IF NOT EXISTS perp_projector_checkpoint")
         );
+        assert_eq!(MIGRATIONS[1].0, "perp_0002_fill_order_sequence_index");
+        assert!(MIGRATIONS[1].1.contains("perp_fills_user_order_idx"));
+        assert_eq!(MIGRATIONS[2].0, "perp_0003_backfill_zero_timestamps");
+        assert!(MIGRATIONS[2].1.contains("perp_fills"));
+        assert!(MIGRATIONS[2].1.contains("perp_order_history"));
+        assert!(MIGRATIONS[2].1.contains("committed_at"));
     }
 
     #[test]
@@ -905,6 +792,40 @@ mod tests {
         assert_eq!(seq_i64(4).unwrap(), 4);
         assert!(seq_i64(u64::MAX).is_err());
     }
+
+    #[test]
+    fn batch_accumulator_flushes_on_entries_age_and_take() {
+        let now = Instant::now();
+        let first = entry(1);
+        let one_bytes = projection_entry_bytes(&first);
+        let limits = BatchLimits {
+            max_entries: 2,
+            max_bytes: usize::MAX,
+            max_age: Duration::from_millis(100),
+        };
+        let mut accumulator = BatchAccumulator::default();
+        accumulator.push(vec![first], now);
+        assert!(!accumulator.should_flush(&limits, now));
+        assert_eq!(
+            accumulator.wait_duration(&limits, Duration::from_millis(200), now),
+            Duration::from_millis(100)
+        );
+        assert!(accumulator.should_flush(&limits, now + Duration::from_millis(100)));
+        accumulator.push(vec![entry(2)], now);
+        assert!(accumulator.should_flush(&limits, now));
+        assert_eq!(accumulator.take().len(), 2);
+        assert!(accumulator.is_empty());
+        assert_eq!(accumulator.bytes, 0);
+
+        let byte_limits = BatchLimits {
+            max_entries: 100,
+            max_bytes: one_bytes,
+            max_age: Duration::from_secs(1),
+        };
+        accumulator.push(vec![entry(3)], now);
+        assert!(accumulator.should_flush(&byte_limits, now));
+    }
+
     #[tokio::test]
     async fn spawned_projector_exits_immediately_when_shutdown_is_set() {
         let ledger = PerpLedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
@@ -920,6 +841,9 @@ mod tests {
         assert_eq!(config.stream, "perp-ledger");
         assert_eq!(config.batch_size, 512);
         assert_eq!(config.poll_ms, 200);
+        assert_eq!(config.commit_max_entries, 1024);
+        assert_eq!(config.commit_max_bytes, 4 * 1024 * 1024);
+        assert_eq!(config.commit_max_age_ms, 1000);
         assert!(
             ProjectorProgress {
                 checkpoint: 1,

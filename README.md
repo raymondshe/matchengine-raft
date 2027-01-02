@@ -694,6 +694,28 @@ the BFF serves `/api/v3/allOrders`, `/api/v3/myTrades`, `/fapi/v1/allOrders`, `/
 and `/fapi/v1/income` from keyset-paginated SQL history; otherwise those routes use the retained
 in-memory windows.
 
+**PostgreSQL history and 2027-01-02 operations status.** Both projectors commit bounded batches
+(`--commit-max-entries` 1024, 4 MiB bytes, 1000 ms age) through collapsed per-table lanes and
+indexed history reads (`spot_fills_user_order_idx` / `perp_fills_user_order_idx`, a
+`target_id`-scoped spot filled-notional join and a numeric income cursor). Deterministic grid
+child orders can record timestamp 0; the projectors backfill existing order/fill history from
+journal commit times and use projection time for new zero timestamps, so terminal history always
+has valid times. The terminal's ten-column History tables size to readable content inside a
+horizontal scroll wrapper; History stays request-based (it loads on open/filter change or an
+explicit **Refresh**, never background polling). The spot trade simulator sends alternating
+marketable IOC orders at the live best quote and the lab's spot market maker quotes inside the
+competing grid spread, so user 1 receives continuous spot maker fills that
+`/api/v3/myTrades?symbol=gbpusd&userId=1` returns newest-first. Routine `delivery-mark`
+checkpoint/publish logging is DEBUG with lifecycle/failure recovery at INFO/WARN;
+`perp-dispatcher` serves `/health`/`/ready`/`/metrics` with rejection-reason counters, logging
+expected crossing rejects at INFO and unexpected rejects at WARN; and `liquidity-rs` makers use
+bounded long-polls and lightweight status reconciliation, roughly halving BFF admitted requests and
+eliminating unknown-order amend 400s. The OrbStack quickstart lab runs scheduled signed backups
+for all 11 targets (manager health `backup ok 11/11 fresh`), while the dedicated history service
+exposes audited fail-closed `POST /history/repair` (exact gaps, non-empty input,
+`confirm`/`complete`, Lease/fence and `bar_imports`/`bar_revisions` audit); four 2026-12-22
+input-loss symbols remain open (`/ready` 503) until authoritative input exists.
+
 <a name="quick-start"></a>
 ## 🚀 Quick start
 

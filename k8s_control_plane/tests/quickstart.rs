@@ -386,6 +386,13 @@ fn quickstart_postgres_and_projectors_cover_spot_and_perp_shards() {
             args.windows(2).any(|pair| pair == ["--stream", stream]),
             "{args:?}"
         );
+        for pair in [
+            ["--commit-max-entries", "1024"],
+            ["--commit-max-bytes", "4194304"],
+            ["--commit-max-age-ms", "1000"],
+        ] {
+            assert!(args.windows(2).any(|window| window == pair), "{args:?}");
+        }
     }
     let catalog = catalog();
     for name in ["quick-spot-ledger", "quick-spot-ledger-1"] {
@@ -1295,6 +1302,7 @@ fn supervisor_spot_feed_uses_deployment_slot() {
         &market_data,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         1_797_038_691_000,
     );
     let spot = updates
@@ -2080,6 +2088,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &market_data,
         &option_ledger,
         &BTreeMap::new(),
+        &BTreeMap::new(),
         now_ms,
     );
     let contracts: BTreeMap<String, _> = updates
@@ -2328,6 +2337,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &option_ledger,
+        &BTreeMap::new(),
         &existing,
         now_ms + 1_000,
     );
@@ -2348,6 +2358,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &option_ledger,
+        &BTreeMap::new(),
         &existing,
         now_ms + 500,
     );
@@ -2371,6 +2382,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &option_ledger,
+        &BTreeMap::new(),
         &existing,
         now_ms + 750,
     );
@@ -2396,6 +2408,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &moved,
+        &BTreeMap::new(),
         &existing,
         now_ms + 2_000,
     );
@@ -2565,6 +2578,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &settled_ledger,
+        &BTreeMap::new(),
         &existing,
         now_ms + 3_000,
     );
@@ -2600,6 +2614,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &conflicting,
+        &BTreeMap::new(),
         &settled_existing,
         now_ms + 4_000,
     );
@@ -2631,6 +2646,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &delisted_ledger,
+        &BTreeMap::new(),
         &settled_existing,
         now_ms + 5_000,
     )
@@ -2663,6 +2679,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         &observations,
         &market_data,
         &delisted_ledger,
+        &BTreeMap::new(),
         &delisted_existing,
         now_ms + 6_000,
     );

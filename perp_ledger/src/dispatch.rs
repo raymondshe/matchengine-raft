@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -35,6 +37,8 @@ use tracing::warn;
 
 use crate::client::ClientError;
 use crate::client::PerpLedgerClient;
+use crate::dispatch_status::DispatchSnapshot;
+use crate::dispatch_status::SharedDispatchSnapshot;
 use crate::types::InstrumentId;
 use crate::types::OrderIntent;
 use crate::types::OrderState;
@@ -80,12 +84,19 @@ impl From<ClientError> for DispatchError {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DispatchStats {
     pub scanned: u64,
     pub submitted: u64,
     pub cancelled: u64,
+    /// All engine-rejected intents (expected crossings plus unexpected).
     pub rejected: u64,
+    /// Rejections other than the known expected crossing reasons.
+    pub rejected_unexpected: u64,
+    /// Expected amend `AmendWouldCross` rejections (logged at INFO).
+    pub rejected_amend_would_cross: u64,
+    /// Expected post-only `PostOnlyWouldCross` rejections (logged at INFO).
+    pub rejected_post_only_would_cross: u64,
     pub amended: u64,
     pub failures: u64,
     pub batches: u64,
@@ -246,6 +257,7 @@ pub struct PerpDispatcher {
     /// Immutable instrument -> engine target mappings resolved on first use.
     instrument_targets: HashMap<InstrumentId, TargetId>,
     stats: DispatchStats,
+    status_snapshot: SharedDispatchSnapshot,
 }
 
 impl PerpDispatcher {
@@ -259,13 +271,14 @@ impl PerpDispatcher {
         for (target, config) in targets {
             clients.insert(target, TargetClient::new(config)?);
         }
+        let worker = default_worker_id();
         Ok(Self {
             ledger,
             targets: clients,
             page_limit: page_limit.clamp(1, 4096),
             idle,
             await_pending: Duration::from_millis(1_000),
-            worker: default_worker_id(),
+            worker,
             lease_ms: DEFAULT_LEASE_MS,
             cell: 0,
             claim_failures: FailureLog::new(WORKER_LOG_INTERVAL),
@@ -277,6 +290,11 @@ impl PerpDispatcher {
             ledger_failures: FailureLog::new(WORKER_LOG_INTERVAL),
             instrument_targets: HashMap::new(),
             stats: DispatchStats::default(),
+            status_snapshot: Arc::new(Mutex::new(DispatchSnapshot {
+                worker,
+                cell: 0,
+                stats: DispatchStats::default(),
+            })),
         })
     }
 
@@ -285,6 +303,7 @@ impl PerpDispatcher {
     pub fn with_lease(mut self, worker: u64, lease_ms: u64) -> Self {
         self.worker = worker.max(1);
         self.lease_ms = lease_ms.clamp(1_000, 300_000);
+        self.publish_status();
         self
     }
 
@@ -306,11 +325,29 @@ impl PerpDispatcher {
     /// Sets the replicated owner cell this dispatcher records on every bind.
     pub fn with_cell(mut self, cell: u32) -> Self {
         self.cell = cell;
+        self.publish_status();
         self
     }
 
     pub fn stats(&self) -> DispatchStats {
         self.stats
+    }
+
+    /// Shared point-in-time snapshot served by `--status-addr`.
+    pub fn status_snapshot(&self) -> SharedDispatchSnapshot {
+        Arc::clone(&self.status_snapshot)
+    }
+
+    fn publish_status(&self) {
+        let mut snapshot = self
+            .status_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *snapshot = DispatchSnapshot {
+            worker: self.worker,
+            cell: self.cell,
+            stats: self.stats,
+        };
     }
 
     pub async fn run_until(&mut self, shutdown: impl Future<Output = ()>) {
@@ -321,9 +358,15 @@ impl PerpDispatcher {
                 _ = self.tick() => {}
             }
         }
+        self.publish_status();
     }
 
     pub async fn tick(&mut self) {
+        self.tick_once().await;
+        self.publish_status();
+    }
+
+    async fn tick_once(&mut self) {
         let target_filter: Vec<TargetId> = self.targets.keys().copied().collect();
         let records = match self.claimable_page(&target_filter).await {
             Ok(records) => records,
@@ -703,6 +746,9 @@ impl PerpDispatcher {
                 let applied = apply_response(item, &response, engine_id, self.cell, &mut commands);
                 self.stats.submitted += applied.submitted;
                 self.stats.rejected += applied.rejected;
+                self.stats.rejected_unexpected += applied.rejected_unexpected;
+                self.stats.rejected_amend_would_cross += applied.rejected_amend_would_cross;
+                self.stats.rejected_post_only_would_cross += applied.rejected_post_only_would_cross;
                 self.stats.cancelled += applied.cancelled;
                 self.stats.amended += applied.amended;
             }
@@ -715,6 +761,9 @@ impl PerpDispatcher {
             let applied = apply_response(item, &response, engine_id, self.cell, &mut commands);
             self.stats.submitted += applied.submitted;
             self.stats.rejected += applied.rejected;
+            self.stats.rejected_unexpected += applied.rejected_unexpected;
+            self.stats.rejected_amend_would_cross += applied.rejected_amend_would_cross;
+            self.stats.rejected_post_only_would_cross += applied.rejected_post_only_would_cross;
             self.stats.cancelled += applied.cancelled;
             self.stats.amended += applied.amended;
         }
@@ -804,6 +853,9 @@ impl PerpDispatcher {
 struct Applied {
     submitted: u64,
     rejected: u64,
+    rejected_unexpected: u64,
+    rejected_amend_would_cross: u64,
+    rejected_post_only_would_cross: u64,
     cancelled: u64,
     amended: u64,
 }
@@ -819,7 +871,8 @@ fn apply_response(
     match item.record.kind {
         OutboxKind::Submit => {
             if response.error.is_some() || place_rejected(response) {
-                log_engine_rejection(&item.intent, response);
+                let reason = log_engine_rejection(&item.intent, response);
+                count_rejection(&mut applied, reason);
                 commands.push(crate::types::PerpCommand::RejectPerpOrder {
                     order_id: item.intent.id,
                 });
@@ -848,6 +901,7 @@ fn apply_response(
                 }
                 applied.submitted = 1;
             } else {
+                count_rejection(&mut applied, None);
                 commands.push(crate::types::PerpCommand::RejectPerpOrder {
                     order_id: item.intent.id,
                 });
@@ -870,7 +924,8 @@ fn apply_response(
         }
         OutboxKind::Amend => {
             if response.error.is_some() || has_rejected(response) {
-                log_engine_rejection(&item.intent, response);
+                let reason = log_engine_rejection(&item.intent, response);
+                count_rejection(&mut applied, reason);
                 commands.push(crate::types::PerpCommand::RejectAmend {
                     order_id: item.intent.id,
                 });
@@ -983,22 +1038,57 @@ fn has_rejected(response: &MatchEngineResponse) -> bool {
         .any(|event| event.kind == MatchEventKind::Rejected)
 }
 
+fn is_expected_crossing_rejection(reason: Option<RejectReason>) -> bool {
+    matches!(
+        reason,
+        Some(RejectReason::AmendWouldCross | RejectReason::PostOnlyWouldCross)
+    )
+}
+
 /// Surface the engine's rejection reason in the dispatcher log. The ledger
 /// intent only records the terminal state, so the reason would otherwise be
-/// lost to operators.
-fn log_engine_rejection(intent: &OrderIntent, response: &MatchEngineResponse) {
+/// lost to operators. Known crossing rejections from the liquidity maker are
+/// expected churn: they stay visible at INFO and get dedicated counters, while
+/// every other engine rejection remains WARN.
+fn log_engine_rejection(
+    intent: &OrderIntent,
+    response: &MatchEngineResponse,
+) -> Option<RejectReason> {
     let event = response
         .events
         .iter()
         .find(|event| event.kind == MatchEventKind::Rejected);
-    warn!(
-        order_id = %intent.id,
-        reason = ?event.and_then(|event| event.reason),
-        error = response.error.as_deref(),
-        price = %event.map_or(intent.engine_order.price, |event| event.price),
-        volume = %event.map_or(intent.engine_order.volume, |event| event.volume),
-        "perp engine rejected the order"
-    );
+    let reason = event.and_then(|event| event.reason);
+    let price = event.map_or(intent.engine_order.price, |event| event.price);
+    let volume = event.map_or(intent.engine_order.volume, |event| event.volume);
+    if is_expected_crossing_rejection(reason) {
+        info!(
+            order_id = %intent.id,
+            reason = ?reason,
+            error = response.error.as_deref(),
+            price = %price,
+            volume = %volume,
+            "perp engine rejected an expected crossing order"
+        );
+    } else {
+        warn!(
+            order_id = %intent.id,
+            reason = ?reason,
+            error = response.error.as_deref(),
+            price = %price,
+            volume = %volume,
+            "perp engine rejected the order"
+        );
+    }
+    reason
+}
+
+fn count_rejection(applied: &mut Applied, reason: Option<RejectReason>) {
+    match reason {
+        Some(RejectReason::AmendWouldCross) => applied.rejected_amend_would_cross += 1,
+        Some(RejectReason::PostOnlyWouldCross) => applied.rejected_post_only_would_cross += 1,
+        _ => applied.rejected_unexpected += 1,
+    }
 }
 
 /// A cancel whose engine order no longer exists is already effectively
@@ -1060,6 +1150,167 @@ mod tests {
         order.sequence = 7;
         let event = MatchEvent::for_rejected(1, 0, &order, reason);
         MatchEngineResponse::applied(7, &[event])
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl CaptureWriter {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs(run: impl FnOnce()) -> String {
+        let writer = CaptureWriter::default();
+        let sink = writer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        writer.contents()
+    }
+
+    fn capture_logs_result<T>(run: impl FnOnce() -> T) -> T {
+        let writer = CaptureWriter::default();
+        let sink = writer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run)
+    }
+
+    fn test_intent() -> OrderIntent {
+        OrderIntent {
+            id: 11,
+            client_key: 1,
+            user: 7,
+            instrument: 1,
+            side: crate::types::OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(2),
+            filled_volume: Fixed::ZERO,
+            reduce_only: false,
+            leverage: 10,
+            hold_id: 1,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(20),
+            state: OrderState::Open,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: Some(1),
+            engine_sequence: Some(5),
+            cell: 0,
+            decision_id: None,
+            engine_order: Order::new(
+                OrderSide::Buy,
+                Fixed::from_units(100),
+                Fixed::from_units(2),
+                0,
+            ),
+            created_seq: 1,
+            updated_seq: 2,
+        }
+    }
+
+    fn test_prepared(kind: OutboxKind) -> Prepared {
+        Prepared {
+            record: OutboxRecord {
+                order_id: 11,
+                kind,
+                state: crate::types::OutboxState::Pending,
+                attempts: 0,
+                seq: 1,
+            },
+            intent: test_intent(),
+            target: 1,
+            request: MatchEngineRequest::Batch {
+                requests: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn expected_crossing_rejections_log_info_and_unexpected_log_warn() {
+        let intent = test_intent();
+        let expected = capture_logs(|| {
+            let reason = log_engine_rejection(&intent, &rejected(RejectReason::AmendWouldCross));
+            assert_eq!(reason, Some(RejectReason::AmendWouldCross));
+        });
+        assert!(expected.contains("INFO"), "{expected}");
+        assert!(
+            expected.contains("perp engine rejected an expected crossing order"),
+            "{expected}"
+        );
+        assert!(expected.contains("AmendWouldCross"), "{expected}");
+
+        let unexpected = capture_logs(|| {
+            let reason = log_engine_rejection(&intent, &rejected(RejectReason::InvalidOrder));
+            assert_eq!(reason, Some(RejectReason::InvalidOrder));
+        });
+        assert!(unexpected.contains("WARN"), "{unexpected}");
+        assert!(
+            unexpected.contains("perp engine rejected the order"),
+            "{unexpected}"
+        );
+        assert!(unexpected.contains("InvalidOrder"), "{unexpected}");
+    }
+
+    #[test]
+    fn apply_response_counts_expected_and_unexpected_rejections() {
+        for (reason, amend, post_only, unexpected) in [
+            (RejectReason::AmendWouldCross, 1, 0, 0),
+            (RejectReason::PostOnlyWouldCross, 0, 1, 0),
+            (RejectReason::InvalidOrder, 0, 0, 1),
+        ] {
+            let item = test_prepared(OutboxKind::Amend);
+            let mut commands = Vec::new();
+            let applied = capture_logs_result(|| {
+                apply_response(&item, &rejected(reason), 1, 0, &mut commands)
+            });
+            assert_eq!(applied.rejected, 1);
+            assert_eq!(applied.rejected_amend_would_cross, amend);
+            assert_eq!(applied.rejected_post_only_would_cross, post_only);
+            assert_eq!(applied.rejected_unexpected, unexpected);
+            assert_eq!(commands.len(), 1, "reason={reason:?}");
+        }
+    }
+
+    #[test]
+    fn status_snapshot_tracks_rejection_counts() {
+        let snapshot = DispatchSnapshot {
+            worker: 3,
+            cell: 1,
+            stats: DispatchStats {
+                rejected_amend_would_cross: 180,
+                rejected_post_only_would_cross: 115,
+                rejected_unexpected: 2,
+                rejected: 297,
+                ..DispatchStats::default()
+            },
+        };
+        let text = snapshot.prometheus_text();
+        assert!(text.contains("perp_dispatcher_rejected_amend_would_cross_total 180"));
+        assert!(text.contains("perp_dispatcher_rejected_post_only_would_cross_total 115"));
+        assert!(text.contains("perp_dispatcher_rejected_unexpected_total 2"));
+        assert!(text.contains("perp_dispatcher_rejected_total 297"));
     }
 
     #[test]

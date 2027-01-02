@@ -73,7 +73,6 @@ export function OrdersPanel({
   const [tab, setTab] = useState<Tab>("orders");
   const [amendEntry, setAmendEntry] = useState<DeskOrderEntry | null>(null);
   const state = desk.state;
-
   const orders = state?.orders.items ?? [];
   const stops = state?.stops.items ?? [];
   const positions = (desk.positions ?? []).filter((entry) => Number(entry.position.size) !== 0);

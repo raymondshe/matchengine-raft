@@ -228,6 +228,12 @@ spec:
             - "512"
             - --poll-ms
             - "200"
+            - --commit-max-entries
+            - "1024"
+            - --commit-max-bytes
+            - "4194304"
+            - --commit-max-age-ms
+            - "1000"
           env:
             - name: PROJECTOR_DATABASE_URL
               valueFrom:
@@ -301,6 +307,12 @@ spec:
             - "512"
             - --poll-ms
             - "200"
+            - --commit-max-entries
+            - "1024"
+            - --commit-max-bytes
+            - "4194304"
+            - --commit-max-age-ms
+            - "1000"
           env:
             - name: PROJECTOR_DATABASE_URL
               valueFrom:
@@ -377,6 +389,12 @@ spec:
             - "512"
             - --poll-ms
             - "200"
+            - --commit-max-entries
+            - "1024"
+            - --commit-max-bytes
+            - "4194304"
+            - --commit-max-age-ms
+            - "1000"
           env:
             - name: PROJECTOR_DATABASE_URL
               valueFrom:
@@ -450,6 +468,12 @@ spec:
             - "512"
             - --poll-ms
             - "200"
+            - --commit-max-entries
+            - "1024"
+            - --commit-max-bytes
+            - "4194304"
+            - --commit-max-age-ms
+            - "1000"
           env:
             - name: PROJECTOR_DATABASE_URL
               valueFrom:

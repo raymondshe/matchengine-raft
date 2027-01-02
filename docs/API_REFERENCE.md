@@ -676,7 +676,12 @@ margin/PnL. Contract
 lifecycle status (`listed`, `trading`, `close_only`, `expiry_halt`, `settling`, `settled`,
 `delisted`) gates new risk; reduce-only orders are allowed in `close_only` and post no initial
 margin (only the worst-case base-coin fee reserve is held); delivery ledger engine-order fee rates
-are zero and BFF quotes base-coin holds/fees from the replicated contract spec.
+are zero and BFF quotes base-coin holds/fees from the replicated contract spec. On
+`/delivery/v1/contracts`, the replicated lifecycle is authoritative for `status` and the effective
+`phase`: a terminal ledger status (for example `delisted`) is never hidden by stale target
+`trading` metadata, while an engine/operator admission phase that already blocks risk is retained.
+`tradingStatus` additionally applies the expiry and settlement time gates, so a contract that is
+past expiry cannot advertise new risk even if the ledger status has not advanced yet.
 
 | Method | Path | Notes |
 |---|---|---|

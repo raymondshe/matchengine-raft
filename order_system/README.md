@@ -276,7 +276,10 @@ browser UI.
   pool with client and `statement_timeout` deadlines, filter/time/order/cursor/limit predicates are
   pushed into PostgreSQL keyset pages, grid reads are narrowed to one strategy's deterministic
   child order-id range, and perp `realizedPnl` comes from the projected fill row instead of
-  replaying the account's lifetime fills.
+  replaying the account's lifetime fills. The projection read path includes the target-scoped
+  filled-notional join and a numeric `(time_ms, trade_id)` income cursor; the projectors backfill
+  and fall back zero timestamps from deterministic grid child orders so `time`/`updateTime` are
+  always valid.
 - `--order-wait-ms`: optional wait for the dispatcher to bind a mutation (default `0`). `0` returns
   as soon as the ledger intent is durable; a positive value waits up to that deadline for the
   engine sequence and `202`s on timeout. A placement can override it per request with the optional

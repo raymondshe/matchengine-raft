@@ -5,7 +5,8 @@ group commit implemented (2026-12-05, up to 8 entries per append); client
 `SubmitBatch` + BFF batch place/cancel implemented (2026-12-05); dispatcher page
 coalescing implemented (2026-12-05, `--batch-max`); applied-sequence watch
 (`AwaitPending`) + ingestor persistence option implemented (2026-12-05);
-ingestor batching remains design.**
+ingestor batching remains design; PostgreSQL projector page/table batching
+implemented (2027-01-02).**
 
 ## Context
 
@@ -186,6 +187,36 @@ engine submission lookup still recovers a retained write before quarantining.
 `tests/dispatch_e2e.rs` covers both sides: a pre-claimed stale record is
 quarantined after a definite lookup miss, and a never-claimed stale record still
 reaches the engine.
+
+## Implemented: PostgreSQL projector write batching (2027-01-02)
+
+The same two-level batching principle now applies to the spot and perp
+PostgreSQL projectors. Each projector owns one stream, so its L0 lane is a
+bounded accumulator of feed pages. The L1 lanes are the destination tables:
+repeated row keys collapse to the final value and ledger sequence before the
+writer runs.
+
+- The projector loop fetches pages ahead of the commit and accumulates them up
+  to `--commit-max-entries` (1024), approximate `--commit-max-bytes` (4 MiB) or
+  `--commit-max-age-ms` (1000). The ledger remains the durable queue: a crash
+  or reconnect drops only in-memory pages and the checkpoint stays behind, so
+  they are fetched again.
+- Feed pages were averaging only ~6-10 entries per checkpoint update in the lab
+  despite `--batch-size 512`. The age bound intentionally trades a little
+  projection freshness for a much larger transaction; order entry never reads
+  this database.
+- Journal, entry and fill rows use multi-row inserts. Mutable current-state and
+  history rows use one `jsonb_populate_recordset` upsert per table lane per
+  bounded 500-row chunk, with explicit deletes for tombstones. A batch still
+  commits the rows, journal and checkpoint in one transaction under the stream
+  advisory lock.
+- The spot and perp fill tables gain an order-sequence index for the
+  `myTrades?orderId=`/`userTrades?orderId=` path, which previously scanned the
+  user's complete fill history when filters selected one order.
+
+This is not an order-entry queue: backpressure is the bounded accumulator and
+the database transaction, and at-least-once refetch is safe because the
+checkpoint and journal payload hash make projection idempotent.
 
 ## Problem
 

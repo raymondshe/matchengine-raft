@@ -309,6 +309,28 @@ pub async fn append_gap(
         .map(|_| ())
 }
 
+/// Appends one durable import/repair audit row to `bar_imports`.
+pub async fn append_import(
+    store: &HistoryStore,
+    symbol: &str,
+    file_name: &str,
+    sha256: &str,
+    row_count: u64,
+    status: &str,
+) -> io::Result<()> {
+    let table = format!("bar_imports_{}", ident(symbol)?);
+    store
+        .sql(&format!(
+            "INSERT INTO {table} VALUES ({}, {}, {}, {row_count}, {})",
+            audit_ts_us(),
+            quote(file_name),
+            quote(sha256),
+            quote(status)
+        ))
+        .await
+        .map(|_| ())
+}
+
 /// Reduces the append-only gap table: newest notice per
 /// `(interval, start, end)` wins. `None` interval means every interval.
 pub async fn load_gaps(store: &HistoryStore, symbol: &str) -> io::Result<Vec<BarGap>> {

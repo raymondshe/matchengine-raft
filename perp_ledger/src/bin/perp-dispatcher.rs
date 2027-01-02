@@ -1,5 +1,6 @@
 //! Perp-ledger outbox dispatcher: the sole engine writer for perp intents.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -7,6 +8,7 @@ use clap::Parser;
 use matchengine_perp_ledger::client::PerpLedgerClient;
 use matchengine_perp_ledger::dispatch::EngineTarget;
 use matchengine_perp_ledger::dispatch::PerpDispatcher;
+use matchengine_perp_ledger::dispatch_status;
 
 #[derive(Parser, Debug)]
 #[command(about = "Dispatch pending perp-ledger intents to the match engine")]
@@ -36,6 +38,10 @@ struct Opt {
     /// Owner cell recorded on every bind (default 0, the one-cell mode).
     #[arg(long, default_value_t = 0)]
     cell: u32,
+    /// Optional HTTP status listener serving `/health`, `/ready` and `/metrics`
+    /// (including per-reason rejection counters).
+    #[arg(long)]
+    status_addr: Option<SocketAddr>,
 }
 
 fn parse_engine(value: &str) -> Result<(u64, EngineTarget), String> {
@@ -97,6 +103,14 @@ async fn main() -> anyhow::Result<()> {
     }
     dispatcher = dispatcher.with_cell(opt.cell);
     dispatcher = dispatcher.with_await_pending(Duration::from_millis(opt.await_pending_ms));
+    let status_server = match opt.status_addr {
+        Some(addr) => Some(
+            dispatch_status::spawn(addr, dispatcher.status_snapshot())
+                .await
+                .context("bind perp dispatcher status listener")?,
+        ),
+        None => None,
+    };
     println!(
         "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms await_pending={}ms worker={} lease={}ms cell={}",
         opt.ledger_addr,
@@ -113,14 +127,20 @@ async fn main() -> anyhow::Result<()> {
             matchengine_perp_ledger::shutdown_signal().await;
         })
         .await;
+    if let Some(server) = status_server {
+        server.shutdown().await;
+    }
     let stats = dispatcher.stats();
     println!(
-        "perp dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={} batches={} await_waits={} await_ready={} await_timeouts={} await_errors={}",
+        "perp dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} rejected_unexpected={} rejected_amend_would_cross={} rejected_post_only_would_cross={} failures={} batches={} await_waits={} await_ready={} await_timeouts={} await_errors={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
         stats.amended,
         stats.rejected,
+        stats.rejected_unexpected,
+        stats.rejected_amend_would_cross,
+        stats.rejected_post_only_would_cross,
         stats.failures,
         stats.batches,
         stats.await_waits,

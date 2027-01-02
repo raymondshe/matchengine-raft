@@ -21,6 +21,7 @@ pub mod lease;
 pub mod network;
 pub mod projection;
 pub mod projector;
+mod projector_batch;
 pub mod reconcile;
 pub mod state;
 pub mod status;

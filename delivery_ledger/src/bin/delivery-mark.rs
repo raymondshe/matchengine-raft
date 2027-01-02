@@ -45,6 +45,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::time::MissedTickBehavior;
+use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
@@ -102,6 +103,27 @@ struct Opt {
 struct AppState {
     store: Arc<RwLock<MarkStore>>,
     max_age_ms: u64,
+}
+
+/// Routine steady-state checkpoint progress. This runs on every checkpoint
+/// tick, so INFO stays reserved for startup, shutdown and recovery/failure
+/// transitions.
+fn log_checkpoint_written(epoch: u64, contracts: usize) {
+    debug!(epoch, contracts, "delivery mark checkpoint written");
+}
+
+/// Routine steady-state per-tick mark publication. Kept at DEBUG so the
+/// worker log shows lifecycle transitions, failures and recoveries instead of
+/// one line per contract per interval.
+fn log_mark_published(view: &MarkView) {
+    debug!(
+        contract = view.instrument,
+        epoch = view.epoch,
+        mark = %view.mark,
+        index = %view.index,
+        sources = ?view.sources,
+        "delivery mark published"
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,7 +364,7 @@ async fn main() -> anyhow::Result<()> {
                                     "delivery mark checkpoint recovered"
                                 );
                             }
-                            info!(epoch, contracts = count, "delivery mark checkpoint written");
+                            log_checkpoint_written(epoch, count);
                         }
                     },
                     Err(error) => {
@@ -486,14 +508,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             if view.healthy {
-                info!(
-                    contract = config.contract,
-                    epoch,
-                    mark = %view.mark,
-                    index = %view.index,
-                    sources = ?view.sources,
-                    "delivery mark published"
-                );
+                log_mark_published(&view);
             }
         }
     }
@@ -684,6 +699,68 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CaptureWriter {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_at(level: tracing::Level, run: impl FnOnce()) -> String {
+        let writer = CaptureWriter::default();
+        let sink = writer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        writer.contents()
+    }
+
+    #[test]
+    fn steady_state_checkpoint_and_publish_logs_are_debug_only() {
+        let configs = vec![contract_config(1, "BTC", "60000")];
+        let mut store = MarkStore::new(configs.clone(), 60_000, 1).unwrap();
+        let observations = vec![Observation::mock(&configs[0])];
+        let views = apply_observations(&mut store, &configs, 7, 1_000, false, &observations);
+
+        let debug_output = capture_at(tracing::Level::DEBUG, || {
+            log_checkpoint_written(7, 1);
+            log_mark_published(&views[0]);
+        });
+        assert!(
+            debug_output.contains("DEBUG")
+                && debug_output.contains("delivery mark checkpoint written"),
+            "{debug_output}"
+        );
+        assert!(
+            debug_output.contains("DEBUG") && debug_output.contains("delivery mark published"),
+            "{debug_output}"
+        );
+        assert!(debug_output.contains("contract=1"), "{debug_output}");
+
+        let info_output = capture_at(tracing::Level::INFO, || {
+            log_checkpoint_written(7, 1);
+            log_mark_published(&views[0]);
+        });
+        assert!(info_output.is_empty(), "{info_output}");
     }
 
     fn contract_config(contract: u32, base: &str, mock: &str) -> ContractMarkConfig {

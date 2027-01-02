@@ -12,6 +12,7 @@ pub mod decimal;
 pub mod lease;
 pub mod mark;
 pub mod query;
+pub mod repair;
 pub mod rest;
 pub mod runtime;
 pub mod spool;

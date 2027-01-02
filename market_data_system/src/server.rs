@@ -17,6 +17,7 @@ use actix_web::HttpServer;
 use actix_web::dev::ServerHandle;
 use actix_web::get;
 use actix_web::http::StatusCode;
+use actix_web::post;
 use actix_web::web;
 use actix_web::web::Data;
 use serde::Deserialize;
@@ -54,6 +55,9 @@ use crate::history::lease::LeaseHandle;
 use crate::history::query;
 use crate::history::query::BarsWindow;
 use crate::history::query::KlineWindow;
+use crate::history::repair;
+use crate::history::repair::RepairError;
+use crate::history::repair::RepairRequest;
 use crate::history::runtime;
 use crate::history::state;
 use crate::history::tdengine::HistoryStore;
@@ -101,6 +105,10 @@ pub struct AppState {
     /// Writer-local durability progress. Read-only deployments leave this empty
     /// and derive lag from the durable frontier versus the feed watermark.
     pub history_status: Option<HistoryStatus>,
+    /// Durable fence owned by this history writer, used by explicit repairs.
+    pub history_fence: u64,
+    /// Per-symbol Lease control for the writer instance.
+    pub history_lease: Option<LeaseHandle>,
     /// Static + discovered + retired symbols accepted by the history tier, so
     /// `/klines` and `/bars` resolve discovered symbols after they leave the
     /// live map.
@@ -707,9 +715,11 @@ pub async fn start_with_snapshot_requesters(
         .map(|runtime| crate::history::mark::start(runtime.store.clone(), stop_rx.clone()));
     let history_status = history.as_ref().map(|runtime| runtime.status.clone());
     let history_control = history.as_ref().map(|runtime| runtime.control.clone());
+    let history_fence = history.as_ref().map_or(0, |runtime| runtime.fence);
     let history_lease = history
         .as_ref()
         .and_then(|runtime| runtime.lease_handle.clone());
+    let history_lease_for_state = history_lease.clone();
     let history_symbols: Arc<RwLock<HashMap<String, SymbolSpec>>> = Arc::new(RwLock::new(
         config
             .symbols
@@ -961,6 +971,8 @@ pub async fn start_with_snapshot_requesters(
         history: history_store,
         history_catalog,
         history_status,
+        history_fence,
+        history_lease: history_lease_for_state,
         history_symbols,
         history_queries,
         history_query_slots,
@@ -978,6 +990,7 @@ pub async fn start_with_snapshot_requesters(
             .service(health)
             .service(ready)
             .service(history_status_endpoint)
+            .service(history_repair)
             .service(metrics)
             .service(klines)
             .service(bars)
@@ -1563,6 +1576,56 @@ fn ready_payload(state: &AppState) -> (StatusCode, serde_json::Value) {
 async fn ready(state: Data<AppState>) -> HttpResponse {
     let (status, body) = ready_payload(&state);
     HttpResponse::build(status).json(body)
+}
+
+/// Explicit, audited history repair. Closes only exact open gaps covered by
+/// the supplied authoritative input; a partial overlap or missing input is
+/// rejected and the gaps stay open.
+#[post("/history/repair")]
+async fn history_repair(state: Data<AppState>, body: web::Json<RepairRequest>) -> HttpResponse {
+    let Some(store) = state.history.as_ref() else {
+        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
+    if state.history_status.is_none() {
+        return HttpResponse::Conflict().json(json!({
+            "error": "history repair requires the writable history writer"
+        }));
+    }
+    let mut request = match repair::normalize_request(body.into_inner()) {
+        Ok(request) => request,
+        Err(error) => {
+            return HttpResponse::BadRequest().json(json!({"error": error.to_string()}));
+        }
+    };
+    let Some(spec) = resolve_history_symbol(state.get_ref(), &request.symbol) else {
+        return HttpResponse::BadRequest().json(json!({"error": "unknown history symbol"}));
+    };
+    request.symbol = spec.symbol;
+    if let Some(lease) = state.history_lease.clone()
+        && !lease.owns(&request.symbol).await
+    {
+        return HttpResponse::Conflict().json(json!({
+            "error": "this history instance does not hold the symbol Lease"
+        }));
+    }
+    if state.history_fence == 0 {
+        return HttpResponse::Conflict()
+            .json(json!({"error": "history writer fence is unavailable"}));
+    }
+    let spool_root = std::path::Path::new(&state.config.history.spool_dir);
+    match repair::execute_repair(store, request, spool_root, state.history_fence).await {
+        Ok(report) => HttpResponse::Ok().json(report),
+        Err(RepairError::Invalid(message)) => {
+            HttpResponse::BadRequest().json(json!({"error": message}))
+        }
+        Err(RepairError::Conflict(message)) => {
+            HttpResponse::Conflict().json(json!({"error": message}))
+        }
+        Err(RepairError::Store(message)) => {
+            tracing::warn!(%message, "history repair store failure");
+            HttpResponse::ServiceUnavailable().json(json!({"error": message}))
+        }
+    }
 }
 
 /// Durable history progress, separated from feed heartbeat liveness. A writer

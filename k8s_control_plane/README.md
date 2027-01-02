@@ -354,11 +354,17 @@ with OrbStack evidence in `scripts/options-orbstack-smoke.sh`.
 ### Minimal OrbStack lab
 
 `deploy/quickstart/` is a self-contained single-node profile for trying spot, perpetual and
-options together. It intentionally ships **without** scheduled backup CronJobs or a
-`match-backup-status` ConfigMap: the manager shows an explicit **not configured / no verified
-backup** warning for quickstart shards and ledger cells, and you must run the CLI backup/verify/
-drill flow or apply `deploy/backup.yaml` (with `BACKUP_KIND`/`BACKUP_SHARD` set for the target)
-before treating the quickstart stack as recoverable. `scripts/quickstart-orbstack.sh` installs the shared CRDs, adds a
+options together. The checked-in overlay intentionally renders no scheduled backup CronJobs or
+`match-backup-status` ConfigMap: a bare quickstart install shows an explicit **not configured /
+no verified backup** warning for quickstart shards and ledger cells, and requires the CLI
+backup/verify/drill flow or `deploy/backup.yaml` (with `BACKUP_KIND`/`BACKUP_SHARD` set for the
+target) before treating the stack as recoverable. The running OrbStack quickstart lab additionally
+has ad-hoc `match-backup-quickstart` and `match-backup-quickstart-status` CronJobs with
+`match-backup-quickstart-config`/`-scripts` ConfigMaps in `match-control` publishing
+`match-backup-status` in `match-quickstart` for all 11 catalog targets (daily
+create/verify/drill/sign/publish, hourly freshness); manager health reports `backup ok 11/11
+fresh`. Production should use the object-storage `deploy/backup.yaml` path rather than that
+local-PVC wiring. `scripts/quickstart-orbstack.sh` installs the shared CRDs, adds a
 `10.96.0.0/24` ServiceCIDR (Kubernetes 1.33+) so it does not depend on the default `/25` having
 free addresses, applies the `match-quickstart` namespace and waits for the three engine shards and
 the ledgers. It then installs the shared ingress-nginx controller (if needed) and starts a
@@ -664,7 +670,8 @@ The ledger **details** button opens the shared backup modal with bundle/drill/st
 read-only links to `/api/v1/backup/runbook` (and `?doc=recovery`), plus copyable backup/verify/
 drill/status CLI snippets. The manager never triggers backup Jobs from the console.
 `not-configured` means no status record has been published for that target; the GUI shows an
-explicit warning explaining that the quickstart overlay has no scheduled backups. The shard
+explicit warning explaining that the target has no scheduled backups (as with a bare quickstart
+overlay). The shard
 detail's upgrade gate still uses the shard record for `lastBackupAt`, so a stop-the-world upgrade
 requires a real verified bundle newer than 24 hours. Stateless market-data/order-system/terminal
 services carry no ledger PVC; their CRDs are captured by the catalog in every bundle (TDengine
@@ -852,7 +859,7 @@ provides search, state filters and paged rows instead of a 150-row table.
 | — | list query parameters | every list endpoint accepts `q`, `phase`, `state`, `family`, `expiry`, `group`/`groupBy`, `limit`, `offset`, `page`, `pageSize` and returns `items`, `total`, `offset`, `limit`, `hasMore`, `nextOffset`, `groups` |
 | — | mutation headers | every manager API mutation records an operation (`X-Operation-ID` response header); `Idempotency-Key` replays identical requests (`Idempotency-Replayed: true`) and rejects body/path reuse with `409 idempotency_key_conflict`; `If-Match`, `X-Resource-Version` or `?resourceVersion=` reject stale writes with `409 resource_version_conflict`; detail responses include `resourceVersion` |
 | `GET` | `/api/v1/catalog` | full catalog plus validation report and the internal-symbol → display-label map (`symbolLabels`) |
-| `GET` | `/api/v1/backup-status?kind={shard\|ledger\|perp-ledger\|option-ledger\|delivery-ledger}&name={target}` | newest bundle and signed drill published by the backup/status Jobs, with kind/name, ages, limits, stale reasons and source; legacy `?shard={name}` works; not-configured responses warn that quickstart has no scheduled backups |
+| `GET` | `/api/v1/backup-status?kind={shard\|ledger\|perp-ledger\|option-ledger\|delivery-ledger}&name={target}` | newest bundle and signed drill published by the backup/status Jobs, with kind/name, ages, limits, stale reasons and source; legacy `?shard={name}` works; not-configured responses warn that the target has no scheduled backups |
 | `GET` | `/api/v1/backup/runbook` | read-only backup/restore runbook Markdown (`?doc=recovery` serves `docs/RAFT_BACKUP_RESTORE.md`) linked from backup views |
 | `GET` | `/api/v1/images?shard={name}`, `?marketDataService={name}` or `?orderSystem={name}` | selectable images from `Node.status.images` and running engine/market-data/order-system pods, merged with catalog references; marks the configured (`current`) and running (`runningHere`) image |
 | `POST` | `/api/v1/dry-run` | read-only candidate change dry-run: `{kind, name, action, spec?|patch?|image?/release?|replicas?|minReplicas?/maxReplicas?, livePlan?}` validates the candidate catalog, renders the target manifests, returns `catalogDiff`, `manifestDiff`, `rendered`, `capacity` and an optional live `livePlan`; never mutates the catalog, applies objects or writes audit rows |
@@ -1445,7 +1452,7 @@ crate on Rust 1.95.
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are tested.
-- The spot, perpetual, delivery-futures and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). #38a PostgreSQL schema/migrations and the projector batch/checkpoint are complete (2026-12-31; the quickstart deploys a lab PostgreSQL and one projector per spot shard); journal rebuild, projector lag metrics, reconciliation and DB-failover drills (#38b–#38e/#39c), user-range routing (#43e/#46g deferred) and the delivery dry-run target kind remain open.
+- The spot, perpetual, delivery-futures and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`DeliveryLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). #38a PostgreSQL schema/migrations and the projector batch/checkpoint are complete (2026-12-31; the quickstart deploys a lab PostgreSQL and one projector per spot/perp shard, now using bounded `--commit-max-*` batch lanes plus the 2027-01-02 zero-timestamp backfill/fallback migrations); journal rebuild, projector lag metrics, reconciliation and DB-failover drills (#38b–#38e/#39c), user-range routing (#43e/#46g deferred) and the delivery dry-run target kind remain open.
 - Manager requests carry `X-Request-ID` end to end: accepted or generated at the edge, echoed on every response (including errors), logged with method/path/status/latency, stored on audit rows and error bodies, forwarded to the engine/ledger console proxies, and shown in the GUI audit/error text. Audit rows outside a request use `system`.
 - Audit rows record `actor`, `source` (`manager`/`console`/`system`), `requestId`, `action`,
   `target`, `detail`, `reason`, `operationId`, `approvalId`, `atMs`, and the before/after entity

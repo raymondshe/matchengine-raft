@@ -82,9 +82,12 @@ mark-band phrase, and the options page emits one fill notification per order ins
 duplicate "submitted" + "filled" pair. The Orders panel includes per-user Trade/Order History sourced from the BFF history
 endpoints (role, fee asset/amount, realized PnL, symbol, filters, cursor pagination, CSV) and keeps
 the raw engine stream as a collapsed debug disclosure. Trade history renders newest-first by
-intake time (then trade id and order id), matching the BFF time cursor. History is request-based, not live: it loads
-on opening the History view or changing target/tab/date filters, and otherwise refreshes only when
-the user clicks **Refresh**, so active trading does not induce background history traffic. Tickets reset per product/target/user and
+intake time (then trade id and order id), matching the BFF time cursor. History is request-based,
+not live: it loads on opening the History view or changing target/tab/date filters and otherwise
+refreshes only when the user clicks **Refresh** (or a trimmed live-event resync bumps the history
+version), so active trading never polls history in the background. The ten-column history tables
+size to their content inside a horizontal scroll wrapper instead of the orders table's six fixed
+column tracks. Tickets reset per product/target/user and
 show a review-before-post summary; spot Mid snaps via exact decimal helpers; perp conditionals
 support limit or market-at-trigger, TP/SL move/ROE helpers, OCO pair cancel-on-trigger and edit;
 options keep expiry/ticket/lifecycle phase in sync with intrinsic IV as `n/a` and `<0.01x` tiny
@@ -167,6 +170,12 @@ same-origin:
 Upstreams resolve at request time through `resolver ${DNS_UPSTREAM}` (the
 cluster DNS ClusterIP injected by the manifest), so the terminal pod can start
 before or after either backend.
+
+Access logs are error-only: the nginx template maps `$status` so successful
+API and market-data polls are not logged, while 4xx/5xx responses remain
+visible and `/healthz` stays silent. The lab's automated makers poll the desk
+at roughly 100 requests/second, which previously rotated the terminal pod's
+log several times per hour and obscured operational warnings.
 
 ## ♻️ Reused logic
 

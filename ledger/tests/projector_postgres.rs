@@ -315,7 +315,7 @@ async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
         Some("buy-10")
     );
     assert_eq!(history_row.get::<_, String>(1), "partially_filled");
-    assert_eq!(history_row.get::<_, i64>(2), 0);
+    assert!(history_row.get::<_, i64>(2) > 0);
     assert_eq!(history_row.get::<_, i16>(3), 0);
     assert!(!history_row.get::<_, bool>(4));
     assert_eq!(history_row.get::<_, String>(5), "GTC");
@@ -324,7 +324,7 @@ async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
     let taker = client
         .query_one(
             "SELECT order_id::text, order_sequence::text, client_order_id, is_maker,\n\
-                    fee::text, fee_asset, trade_id::text\n\
+                    fee::text, fee_asset, trade_id::text, time_ms\n\
              FROM spot_fills\n\
              WHERE stream = $1 AND is_maker = false",
             &[&stream],
@@ -337,9 +337,11 @@ async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
     assert_eq!(taker.get::<_, String>(4), "0.100000000000000000");
     assert_eq!(taker.get::<_, i64>(5), 2);
     assert_eq!(taker.get::<_, String>(6), "1000");
+    let taker_time = taker.get::<_, i64>(7);
+    assert!(taker_time > 0);
     let maker = client
         .query_one(
-            "SELECT order_id::text, is_maker, fee::text, fee_asset\n\
+            "SELECT order_id::text, is_maker, fee::text, fee_asset, time_ms\n\
              FROM spot_fills\n\
              WHERE stream = $1 AND is_maker = true",
             &[&stream],
@@ -349,6 +351,7 @@ async fn projector_transaction_is_atomic_idempotent_and_exact_decimal() {
     assert_eq!(maker.get::<_, String>(0), "20");
     assert_eq!(maker.get::<_, String>(2), "0.050000000000000000");
     assert_eq!(maker.get::<_, i64>(3), 1);
+    assert_eq!(maker.get::<_, i64>(4), taker_time);
 
     // Exact 18-scale decimal and client-order-id round trip.
     let exact = client

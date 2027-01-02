@@ -13,7 +13,7 @@ import { cancelReasonText } from "../lib/notifications";
 import { perpPriceBandError } from "../lib/orderValidation";
 import { targetForFeedSymbol } from "../lib/catalog";
 import { deskSessionKey } from "../lib/session";
-import { phaseBlockedBanner, phaseBlocksTrading } from "../lib/marketPhase";
+import { effectiveMarketPhase, phaseBlockedBanner, phaseBlocksTrading } from "../lib/marketPhase";
 import { formatAmount, formatAmountCompact } from "../lib/format";
 import {
   displayForConfig,
@@ -221,7 +221,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice, debug = fal
   const isDelivery = activeTarget?.product === "delivery";
   const isDerivative = isPerp || isDelivery;
   const multiplier = Number(activeTarget?.delivery_multiplier ?? 0);
-  const marketPhase = activeTarget?.phase;
+  const marketPhase = effectiveMarketPhase(activeTarget?.phase, activeTarget?.tradingStatus);
   const phaseBlocksRisk = phaseBlocksTrading(marketPhase);
   const phaseBanner = phaseBlockedBanner(marketPhase, isDerivative, activeTarget?.marketHours);
   const sessionKey = `${deskSessionKey(target, userId)}:${isDelivery ? "delivery" : isPerp ? "perp" : "spot"}`;

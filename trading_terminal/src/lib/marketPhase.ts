@@ -9,6 +9,20 @@ export function phaseBlocksTrading(phase: string | undefined): boolean {
   return normalized !== "" && !riskPhaseAllowed(normalized);
 }
 
+/**
+ * The phase the ticket must gate on. A blocking lifecycle phase wins; when
+ * the phase is stale but the authoritative trading status is blocked (for
+ * example a delisted delivery contract still carrying a tradeable target
+ * phase), the trading status supplies the gate. Readiness states such as
+ * `tradingStatus: TRADING` never override a blocking phase.
+ */
+export function effectiveMarketPhase(
+  phase: string | undefined,
+  tradingStatus: string | undefined,
+): string | undefined {
+  return phaseBlocksTrading(phase) ? phase : tradingStatus;
+}
+
 export function phaseBlockedBanner(
   phase: string | undefined,
   isPerp: boolean,

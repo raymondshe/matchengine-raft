@@ -2759,7 +2759,8 @@ summary:focus-visible {
 .order-confirm-actions { display: flex; gap: 6px; }
 .order-confirm-actions .submit { flex: 1; }
 
-.desk-history { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: auto; }
+.desk-history { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow-y: auto; overflow-x: hidden; }
+.history-table-scroll { min-width: 0; overflow-x: auto; }
 .history-toolbar { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px 4px; border-bottom: 1px solid rgba(43, 49, 57, 0.6); }
 .small-tabs { align-self: flex-start; }
 .history-filters { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
@@ -2778,6 +2779,18 @@ summary:focus-visible {
 .history-debug { border-top: 1px solid var(--border); padding: 7px 10px; margin-top: 6px; }
 .history-debug summary { cursor: pointer; margin-bottom: 6px; }
 .history-table td, .history-table th { white-space: nowrap; }
+/* The orders table shares six fixed tracks for its six columns; history tables
+   have ten. Let them size to readable content and scroll horizontally inside
+   the narrow orders panel instead of collapsing columns 7-10 to zero width. */
+.orders-panel .data-table.history-table { table-layout: auto; width: max-content; min-width: 100%; }
+.orders-panel .history-table th:nth-child(n) { width: auto; }
+.orders-panel .history-table th,
+.orders-panel .history-table td {
+  overflow: visible;
+  text-overflow: clip;
+  padding-left: 6px;
+  padding-right: 6px;
+}
 .history-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-top: 1px solid var(--border); }
 .history-pager button { background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; color: var(--muted); padding: 3px 8px; font-size: 11px; cursor: pointer; }
 .history-pager button:disabled { opacity: 0.4; cursor: default; }

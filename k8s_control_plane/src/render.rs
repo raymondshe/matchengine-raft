@@ -6496,6 +6496,7 @@ fn perp_ledger_worker_deployment(
     binary: &str,
     args: Vec<Value>,
     bridge: bool,
+    status_port: Option<u16>,
 ) -> Value {
     let labels = perp_ledger_worker_labels(ctx, role, bridge);
     let mut meta = labels.clone();
@@ -6504,7 +6505,7 @@ fn perp_ledger_worker_deployment(
         MANAGED_BY.to_string(),
     );
     let resources = perp_ledger_worker_resources(ctx);
-    json!({
+    let mut deployment = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
         "metadata": {
@@ -6552,7 +6553,52 @@ fn perp_ledger_worker_deployment(
                 },
             },
         },
-    })
+    });
+    if let Some(status) = status_port {
+        if let Some(pod_meta) = deployment["spec"]["template"]["metadata"].as_object_mut() {
+            pod_meta.insert(
+                "annotations".to_string(),
+                json!({
+                    "prometheus.io/scrape": "true",
+                    "prometheus.io/port": status.to_string(),
+                    "prometheus.io/path": "/metrics",
+                }),
+            );
+        }
+        if let Some(container) =
+            deployment["spec"]["template"]["spec"]["containers"][0].as_object_mut()
+        {
+            container.insert(
+                "ports".to_string(),
+                json!([{
+                    "name": "status",
+                    "containerPort": status,
+                    "protocol": "TCP",
+                }]),
+            );
+            container.insert(
+                "readinessProbe".to_string(),
+                json!({
+                    "httpGet": { "path": "/ready", "port": "status" },
+                    "initialDelaySeconds": 2,
+                    "periodSeconds": 5,
+                    "timeoutSeconds": 2,
+                    "failureThreshold": 3,
+                }),
+            );
+            container.insert(
+                "livenessProbe".to_string(),
+                json!({
+                    "httpGet": { "path": "/health", "port": "status" },
+                    "initialDelaySeconds": 2,
+                    "periodSeconds": 10,
+                    "timeoutSeconds": 2,
+                    "failureThreshold": 3,
+                }),
+            );
+        }
+    }
+    deployment
 }
 
 fn perp_risk_selector(app_name: &str, worker_name: &str) -> BTreeMap<String, String> {
@@ -6900,6 +6946,8 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
             json!(spec.workers.poll_ms.to_string()),
             json!("--cell"),
             json!(spec.shard_id.to_string()),
+            json!("--status-addr"),
+            json!(format!("0.0.0.0:{}", ctx.status_port())),
         ];
         for resolved in &ctx.markets {
             args.push(json!("--engine"));
@@ -6915,6 +6963,7 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
             "perp-dispatcher",
             args,
             false,
+            Some(ctx.status_port()),
         ));
     }
     if spec.workers.ingestor {
@@ -6946,6 +6995,7 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
             "perp-ingestor",
             args,
             false,
+            None,
         ));
     }
     if spec.workers.bridge {
@@ -6973,6 +7023,7 @@ fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
             "perp-bridge",
             args,
             true,
+            None,
         ));
     }
     objects.extend(perp_ledger_risk_objects(ctx));
@@ -7318,6 +7369,7 @@ struct DeliveryLedgerCtx<'a> {
     spot_routes: Vec<ResolvedSpotRoute>,
     contracts: Vec<ResolvedDeliveryContract>,
     worker_id: u64,
+    live_by_target: BTreeMap<(u32, u64), &'a LiveContract>,
 }
 
 struct ResolvedDeliveryContract {
@@ -8194,6 +8246,19 @@ pub fn render_delivery_ledger_service(
     name: &str,
     namespace: Option<&str>,
 ) -> Result<Vec<Value>, ApiError> {
+    render_delivery_ledger_service_with_live(catalog, name, namespace, &BTreeMap::new())
+}
+
+/// Render a delivery cell with the operator's current LiveContract projection.
+/// Per-contract registrations take their lifecycle phase from the projection,
+/// so discovery cannot keep advertising an expired or delisted contract as
+/// trading while the desired spec still carries its initial status.
+pub fn render_delivery_ledger_service_with_live(
+    catalog: &Catalog,
+    name: &str,
+    namespace: Option<&str>,
+    live_contracts: &BTreeMap<String, LiveContract>,
+) -> Result<Vec<Value>, ApiError> {
     let service = catalog.delivery_ledger_services.get(name).ok_or_else(|| {
         ApiError::not_found(
             "delivery_ledger_service_not_found",
@@ -8699,6 +8764,14 @@ pub fn render_delivery_ledger_service(
             feed,
         });
     }
+    let live_by_target = live_contracts
+        .values()
+        .filter(|live| live.spec.product == LiveProduct::Delivery)
+        .filter_map(|live| {
+            let ledger = live.spec.ledger.as_ref()?;
+            (ledger.service == service.name).then_some(((ledger.contract, ledger.target), live))
+        })
+        .collect();
     let ctx = DeliveryLedgerCtx {
         service,
         cell,
@@ -8707,6 +8780,7 @@ pub fn render_delivery_ledger_service(
         spot_routes,
         contracts,
         worker_id: delivery_worker_id(catalog, &service.name),
+        live_by_target,
     };
     let mut objects = delivery_ledger_services(&ctx);
     objects.push(delivery_ledger_pdb(&ctx));
@@ -8745,6 +8819,19 @@ fn delivery_contract_phase(status: DeliveryContractStatus) -> &'static str {
     }
 }
 
+/// Delivery registration phase. An observed LiveContract lifecycle is
+/// authoritative; the desired CR spec status is only used before the first
+/// projection or when the operator has no live record for the binding.
+fn delivery_registration_phase(
+    contract: &DeliveryContractSpec,
+    live: Option<crate::model::LiveContractPhase>,
+) -> &'static str {
+    live.map_or_else(
+        || delivery_contract_phase(contract.status),
+        registration_phase,
+    )
+}
+
 /// One `MarketDataRegistration` per delivery contract. The feed coordinates
 /// use the same shared derivation as the engine publisher; discovery-only
 /// market-data services no longer need explicit delivery feed groups.
@@ -8754,6 +8841,12 @@ fn delivery_registrations(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
         .filter_map(|resolved| {
             let feed = resolved.feed.as_ref()?;
             let contract = &resolved.spec;
+            let phase = delivery_registration_phase(
+                contract,
+                ctx.live_by_target
+                    .get(&(contract.contract, contract.target))
+                    .map(|live| live.status.phase),
+            );
             let display_symbol =
                 crate::model::delivery_display_symbol(&resolved.base, &resolved.quote, contract.expiry_ts);
             let registration_id = feed::registration_name(
@@ -8818,7 +8911,7 @@ fn delivery_registrations(ctx: &DeliveryLedgerCtx<'_>) -> Vec<Value> {
                     },
                     "contract": {
                         "underlying": resolved.base,
-                        "phase": delivery_contract_phase(contract.status),
+                        "phase": phase,
                         "expiry_ts": contract.expiry_ts,
                         "last_trade_ts": contract.effective_last_trade_ts(),
                         "settlement_ts": contract.effective_settlement_ts(),
@@ -9207,7 +9300,7 @@ fn option_ledger_bootstrap_config(ctx: &OptionLedgerCtx<'_>) -> Value {
 /// Public registration/`!optionSymbol` vocabulary for a projected phase.
 /// Pre-trading readiness stays `listed` so the Binance-compatible event keeps
 /// its existing values; close-only/settling and later are passed through.
-fn option_registration_phase(phase: crate::model::LiveContractPhase) -> &'static str {
+fn registration_phase(phase: crate::model::LiveContractPhase) -> &'static str {
     use crate::model::LiveContractPhase;
 
     match phase {
@@ -9469,7 +9562,7 @@ fn option_ledger_registrations(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
             ));
             let phase = live.map_or_else(
                 || option_contract_phase(&contract.expiry).to_string(),
-                |live| option_registration_phase(live.status.phase).to_string(),
+                |live| registration_phase(live.status.phase).to_string(),
             );
             let chain_revision = live.map_or(0, |live| {
                 live.status
@@ -15829,6 +15922,63 @@ mod tests {
             });
         assert!(observability, "{policy}");
 
+        let mut worker_catalog = catalog.clone();
+        let worker_service = worker_catalog
+            .perp_ledger_services
+            .get_mut("perp-btcusdt")
+            .expect("perp service");
+        worker_service.spec.workers.dispatcher = true;
+        let worker_objects =
+            render_perp_ledger_service(&worker_catalog, "perp-btcusdt", None).unwrap();
+        let dispatcher = worker_objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment"
+                    && object["metadata"]["name"] == "perp-btcusdt-dispatcher"
+            })
+            .expect("perp dispatcher deployment");
+        let dispatcher_args: Vec<&str> =
+            dispatcher["spec"]["template"]["spec"]["containers"][0]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap())
+                .collect();
+        let status_flag = dispatcher_args
+            .iter()
+            .position(|arg| *arg == "--status-addr")
+            .expect("dispatcher status address");
+        assert_eq!(dispatcher_args[status_flag + 1], "0.0.0.0:7202");
+        let dispatcher_container = &dispatcher["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(dispatcher_container["ports"][0]["containerPort"], 7202);
+        let port_name = dispatcher_container["ports"][0]["name"]
+            .as_str()
+            .expect("dispatcher status port name");
+        assert!(
+            !port_name.is_empty() && port_name.len() <= 15,
+            "Kubernetes port names are limited to 15 characters: {port_name}"
+        );
+        assert_eq!(
+            dispatcher_container["readinessProbe"]["httpGet"]["port"],
+            port_name
+        );
+        assert_eq!(
+            dispatcher_container["livenessProbe"]["httpGet"]["port"],
+            port_name
+        );
+        assert_eq!(
+            dispatcher_container["readinessProbe"]["httpGet"]["path"],
+            "/ready"
+        );
+        assert_eq!(
+            dispatcher_container["livenessProbe"]["httpGet"]["path"],
+            "/health"
+        );
+        assert_eq!(
+            dispatcher["spec"]["template"]["metadata"]["annotations"]["prometheus.io/port"],
+            "7202"
+        );
+
         let mut service = catalog
             .perp_ledger_services
             .get("perp-btcusdt")
@@ -16341,5 +16491,38 @@ mod tests {
             .symbol = "missing-symbol".to_string();
         let error = render_delivery_ledger_service(&catalog, "delivery-btc", None).unwrap_err();
         assert_eq!(error.issues[0].code, "delivery_ledger_service_symbol");
+    }
+
+    #[test]
+    fn delivery_registration_phase_prefers_the_live_projection() {
+        let contract: crate::model::DeliveryContractSpec = serde_json::from_value(json!({
+            "symbol": "btcusd-270326",
+            "expiryTs": 1_806_048_000_000u64,
+            "status": "Trading",
+        }))
+        .unwrap();
+        for (live, expected) in [
+            (crate::model::LiveContractPhase::Ready, "listed"),
+            (crate::model::LiveContractPhase::Trading, "trading"),
+            (crate::model::LiveContractPhase::CloseOnly, "close_only"),
+            (crate::model::LiveContractPhase::Expired, "expired"),
+            (crate::model::LiveContractPhase::Settling, "settling"),
+            (crate::model::LiveContractPhase::Settled, "settled"),
+            (crate::model::LiveContractPhase::Delisted, "delisted"),
+        ] {
+            assert_eq!(
+                delivery_registration_phase(&contract, Some(live)),
+                expected,
+                "{live:?}"
+            );
+        }
+        assert_eq!(delivery_registration_phase(&contract, None), "trading");
+        let delisted: crate::model::DeliveryContractSpec = serde_json::from_value(json!({
+            "symbol": "btcusd-261225",
+            "expiryTs": 1_798_185_600_000u64,
+            "status": "Delisted",
+        }))
+        .unwrap();
+        assert_eq!(delivery_registration_phase(&delisted, None), "delisted");
     }
 }

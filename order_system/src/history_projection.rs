@@ -298,7 +298,8 @@ impl ProjectionHistoryStore {
             (
                 "spot_order_history",
                 "(SELECT sum(f.notional)::text FROM spot_fills f\n\
-                  WHERE f.stream = o.stream AND f.order_id = o.order_id) AS filled_notional",
+                  WHERE f.stream = o.stream AND f.target_id = o.target_id\n\
+                    AND f.order_id = o.order_id) AS filled_notional",
             )
         };
         format!(
@@ -514,6 +515,18 @@ impl ProjectionHistoryStore {
         })
     }
 
+    fn income_cursor_params(
+        cursor: Option<&str>,
+    ) -> Result<(Option<i64>, Option<String>), ApiError> {
+        Ok(match cursor.and_then(|value| value.split_once(':')) {
+            Some((time, trade)) => match (time.parse::<u64>().ok(), trade.parse::<u64>().ok()) {
+                (Some(time), Some(trade)) => (Some(u64_to_i64(time)?), Some(trade.to_string())),
+                _ => (None, None),
+            },
+            None => (None, None),
+        })
+    }
+
     /// One grid strategy's fills selected by its deterministic child order-id
     /// range. Chronological order matches the grid PnL replay contract.
     fn fills_for_order_range_sql(perp: bool) -> String {
@@ -574,9 +587,9 @@ impl ProjectionHistoryStore {
                AND user_id = CAST($3::text AS numeric(39, 0))\n\
                AND ($4::bigint IS NULL OR time_ms >= $4)\n\
                AND ($5::bigint IS NULL OR time_ms <= $5)\n\
-               AND ($6::text IS NULL OR (time_ms::text || ':' || \
-                    lpad(trade_id::text, 20, '0')) < $6::text)\n\
-               AND ($7::bigint IS NULL OR time_ms <= $7)\n\
+               AND ($6::bigint IS NULL OR time_ms <= $6)\n\
+               AND ($6::bigint IS NULL OR time_ms < $6 OR \
+                    (time_ms = $6 AND trade_id < CAST($7::text AS numeric(39, 0))))\n\
                AND (($8::boolean AND realized_pnl <> 0) \
                     OR ($9::boolean AND fee <> 0))\n\
              ORDER BY time_ms DESC, trade_id DESC, order_sequence DESC\n\
@@ -607,13 +620,7 @@ impl ProjectionHistoryStore {
         let user = user.to_string();
         let start = start_time.map(u64_to_i64).transpose()?;
         let end = end_time.map(u64_to_i64).transpose()?;
-        let cursor = cursor.map(str::to_owned);
-        let cursor_time = cursor
-            .as_deref()
-            .and_then(|value| value.split_once(':'))
-            .and_then(|(time, _)| time.parse::<u64>().ok())
-            .map(u64_to_i64)
-            .transpose()?;
+        let (cursor_time, cursor_trade_id) = Self::income_cursor_params(cursor)?;
         let limit = i64::try_from(limit.clamp(1, 1001)).unwrap_or(1001);
         let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![
             &stream,
@@ -621,8 +628,8 @@ impl ProjectionHistoryStore {
             &user,
             &start,
             &end,
-            &cursor,
             &cursor_time,
+            &cursor_trade_id,
             &want_realized,
             &want_fee,
             &limit,
@@ -796,6 +803,7 @@ mod tests {
         let spot = ProjectionHistoryStore::order_select(false);
         assert!(spot.contains("FROM spot_order_history"));
         assert!(spot.contains("spot_fills"));
+        assert!(spot.contains("f.target_id = o.target_id"));
         let perp = ProjectionHistoryStore::order_select(true);
         assert!(perp.contains("FROM perp_order_history"));
         assert!(perp.contains("NULL::text AS filled_notional"));
@@ -830,10 +838,35 @@ mod tests {
 
         let income = ProjectionHistoryStore::income_fills_page_sql(true);
         assert!(income.contains("FROM perp_fills"));
-        assert!(income.contains("time_ms::text || ':' || lpad(trade_id::text, 20, '0')"));
+        assert!(!income.contains("time_ms::text"));
+        assert!(income.contains("time_ms <= $6"));
+        assert!(income.contains("time_ms = $6 AND trade_id < CAST($7::text AS numeric(39, 0))"));
         assert!(income.contains("realized_pnl <> 0"));
         assert!(income.contains("fee <> 0"));
         assert!(income.contains("LIMIT $10"));
+    }
+
+    #[test]
+    fn income_cursor_parses_time_and_trade_id() {
+        assert_eq!(
+            ProjectionHistoryStore::income_cursor_params(Some(
+                "1700000000500:00000000000000008000"
+            ))
+            .unwrap(),
+            (Some(1_700_000_000_500i64), Some("8000".to_string()))
+        );
+        assert_eq!(
+            ProjectionHistoryStore::income_cursor_params(None).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            ProjectionHistoryStore::income_cursor_params(Some("bad-cursor")).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            ProjectionHistoryStore::income_cursor_params(Some("123:not-a-number")).unwrap(),
+            (None, None)
+        );
     }
 
     #[test]
@@ -930,7 +963,7 @@ mod tests {
             log_index: 7,
             ordinal: 0,
             order_id,
-            order_sequence: 10,
+            order_sequence: order_id as u64,
             user: 7,
             client_order_id: Some("spot-buy".to_string()),
             side: OrderSide::Buy,

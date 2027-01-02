@@ -282,7 +282,7 @@ async fn perp_projector_writes_history_and_survives_snapshot_resync() {
     assert_eq!(order.get::<_, String>(2), "1");
     assert_eq!(order.get::<_, String>(3), "1");
     assert_eq!(order.get::<_, i32>(4), 10);
-    assert_eq!(order.get::<_, i64>(5), 0);
+    assert!(order.get::<_, i64>(5) > 0);
     assert_eq!(order.get::<_, String>(6), "GTC");
     assert!(order.get::<_, i64>(7) > 0);
 
@@ -299,7 +299,7 @@ async fn perp_projector_writes_history_and_survives_snapshot_resync() {
         .query_one(
             "SELECT order_id::text, order_sequence::text, client_order_id, is_maker,\n\
                     fee::text, fee_asset, realized_pnl::text, trade_id::text,\n\
-                    instrument_id::text\n\
+                    instrument_id::text, time_ms\n\
              FROM perp_fills\n\
              WHERE stream = $1 AND is_maker = false",
             &[&stream],
@@ -317,6 +317,8 @@ async fn perp_projector_writes_history_and_survives_snapshot_resync() {
     assert_eq!(taker.get::<_, String>(6), "0.000000000000000000");
     assert_eq!(taker.get::<_, String>(7), "5000");
     assert_eq!(taker.get::<_, String>(8), "1");
+    let taker_time = taker.get::<_, i64>(9);
+    assert!(taker_time > 0);
     let maker = client
         .query_one(
             "SELECT order_id::text, order_sequence::text, is_maker, fee::text, realized_pnl::text\n\

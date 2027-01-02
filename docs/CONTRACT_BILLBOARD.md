@@ -129,7 +129,11 @@ the common contract, ledger, risk, grouping and settlement state.
   product `delivery` discovery) and `LiveContract` (`product: delivery`) entries with ledger
   binding, engine/feed gates and expiry/alias terms. Delivery mark sources are derived by the
   market-data renderer from the delivery cells instead of being enumerated on
-  `MarketDataService`.
+  `MarketDataService`. The delivery lifecycle phase comes from the replicated contract status
+  reported by the ledger console summary; the desired contract spec is only the fallback when the
+  ledger has not been observed, so expiry, settlement and delisting cannot be masked by a stale
+  `trading` status in the CR spec. Both the `LiveContract` phase and each per-contract
+  `MarketDataRegistration.contract.phase` follow that projected lifecycle.
 - **Options:** the catalog CRDs plus `OptionLedgerService` (contract/risk bootstrap, workers),
   per-contract `MarketDataRegistration`, and the options ledger's replicated
   `ConfigureContract`/`SetRiskPolicy` state. `OptionExpiry`/`OptionSeries` status and

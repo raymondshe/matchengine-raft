@@ -1772,6 +1772,7 @@ dependencies = [
  "actix-web",
  "actix-ws",
  "async-nats",
+ "blake3",
  "bytes",
  "bytestring",
  "clap",

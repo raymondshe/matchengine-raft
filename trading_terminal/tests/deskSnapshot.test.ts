@@ -182,4 +182,24 @@ test("trimmed private-event resync refreshes PostgreSQL-backed history instead o
   const panel = read("src/components/DeskHistoryPanel.tsx");
   assert.match(panel, /\[scope, tab, load, historyVersion\]/);
   assert.match(panel, /PostgreSQL history/);
+  const orders = read("src/components/OrdersPanel.tsx");
+  assert.match(orders, /historyVersion=\{desk\.historyVersion\}/);
+  assert.equal(/lastOrderReport|setTimeout\(/.test(orders), false);
+});
+test("history tables size to all ten columns and scroll inside the orders panel", () => {
+  const cwd = process.cwd();
+  const root = existsSync(join(cwd, "src/hooks/useDesk.ts"))
+    ? cwd
+    : join(cwd, "trading_terminal");
+  const css = readFileSync(join(root, "src/styles.css"), "utf8");
+  assert.match(
+    css,
+    /\.orders-panel \.data-table\.history-table\s*\{\s*table-layout:\s*auto;\s*width:\s*max-content;\s*min-width:\s*100%;\s*\}/,
+  );
+  assert.match(css, /\.orders-panel \.history-table th:nth-child\(n\)\s*\{\s*width:\s*auto;\s*\}/);
+  const desk = readFileSync(join(root, "src/components/DeskHistoryPanel.tsx"), "utf8");
+  assert.match(desk, /<th className="num">Quote<\/th>/);
+  assert.match(desk, /<th className="num">Fee<\/th>/);
+  assert.match(desk, /<th className="num">Realized PnL<\/th>/);
+  assert.match(desk, /<th>Order<\/th>/);
 });

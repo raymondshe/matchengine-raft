@@ -48,6 +48,44 @@ fn fixed_decimals(value: matchengine_raft::order_book::Fixed) -> u8 {
         .map_or(0, |(_, fraction)| fraction.len() as u8)
 }
 
+/// Effective delivery phase for the public contract document.
+///
+/// The replicated ledger contract is authoritative for lifecycle state. A
+/// target-file phase that already blocks risk (for example `initializing`,
+/// `unavailable` or a market-hours `closed`) is retained while the target is
+/// risk-allowed, because it reflects engine/operator admission state that the
+/// ledger status does not carry. A terminal ledger status must never be hidden
+/// by stale `trading` metadata, and without a live contract the effective
+/// trading status (which includes expiry and settlement time gates) still has
+/// to block a stale phase.
+fn contract_phase(
+    info_phase: &str,
+    live_status: Option<matchengine_delivery_ledger::types::DeliveryContractStatus>,
+    trading_status: &str,
+) -> String {
+    let phase = info_phase.trim();
+    if let Some(status) = live_status
+        && status != matchengine_delivery_ledger::types::DeliveryContractStatus::Trading
+    {
+        return status.as_str().to_string();
+    }
+    if !phase.is_empty() && !crate::market_hours::phase_allows_trading(phase) {
+        return phase.to_string();
+    }
+    let trading_status = trading_status.trim();
+    if !trading_status.is_empty() && !trading_status.eq_ignore_ascii_case("TRADING") {
+        return trading_status.to_ascii_lowercase();
+    }
+    if let Some(status) = live_status {
+        return status.as_str().to_string();
+    }
+    if phase.is_empty() {
+        "trading".to_string()
+    } else {
+        phase.to_string()
+    }
+}
+
 fn resolve_delivery_backend(app: &DemoApp, value: &str) -> Result<Arc<EngineBackend>, ApiError> {
     let trimmed = value.trim();
     let wanted = compact_symbol(trimmed);
@@ -116,11 +154,7 @@ async fn contract_json(backend: &EngineBackend) -> Value {
     };
     if let Some(spec) = live {
         let contract_type = serde_json::to_value(spec.contract_type).unwrap_or(Value::Null);
-        let phase = if info.phase.trim().is_empty() {
-            spec.status.as_str().to_string()
-        } else {
-            info.phase.clone()
-        };
+        let phase = contract_phase(&info.phase, Some(spec.status), &info.trading_status);
         let display_alias = if spec.display_alias.trim().is_empty() {
             info.delivery_display_alias.clone().unwrap_or_default()
         } else {
@@ -184,11 +218,7 @@ async fn contract_json(backend: &EngineBackend) -> Value {
     } else {
         info.phase.clone()
     };
-    let phase = if info.phase.trim().is_empty() {
-        info.trading_status.to_ascii_lowercase()
-    } else {
-        info.phase.clone()
-    };
+    let phase = contract_phase(&info.phase, None, &info.trading_status);
     let price_tick = info.price_tick.clone().or_else(|| {
         symbol_config
             .as_ref()
@@ -442,4 +472,73 @@ pub async fn settlements(app: Data<DemoApp>, query: Query<DeliveryQuery>) -> Htt
         "settlement": settlement,
         "records": records,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contract_phase;
+    use matchengine_delivery_ledger::types::DeliveryContractStatus;
+
+    #[test]
+    fn ledger_terminal_status_overrides_stale_trading_metadata() {
+        for (status, expected) in [
+            (DeliveryContractStatus::Delisted, "delisted"),
+            (DeliveryContractStatus::Settled, "settled"),
+            (DeliveryContractStatus::Settling, "settling"),
+            (DeliveryContractStatus::ExpiryHalt, "expiry_halt"),
+            (DeliveryContractStatus::CloseOnly, "close_only"),
+            (DeliveryContractStatus::Listed, "listed"),
+        ] {
+            assert_eq!(
+                contract_phase("trading", Some(status), "TRADING"),
+                expected,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_ledger_contract_keeps_target_admission_phases() {
+        assert_eq!(
+            contract_phase(
+                "initializing",
+                Some(DeliveryContractStatus::Trading),
+                "TRADING"
+            ),
+            "initializing"
+        );
+        assert_eq!(
+            contract_phase(
+                "unavailable",
+                Some(DeliveryContractStatus::Trading),
+                "TRADING"
+            ),
+            "unavailable"
+        );
+        assert_eq!(
+            contract_phase("closed", Some(DeliveryContractStatus::Trading), "TRADING"),
+            "closed"
+        );
+        assert_eq!(
+            contract_phase("trading", Some(DeliveryContractStatus::Trading), "TRADING"),
+            "trading"
+        );
+    }
+
+    #[test]
+    fn expiry_time_gate_blocks_a_still_trading_ledger_status() {
+        assert_eq!(
+            contract_phase("trading", Some(DeliveryContractStatus::Trading), "SETTLING"),
+            "settling"
+        );
+        assert_eq!(contract_phase("trading", None, "CLOSE_ONLY"), "close_only");
+        assert_eq!(contract_phase("trading", None, "EXPIRED"), "expired");
+    }
+
+    #[test]
+    fn fallback_phase_defaults_to_trading_only_without_a_gate() {
+        assert_eq!(contract_phase("", None, ""), "trading");
+        assert_eq!(contract_phase("trading", None, "TRADING"), "trading");
+        assert_eq!(contract_phase("listed", None, "TRADING"), "listed");
+    }
 }

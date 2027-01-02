@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2027-01-01. Working roadmap only; completed work lives in
+Last reviewed: 2027-01-02. Working roadmap only; completed work lives in
 [`docs/HISTORY.md`](./docs/HISTORY.md) and git history (`git log -- TODO.md`). Measurements remain
 in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current
 branch state.
@@ -29,9 +29,38 @@ close-drain and child-placement/reconciliation repairs (`matchengine-ledger:0.5.
 both spot ledgers), the General wallet consolidation with trimmed-event PostgreSQL history
 fallback, and the Grid workspace chart interval/indicator parity, URL `user_id` sync and
 Live-default filter (`matchengine-trading-terminal:0.5.0-gridlive1`). The operator lease-renewal
-retry and 45-second default in `k8s_control_plane/` are source-tested but not yet rolled in a
-control-plane image; the history writer's PVC quota/eviction and true two-writer split-brain drill
+retry and 45-second default run in the rolled
+`matchengine-k8s-control-plane:0.5.0-logreview5` operator pod (the manager pod remains
+`0.5.0-perfarch1`); the history writer's PVC quota/eviction and true two-writer split-brain drill
 remain open under #3.
+
+The 2027-01-02 log-review, projection and terminal pass landed the five OrbStack log-review items
+plus PostgreSQL projection batching. Routine `delivery-mark` checkpoint/publish lines are DEBUG
+with lifecycle/failure/recovery at INFO/WARN (`matchengine-delivery-ledger:0.5.0-logreview5`);
+`perp-dispatcher` exposes `/health`/`/ready`/`/metrics` rejection-reason counters, logging expected
+`AmendWouldCross`/`PostOnlyWouldCross` at INFO and every unexpected rejection at WARN
+(`matchengine-perp-ledger:0.5.0-logreview5`); `liquidity-rs` placement/amend uses bounded BFF
+long-polls, settled-response handling, intent-poll backoff, dead/quarantined completion and
+lightweight status reconciliation (uncommitted sibling-repo changes; BFF admitted rate ~95–107/s →
+~55–59/s, options amend 400s ~29/min → 0); the history service has audited fail-closed
+`POST /history/repair` (13 tests; live missing-input attempt rejected 409 with a
+`repair-input-rejected` SHA-256 audit row; four 2026-12-22 input-loss symbols remain open and
+`/ready` stays 503); scheduled backups run for all 11 quickstart targets with manager health
+`backup ok 11/11 fresh`; and the projectors use bounded batch lanes
+(`--commit-max-entries` 1024, 4 MiB bytes, 1000 ms age) and indexed read paths
+(`0.5.0-pgbatch1`, recorded in `docs/HISTORY.md`). The spot terminal My-trades fix backfills zero
+grid order/fill timestamps from journal commit time and uses projection-time fallback for new zero
+timestamps (`0004_backfill_zero_timestamps`, `perp_0003_backfill_zero_timestamps`; four projectors
+rolled on `0.5.0-historytime1`, zero-timestamp rows `0`), keeps History request-based with no
+background auto-refresh (`matchengine-trading-terminal:0.5.0-historymanual1`), and sizes the
+ten-column history tables in a horizontal scroll wrapper. The user-1 spot history gap was also a
+fill-flow issue: `liquidity-rs`'s spot trade simulator now sends alternating marketable IOC orders
+at the live BBO and the lab's spot market maker quotes with `MM_HALF_SPREAD=0.0001` inside the
+competing user-1000 grid spread, so user 1 receives continuous maker fills. Live verification:
+`myTrades`/`allOrders` timestamps are valid, `/api/v3/myTrades?symbol=gbpusd&userId=1&limit=100`
+returns 100 newest-first rows with the latest time ~1–2 s old, an 8 s observation with fills
+issued zero background History requests, clicking Refresh updated the top row (`5079038` →
+`5079412`), and the manager reports `ready=true`, `errors=0`, `warnings=18`.
 
 The spot, perpetual, options and delivery-futures ledgers are separate OpenRaft services:
 `ledger/` (wire 10, snapshot 14), `perp_ledger/` (wire 8, snapshot 9), `options_ledger/`
@@ -207,8 +236,9 @@ grid-observer/admission controls, #69g Binance-style terminal parity and #69d gr
 and post-stream terminal controls are complete (see `docs/HISTORY.md`), while P2
 control/assurance work (#69e–#69f) stays open. Delivery V1
 follow-ups are tracked explicitly as #66c/#66g; no unblocked P2/P3 item precedes an unblocked P1
-item. The 2026-12-17 live terminal review findings and the 2027-01-01 wallet, history-fallback,
-chart-parity and grid hotfix slices are complete in `docs/HISTORY.md`. Blocked,
+item. The 2026-12-17 live terminal review findings, the 2027-01-01 wallet/history-fallback/
+chart-parity/grid hotfix slices, and the 2027-01-02 projection/audited-repair/scheduled-backup/
+spot-History slices are complete in `docs/HISTORY.md`. Blocked,
 trigger-gated, deferred and forecast work is listed in the non-ranked track after the active table.
 
 **Priority rubric.** `Pri` is the execution priority for the next rounds, not the size of the item
@@ -236,12 +266,12 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 2 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
 | 3 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
 | 4 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
-| 5 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
+| 5 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. 2027-01-02: the quickstart lab has scheduled signed backups for all 11 targets (`match-backup-quickstart`/`-status`; manager `backup ok 11/11 fresh`); the full one-command stop-the-world drill remains open. |
 | 6 | #69e | #69 | P2 | Grid/Control | Grid control plane, lifecycle gates and scale evidence | open | partial | Grid enablement/limits/observer settings and rendering in LedgerService/OrderSystem, replicated spot market-hours/session gate, operator kill-switch drill, capacity/benchmark evidence in docs/PERFORMANCE.md including the persistent per-level child index left by the 2026-12-31 review, snapshot v14 compatibility tests; perp/delivery adapters after spot is proven. |
 | 7 | #69f | #69 | P2 | Grid/Assurance | Public grid API cases and docs sync | open | partial | Implement tests/api/API-GRD-* cases replacing the 12 planned /api/v1/grids* manifest entries; extend docs/API_REFERENCE.md, READMEs, route counts and check-docs.py as routes/frames expand. |
 | 8 | #31 | — | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
 | 9 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
-| 10 | #17 | — | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
+| 10 | #17 | — | P2 | Functional | Archive importer, reconciler and gap-gated reads | partial | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. **2027-01-02:** audited fail-closed `POST /history/repair` landed (exact gap range, non-empty input, `confirm`/`complete`, Lease/fence, `bar_imports`/`bar_revisions` audit; 13 tests). Live missing-input repair returned `409` and wrote `repair-input-rejected`; the four 2026-12-22 input-loss symbols remain `input_incomplete` (`/ready` 503) because spool day 20809 was pruned, until authoritative input/reconciliation exists. |
 | 11 | #25 | — | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core; rule evaluation must not add blocking per-order service hops (use the `#67a`/`#67c` audit). |
 | 12 | #62g | #62 | P2 | Observability | Resilience metrics, alerts and manager degradation truth | partial | yes | Remaining: alerts/panels for quarantine age, history lag/dropped events/bar gaps, BFF probe failures/restarts, pricer source errors/index-feed restarts/stale underlying-mark age and chain 503/fallback request rate, missing-mark warning throttling, worker reconnect failures and terminal data-health/degraded banner state; surface degraded components in manager health instead of green counts; restore the scaled-zero observability stack first. Builds on completed #61m/#64c; coordinates with #15. |
 | 13 | #62h | #62 | P2 | Evidence | Resilience fault-injection and recovery soak suite | open | yes | Scripted OrbStack drills for TDengine unavailable/memory pressure, stale or lost external quote feed, BFF health/probe load, ledger voter roll and ingestor restart; add the 2026-12-17 options chain 503/pricer-outage/stale-underlying drill asserting bounded terminal request fanout, REST/last-good fallback and recovery; assert no silent data loss, bounded logs and clean alerts. Builds on completed #18a/#18b/#64c; coordinates with #62g. |
@@ -255,7 +285,7 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 21 | #61q | #61 | P3 | Ops-Console | Control-plane accessibility, focus and dialog semantics (OPS-17) | open | yes | Role=dialog/aria-modal/focus trap+restore for modals, fix nav aria semantics, add reduced-motion support, wrap tables and improve small-screen behavior. Review OPS-17. |
 | 22 | #61p | #61 | P3 | Ops-Console | Console proxy depth: /ready, metrics summary, pod selection, action-log shipping (OPS-16) | open | yes | Expose selected read-only `/ready`/metrics summaries through the proxy, ship persisted console action logs to an external sink, allow pod selection per process and tighten per-kind whitelists. Review OPS-16. |
 | 23 | #61r | #61 | P3 | Ops-Console | Operator workflow enhancements (OPS-18) | open | yes | Cell overview/health wall, global search/filter, bulk guarded actions with per-item results, change history/rollback, config diff, secret-reference preflight and SSE live updates. Review OPS-18. |
-| 24 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | 2026-12-22 landed: chart overlays/legend/fullscreen/data table, option search/favorites, wallet hide-zero/copy IDs. 2027-01-01 landed: General wallet product-card consolidation, trimmed-event PostgreSQL history fallback, full 1s–1D chart intervals shared across spot and grid, grid MA/EMA/BOLL/VWAP parity with live trade updates, URL `user_id` mirroring, Grid **Live** default filter, and persisted session/build-update Reload flow. Remaining: Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: chart drawings/alerts/multi-layout/compare, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
+| 24 | #60s | #60 | P3 | Trading-UI | Terminal enhancement suite: charting, analytics, order types, MM workflows and options combos | open | partial | 2026-12-22 landed: chart overlays/legend/fullscreen/data table, option search/favorites, wallet hide-zero/copy IDs. 2027-01-01 landed: General wallet product-card consolidation, trimmed-event PostgreSQL history fallback, full 1s–1D chart intervals shared across spot and grid, grid MA/EMA/BOLL/VWAP parity with live trade updates, URL `user_id` mirroring, Grid **Live** default filter, and persisted session/build-update Reload flow. 2027-01-02 landed: spot History 10-column auto-width layout with horizontal scroll, projector zero-timestamp backfill/fallback, and request-based History with no background auto-refresh (`0.5.0-historymanual1`) plus continuous spot user-1 maker fills from the simulator/MM flow. Remaining: Terminal review Phase 3 enhancements plus the 2026-12-17 report backlogs: chart drawings/alerts/multi-layout/compare, depth/heatmap and deeper book levels/grouping presets/show-more levels/cumulative Total-vs-Notional labels/sticky mobile ladder, trade analytics, one-click trading/keyboard submit, order-type parity (STP, trailing, peg, market-to-limit, spot OCO, last-price perp triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin, realized PnL, leverage/margin-mode edit, reduce-only prefill; options partial close/manual exercise when supported), options strategy batch-leg execution/combos, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, per-user/target notification buckets, browser notification/webhook, MM alert grouping/mute/fill-size thresholds/sound coalescing, chart a11y alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting), risk dashboard (net Greeks by expiry, aggregate margin/free collateral/stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization. The 2026-12-17 report backlog is folded into this item. |
 | 25 | #63n | #63 | P3 | Optional | BFF and market-data enhancement suite | open | partial | Remaining optional slices: WebSocket trading API, OCO/order lists, MMP (MMP/pre-margin evaluation coordinates `#67d`), portfolio/SPAN margin views (coordinate #46g D19), richer options risk analytics and full Binance SDK auth/signing (postponed under #37g/#1b), plus 2026-12-17 report protocol backlog: deeper depth defaults, ETag/304 adoption for discovery polling (chain ETag/304 landed under #67h) and options-mark history analytics. Source: interface review §5; live-terminal reports. |
 | 26 | #28 | — | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
 | 27 | #30 | — | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions; evaluate SBE/protobuf edge and compact binary/public-private market-data ideas using the `#67a` attribution, keeping JSON/REST/WS breadth and TLS. |
@@ -269,8 +299,8 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 35 | #67l | #67 | P3 | Performance/Scale | Options-ledger 1M-position apply/risk tail | open | partial | Overlapping apply COW copy 2.59 ms at 100k → 88–152 ms at 1M; 128-contract risk sweep 25.7 → 313.9 ms; snapshot encode 206.9 ms / restore 829.2 ms. Move COW/risk/snapshot work off the apply hot path; target apply p99 ≤100 µs and no >1 ms apply stall at 1M positions. |
 | 36 | #67m | #67 | P3 | Performance/Market-data | Market-data end-to-end latency and fan-out efficiency | open | partial | Current evidence is throughput/bytes/RSS only (158–186k frames/s at 16–64 clients; 4,096×4 mixed 702,258 frames/5 s at ~6.5 cores and 764–969 MiB; public/private ordering median −36 µs) with no publish→Aeron/NATS→WebSocket p50/p99. Add wire-timestamp histograms under load/microburst; target lab p50 ≤500 µs/p99 ≤2 ms and bounded-queue recovery; reduce fan-out copies/CPU. |
 
-The active table is **0 P0 (lab-ranked), 5 P1, 15 P2 and 17 P3** items (37 open items). #62g is
-partial and its note lists only the remaining work. Ranked rows point at the Round-sized work
+The active table is **0 P0 (lab-ranked), 5 P1, 15 P2 and 17 P3** items (37 open items). #17 and
+#62g are partial and their notes list only the remaining work. Ranked rows point at the Round-sized work
 breakdown below for active pieces; Track A #68a and Track B #68b are delivered in
 `docs/HISTORY.md`, with the Track B evidence matrix in
 [`docs/API_FUNCTIONAL_TEST_PLAN.md`](./docs/API_FUNCTIONAL_TEST_PLAN.md) §10.
@@ -615,7 +645,7 @@ Remaining optional/deferred slice:
 Remaining trader-review work is the enhancement suite below; the 2026-12-17 report backlogs are
 folded into #60s.
 
-- **#60s landed slices (2026-12-22 and 2027-01-01; #60s stays open, partial)** — Charting:
+- **#60s landed slices (2026-12-22, 2027-01-01 and 2027-01-02; #60s stays open, partial)** — Charting:
   pure `lib/indicators.ts` MA(7/25)/EMA(12/26)/BOLL(20,2σ)/VWAP calculations, persisted indicator
   toggles, crosshair/last-bar OHLCV legend, mark/index price lines, fullscreen chart, full chart
   interval set (`1s/1m/5m/15m/30m/1H/4H/1D`), recent-bars data-table alternative with chart aria
@@ -626,7 +656,13 @@ folded into #60s.
   product-card consolidation (no embedded wallet panels in trade views) and trimmed-event
   PostgreSQL history fallback; Grid chart historical parity with live feed, independent 24h stats,
   URL `user_id` sync and **Live** default filter; session persistence and build-update Reload notice
-  from #64j.
+  from #64j. The 2027-01-02 spot History slice fixes zero timestamps from deterministic grid child
+  orders/fills (projector backfill + projection-time fallback), gives the ten-column My trades/My
+  orders tables readable auto-width columns in a horizontal scroll wrapper, and keeps History
+  request-based with no background auto-refresh (per user feedback after the `0.5.0-historytime2`
+  live-reload prototype; rolled as `0.5.0-historymanual1`). The spot trade simulator/MM flow now
+  produces continuous user-1 maker fills returned newest-first by `/api/v3/myTrades`. Live-verified:
+  zero background requests during 8 s of fills and one Refresh request updating the top row.
 - **#60s (P3; open, partial)** — review roadmap Phase 3 enhancements plus the 2026-12-17 report backlogs: charting suite (drawings, alerts, multi-layout/compare), depth/heatmap and deeper book levels (20+)/grouping presets/visible depth scale/show-more/cumulative labels/sticky mobile ladder, trade analytics and compare, one-click trading/keyboard submit and remembered preference, order-type parity (STP selector, trailing stop, peg, market-to-limit, spot OCO/bracket, perp last-price triggers/STOP_MARKET/TAKE_PROFIT_MARKET, GTD presets; align ticket support with advertised exchangeInfo types), position management (partial/limit close, inline TP/SL edit, per-position margin add/remove, realized PnL column, leverage/margin-mode editing, reduce-only prefill; options partial close/manual exercise when supported), options combo/strategy batch-leg execution, chain-row amend/cancel hover actions, cross-expiry all view, Greeks toggle/normalization, payoff/exercise/close-at-expiry hints, recent trades/book-depth aggregation, richer history filters/export, expiry countdown/auto-switch/settled history, wallet valuation/export-import/direct perp↔options route progress/optional deposits-withdrawals, notification per-user/target buckets, browser notification/webhook, MM alert grouping/mute/fill-size threshold/sound coalescing, chart accessibility alternatives, MM bulk cancel/select/flatten, quote controls (post-only default, bps offset, mass amend, pause quoting) and risk dashboard (net Greeks by expiry/underlying, aggregate margin/free collateral, stress loss), mobile bottom dock/card rows/calls-puts toggle/landscape; fee-tier preview and localization.
 The 2026-12-17 report backlog is consolidated into this item.
 
@@ -647,7 +683,15 @@ rolled-back placement batches, snapshot resync and checkpoint replay conflict ha
 spot/perp BFF historical query routes (`allOrders`, `myTrades`/`userTrades`, `income`) now read
 append-only PostgreSQL history projections (`spot_order_history`/`spot_fills`;
 `perp_order_history`/`perp_fills`/`perp_transfers`) when `PROJECTION_DATABASE_URL` is configured,
-with the retained-window paths kept as fallback. Remaining projection slices:
+with the retained-window paths kept as fallback. The 2027-01-02 pass added bounded batch lanes
+(`--commit-max-entries` 1024, 4 MiB bytes, 1000 ms age), multi-row journal/entry/fill inserts and
+`jsonb_populate_recordset` table lanes, `spot_fills_user_order_idx`/`perp_fills_user_order_idx`,
+the target-scoped filled-notional join and numeric income cursor, plus
+`0004_backfill_zero_timestamps`/`perp_0003_backfill_zero_timestamps` and projection-time fallback
+for deterministic grid child order/fill timestamps. Rolled `0.5.0-pgbatch1` (projectors/BFF) and
+`0.5.0-historytime1` (projectors); live measurements show checkpoint commits down 903→216/min,
+selected table updates down 8,578→2,742/min, 101-order spot `allOrders` at 55 ms and zero
+zero-timestamp rows remaining. Remaining projection slices:
 
 - **#38b (P1; open)** — Rebuild from journal plus outbox/idempotency, and move projection command/response payload serialization and delta capture off the replicated `apply` path (2026-12-31 review finding 11; coordinate with the external log/WAL tailer design). Done when a full rebuild reproduces the ledger view without projection bookkeeping on the apply hot path.
 - **#38c (P1; open)** — Projector lag/backpressure/health metrics and alerts. Done when lag is visible and a stalled projector alerts.

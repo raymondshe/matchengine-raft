@@ -841,6 +841,23 @@ make pre-restart history look pre-listing. The retention probe reads
 `information_schema.ins_databases.keep` with the reserved column backtick-quoted. Run
 `./scripts/check-30m-rollup.py` (with `TERMINAL_URL`/`SYMBOL` overrides) to compare the live 30m
 klines against the rollup of their traded 5m children.
+Explicit gap repair is `POST /history/repair` on the writable history instance. It accepts
+`{symbol, from_us, to_us, actor, reason, source, path?, confirm, complete}` where `source` is
+`spool` (the retained local spool) or `file` (a JSONL `HistoryTrade` file under the spool
+directory, path-checked without traversal). `confirm` and `complete` must both be true. The
+request is refused with `400`/`409` unless it covers one or more durable open gaps exactly (a
+partial overlap is rejected), the supplied input contains trades inside those gaps, and this
+process still holds the symbol Lease and its durable writer fence. Only the exact gap keys are
+closed; derived `1s`/`1m`/`5m` rows are sealed with `source=archive`, changed existing rows get a
+`bar_revisions` row (`source=repair`), the closing `bar_gaps` detail carries the repair id/actor/
+hash, and `bar_imports` records the audit row (`repair-applied` on success or
+`repair-input-rejected`/`repair-rejected`/`repair-fence-*` on rejected attempts). A missing or
+empty window is rejected and the gaps stay open, so readiness remains fail-closed until
+authoritative input exists. In the OrbStack lab the 2026-12-22 input-loss gaps remain open because
+spool day `20809` was pruned; a missing-input repair attempt returned `409` and recorded
+`repair-input-rejected`, and history `/ready` stays `503` with four `input_incomplete` symbols
+until authoritative trade input is supplied.
+
 With history on, the service derives klines from trades instead of the engine's
 partial `Bar` frames, seeds the WebSocket subscribe replay from the stored rows
 and publishes the same unchanged `kline` payloads. A writable history service is

@@ -23,6 +23,15 @@ struct Opt {
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 200)]
     poll_ms: u64,
+    /// Maximum feed entries buffered into one PostgreSQL transaction.
+    #[arg(long, default_value_t = 1024)]
+    commit_max_entries: usize,
+    /// Approximate buffered bytes that force one PostgreSQL transaction.
+    #[arg(long, default_value_t = 4 * 1024 * 1024)]
+    commit_max_bytes: usize,
+    /// Maximum age of buffered entries before one PostgreSQL transaction.
+    #[arg(long, default_value_t = 1000)]
+    commit_max_age_ms: u64,
     /// Apply migrations and print the checkpoint, then exit.
     #[arg(long)]
     migrate_only: bool,
@@ -48,6 +57,14 @@ async fn run() -> anyhow::Result<()> {
         "--batch-size must be 1..=4096"
     );
     anyhow::ensure!(opt.poll_ms > 0, "--poll-ms must be positive");
+    anyhow::ensure!(
+        opt.commit_max_entries > 0,
+        "--commit-max-entries must be positive"
+    );
+    anyhow::ensure!(
+        opt.commit_max_bytes > 0,
+        "--commit-max-bytes must be positive"
+    );
 
     if opt.migrate_only {
         let mut client = projector::connect(&opt.database_url)
@@ -104,6 +121,9 @@ async fn run() -> anyhow::Result<()> {
         stream: opt.stream.clone(),
         batch_size: opt.batch_size,
         poll_ms: opt.poll_ms,
+        commit_max_entries: opt.commit_max_entries,
+        commit_max_bytes: opt.commit_max_bytes,
+        commit_max_age_ms: opt.commit_max_age_ms,
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(projector::run(

@@ -607,6 +607,23 @@ PostgreSQL。配置 `PROJECTION_DATABASE_URL` 后，BFF 的 `/api/v3/allOrders`�
 `/fapi/v1/allOrders`、`/fapi/v1/userTrades` 和 `/fapi/v1/income` 由 keyset 分页 SQL 历史提供；
 未配置时回退到内存保留窗口。
 
+**PostgreSQL 历史与 2027-01-02 运维状态。** 两个 projector 采用有界批提交
+（`--commit-max-entries` 1024、4 MiB 字节、1000 ms 年龄）与按表合并写入，并配有按订单的
+成交索引（`spot_fills_user_order_idx` / `perp_fills_user_order_idx`）、带 `target_id` 的现货
+成交量查询和数值型 income 游标。确定性网格子订单可能记录 0 时间戳；projector 会从 journal
+提交时间回填既有订单/成交历史，并对新的 0 时间戳使用投影时间，因此终端历史始终显示有效时间。
+终端十列 History 表格在横向滚动容器中按可读宽度显示；History 仅在打开、切换筛选或显式点击
+**Refresh** 时请求，不做后台轮询。现货交易模拟器改为按盘口最优价交替发送可成交 IOC 单，
+实验环境现货做市商报价位于竞争网格价差之内，因此 user 1 持续产生现货 maker 成交并由
+`/api/v3/myTrades?symbol=gbpusd&userId=1` 按最新优先返回。`delivery-mark` 例行 checkpoint/publish 日志降为
+DEBUG，生命周期/失败恢复保持 INFO/WARN；`perp-dispatcher` 提供 `/health`/`/ready`/`/metrics`
+拒单原因计数，预期 crossing 拒单记 INFO，其他异常拒单保持 WARN；`liquidity-rs` 做市 bot 采用
+有界长轮询与轻量状态对账，BFF 准入请求约减半并消除未知订单改单 400。OrbStack quickstart
+实验环境为全部 11 个目标运行定时签名备份（manager 健康检查 `backup ok 11/11 fresh`）；专用
+历史服务提供审计化、fail-closed 的 `POST /history/repair`（精确缺口、非空输入、
+`confirm`/`complete`、Lease/fence、`bar_imports`/`bar_revisions` 审计）；2026-12-22 四个输入
+缺失标的仍未关闭（`/ready` 保持 503），直到有权威输入。
+
 <a name="快速开始"></a>
 ## 🚀 快速开始
 

@@ -100,8 +100,13 @@ history into its own `perp_*` tables (`perp_ledger_journal`, `perp_ledger_entrie
 `perp_projector_checkpoint`, `perp_order_history`, `perp_fills`, `perp_transfers`) with the same
 transactional checkpoint/idempotency contract as the spot projector. History is append-only: a
 snapshot resync upserts retained orders/transfers without deleting fills. Resync reassembles
-4 MiB `ProjectionSnapshot` chunks backed by an encoded-snapshot cache, and row writes are
-pipelined in bounded 32-row groups inside the checkpoint transaction. Run it with
+4 MiB `ProjectionSnapshot` chunks backed by an encoded-snapshot cache. Feed pages are accumulated
+into a bounded commit batch (`--commit-max-entries` 1024, `--commit-max-bytes` 4 MiB,
+`--commit-max-age-ms` 1000); repeated order/fill/transfer keys collapse to their final value and
+sequence, and each table lane is written with one `jsonb_populate_recordset` statement per
+500-row chunk inside the checkpoint transaction. The per-key `perp_fills_user_order_idx` migration
+bounds per-order fill lookups, and `perp_0003_backfill_zero_timestamps.sql` plus the projector
+fallback replace zero order/fill timestamps with journal commit/projection time. Run it with
 `PROJECTOR_DATABASE_URL`/`--database-url` and `--ledger-addr`; the BFF uses the resulting
 tables when `PROJECTION_DATABASE_URL` is set. Journal rebuild, lag metrics, reconciliation and
 backup/failover remain TODO #38b–#38e/#39c.
@@ -318,7 +323,12 @@ backup/failover remain TODO #38b–#38e/#39c.
   and volume. The retained router binding is readable as `Read` key
   `binding:<target>:<sequence>` (including after a terminal order leaves the
   live sequence map), which the BFF private stream uses to normalize desk
-  `ORDER_TRADE_UPDATE` frames.
+  `ORDER_TRADE_UPDATE` frames. Optional `--status-addr` serves `/health`,
+  `/ready` and Prometheus `/metrics` (`perp_dispatcher_*`, including
+  `rejected_total`, `rejected_unexpected_total`, and dedicated
+  `rejected_amend_would_cross_total`/`rejected_post_only_would_cross_total`
+  counters). Expected `AmendWouldCross`/`PostOnlyWouldCross` rejections log at
+  INFO; every other engine rejection stays at WARN.
 - **Ingestor:** `perp-ingestor` consumes the engine event log through the gRPC
   `MatchEngineApi.Events` RPC, converts `MatchEvent` pages to `ApplyPerpEvents`
   and persists the cursor. Its event client follows `leader-addr` redirect
@@ -480,7 +490,8 @@ Dispatcher (sole engine writer) and ingestor (ordered fills → positions):
 cargo run --bin perp-dispatcher -- \
   --ledger-addr 127.0.0.1:7200 \
   --engine 1=127.0.0.1:21003=1 \
-  --cell 0
+  --cell 0 \
+  --status-addr 127.0.0.1:7202
 
 cargo run --bin perp-ingestor -- \
   --ledger-addr 127.0.0.1:7200 \

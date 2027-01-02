@@ -545,7 +545,16 @@ The ledger state machine records one projection entry per applied sequence with 
 the rollback rewrites the entries emitted by that batch to carry the restored post-rollback row
 values, so the projector never writes phantom orders, holds or outbox rows. `projector` (built
 from this crate) tails `ProjectionFeed` after the checkpoint and writes the journal rows, all
-deltas and the new checkpoint in one transaction, pipelining row writes in bounded 32-row groups.
+deltas and the new checkpoint in one transaction. Feed pages are accumulated into a bounded
+commit batch (`--commit-max-entries` 1024, `--commit-max-bytes` 4 MiB,
+`--commit-max-age-ms` 1000) so the small pages observed under light load do not each pay a
+commit. Within a batch, repeated row keys collapse to their final value and sequence; each table
+lane is written with one `jsonb_populate_recordset` statement per 500-row chunk, while journal,
+entry and fill rows use multi-row inserts. The per-key `spot_fills_user_order_idx` migration also
+bounds `myTrades?orderId=` lookups to one engine order sequence. Deterministic paths such as grid
+child orders can record timestamp 0; `0004_backfill_zero_timestamps.sql` backfills existing order
+and fill history from the journal's commit time, and the projector uses projection time as the
+fallback for future zero-timestamp rows (preserving the first nonzero timestamp on upsert).
 Feed pages are entry- and byte-bounded
 (32 MiB soft budget, one oversized entry still makes progress) so a legal page stays under the
 64 MiB ledger gRPC message limit. Transactions take a per-stream advisory lock and re-read the
@@ -566,7 +575,8 @@ the snapshot sequence until the #38b journal rebuild slice lands.
 
 `ledger/tests/projector_postgres.rs` exercises the schema and transaction path against a live
 PostgreSQL when `PROJECTOR_TEST_POSTGRES_URL` is set (no-op otherwise), including rollback
-atomicity, replay conflict, snapshot resync and exact decimals.
+atomicity, replay conflict, snapshot resync and exact decimals. The history read integration test
+in `order_system` uses the same environment variable.
 
 ```shell
 # Apply migrations and print the checkpoint.

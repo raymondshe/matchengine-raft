@@ -19,7 +19,7 @@ use crate::model::{
     Phase, RouteState, SymbolDeployment, SymbolShard, TradingSymbol, dns_label,
     option_expiry_phase,
 };
-use crate::operator::{Observations, OptionLedgerObservation};
+use crate::operator::{Observations, OptionLedgerObservation, PerpLedgerObservation};
 use crate::reconcile::MarketDataObservation;
 use crate::store::Catalog;
 
@@ -46,6 +46,7 @@ pub fn project(
     observations: &Observations,
     market_data: &BTreeMap<String, MarketDataObservation>,
     option_ledger: &BTreeMap<String, OptionLedgerObservation>,
+    delivery_ledger: &BTreeMap<String, PerpLedgerObservation>,
     existing: &BTreeMap<String, LiveContract>,
     now_ms: u64,
 ) -> Vec<LiveContractUpdate> {
@@ -54,6 +55,7 @@ pub fn project(
         observations,
         market_data,
         option_ledger,
+        delivery_ledger,
         existing,
         now_ms,
     )
@@ -66,6 +68,7 @@ pub fn project_with_current(
     observations: &Observations,
     market_data: &BTreeMap<String, MarketDataObservation>,
     option_ledger: &BTreeMap<String, OptionLedgerObservation>,
+    delivery_ledger: &BTreeMap<String, PerpLedgerObservation>,
     existing: &BTreeMap<String, LiveContract>,
     now_ms: u64,
 ) -> Projection {
@@ -289,8 +292,13 @@ pub fn project_with_current(
                 || deployment.is_some_and(|deployment| {
                     deployment.spec.desired_state == DeploymentState::Disabled
                 });
-            let phase = delivery_contract_phase(contract, disabled, engine_ready, feed_ready);
-            let reason = delivery_phase_message(contract, phase, disabled);
+            let ledger_phase = delivery_ledger
+                .get(&service.name)
+                .and_then(|observation| observation.ledger_contracts.get(&contract.contract))
+                .and_then(|status| delivery_phase_from_ledger(status));
+            let phase =
+                delivery_contract_phase(contract, ledger_phase, disabled, engine_ready, feed_ready);
+            let reason = delivery_phase_message(phase, disabled);
             let terms = delivery_terms(symbol, contract);
             let family = crate::model::delivery_display_symbol(
                 &symbol.spec.base.code,
@@ -1059,8 +1067,25 @@ fn option_terms(
     }
 }
 
+/// Parse the replicated delivery ledger status from its console summary.
+/// Delivery statuses serialize as PascalCase (`CloseOnly`, `ExpiryHalt`), so
+/// normalize both those and their lowercase wire spellings.
+fn delivery_phase_from_ledger(status: &str) -> Option<LiveContractPhase> {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "listed" => Some(LiveContractPhase::Ready),
+        "trading" => Some(LiveContractPhase::Trading),
+        "closeonly" | "close_only" => Some(LiveContractPhase::CloseOnly),
+        "expiryhalt" | "expiry_halt" | "expired" => Some(LiveContractPhase::Expired),
+        "settling" => Some(LiveContractPhase::Settling),
+        "settled" => Some(LiveContractPhase::Settled),
+        "delisted" => Some(LiveContractPhase::Delisted),
+        _ => None,
+    }
+}
+
 fn delivery_contract_phase(
     contract: &crate::model::DeliveryContractSpec,
+    ledger: Option<LiveContractPhase>,
     disabled: bool,
     engine_ready: bool,
     feed_ready: bool,
@@ -1068,13 +1093,7 @@ fn delivery_contract_phase(
     if disabled {
         return LiveContractPhase::Delisted;
     }
-    if !engine_ready {
-        return LiveContractPhase::Initializing;
-    }
-    if !feed_ready {
-        return LiveContractPhase::FeedPending;
-    }
-    match contract.status {
+    let configured = match contract.status {
         crate::model::DeliveryContractStatus::Listed => LiveContractPhase::Ready,
         crate::model::DeliveryContractStatus::Trading => LiveContractPhase::Trading,
         crate::model::DeliveryContractStatus::CloseOnly => LiveContractPhase::CloseOnly,
@@ -1082,25 +1101,30 @@ fn delivery_contract_phase(
         crate::model::DeliveryContractStatus::Settling => LiveContractPhase::Settling,
         crate::model::DeliveryContractStatus::Settled => LiveContractPhase::Settled,
         crate::model::DeliveryContractStatus::Delisted => LiveContractPhase::Delisted,
+    };
+    // The desired CR spec is only the initial lifecycle. Once the expiry worker
+    // advances the replicated contract, that observed phase is authoritative
+    // and must not be regressed to `trading` by the stale spec.
+    let lifecycle = ledger.unwrap_or(configured);
+    if phase_is_closed(lifecycle) {
+        return lifecycle;
     }
+    if !engine_ready {
+        return LiveContractPhase::Initializing;
+    }
+    if !feed_ready {
+        return LiveContractPhase::FeedPending;
+    }
+    lifecycle
 }
 
-fn delivery_phase_message(
-    contract: &crate::model::DeliveryContractSpec,
-    phase: LiveContractPhase,
-    disabled: bool,
-) -> String {
+fn delivery_phase_message(phase: LiveContractPhase, disabled: bool) -> String {
     match phase {
         LiveContractPhase::Delisted if disabled => "deployment disabled".to_string(),
         LiveContractPhase::Initializing => "engine not ready".to_string(),
         LiveContractPhase::FeedPending => "market data not ready".to_string(),
-        LiveContractPhase::Ready | LiveContractPhase::Trading => {
-            if contract.status == crate::model::DeliveryContractStatus::Listed {
-                "listed; waiting for trading".to_string()
-            } else {
-                "trading".to_string()
-            }
-        }
+        LiveContractPhase::Ready => "listed; waiting for trading".to_string(),
+        LiveContractPhase::Trading => "trading".to_string(),
         LiveContractPhase::CloseOnly => "close only".to_string(),
         LiveContractPhase::Expired => "expiry halt; settlement pending".to_string(),
         LiveContractPhase::Settling => "settling".to_string(),
@@ -1348,6 +1372,115 @@ mod tests {
         assert_ne!(
             option_family("QQQ", "qqq-261225"),
             option_family("QQQ", "qqq-261226")
+        );
+    }
+
+    fn delivery_contract(status: &str) -> crate::model::DeliveryContractSpec {
+        serde_json::from_value(serde_json::json!({
+            "symbol": "btcusd-270326",
+            "expiryTs": 1_806_048_000_000u64,
+            "status": status,
+        }))
+        .expect("delivery contract fixture")
+    }
+
+    #[test]
+    fn delivery_ledger_status_is_parsed_from_console_summary_spellings() {
+        for (status, expected) in [
+            ("Listed", LiveContractPhase::Ready),
+            ("Trading", LiveContractPhase::Trading),
+            ("CloseOnly", LiveContractPhase::CloseOnly),
+            ("close_only", LiveContractPhase::CloseOnly),
+            ("ExpiryHalt", LiveContractPhase::Expired),
+            ("expiry_halt", LiveContractPhase::Expired),
+            ("Settling", LiveContractPhase::Settling),
+            ("Settled", LiveContractPhase::Settled),
+            ("Delisted", LiveContractPhase::Delisted),
+        ] {
+            assert_eq!(
+                delivery_phase_from_ledger(status),
+                Some(expected),
+                "{status}"
+            );
+        }
+        assert_eq!(delivery_phase_from_ledger("unknown"), None);
+    }
+
+    #[test]
+    fn delivery_phase_never_regresses_to_a_stale_spec_status() {
+        let contract = delivery_contract("Trading");
+        assert_eq!(
+            delivery_contract_phase(
+                &contract,
+                Some(LiveContractPhase::Delisted),
+                false,
+                true,
+                true,
+            ),
+            LiveContractPhase::Delisted
+        );
+        assert_eq!(
+            delivery_contract_phase(
+                &contract,
+                Some(LiveContractPhase::CloseOnly),
+                false,
+                true,
+                true,
+            ),
+            LiveContractPhase::CloseOnly
+        );
+        assert_eq!(
+            delivery_contract_phase(
+                &contract,
+                Some(LiveContractPhase::Trading),
+                false,
+                true,
+                true,
+            ),
+            LiveContractPhase::Trading
+        );
+        assert_eq!(
+            delivery_phase_message(LiveContractPhase::Delisted, false),
+            "delisted"
+        );
+    }
+
+    #[test]
+    fn delivery_phase_keeps_engine_and_feed_readiness_until_lifecycle_progresses() {
+        let contract = delivery_contract("Trading");
+        assert_eq!(
+            delivery_contract_phase(&contract, None, false, false, true),
+            LiveContractPhase::Initializing
+        );
+        assert_eq!(
+            delivery_contract_phase(&contract, None, false, true, false),
+            LiveContractPhase::FeedPending
+        );
+        assert_eq!(
+            delivery_contract_phase(&contract, None, false, true, true),
+            LiveContractPhase::Trading
+        );
+        // A terminal ledger phase is reported even while the engine is down;
+        // otherwise a delisted contract could fall back to "initializing".
+        assert_eq!(
+            delivery_contract_phase(
+                &contract,
+                Some(LiveContractPhase::Delisted),
+                false,
+                false,
+                false,
+            ),
+            LiveContractPhase::Delisted
+        );
+        assert_eq!(
+            delivery_contract_phase(
+                &contract,
+                Some(LiveContractPhase::Trading),
+                true,
+                true,
+                true,
+            ),
+            LiveContractPhase::Delisted
         );
     }
 }

@@ -2,6 +2,142 @@
 
 Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git log -- TODO.md` preserves the full inline record from earlier revisions.
 
+- **2027-01-02 — OrbStack log-review follow-ups, scheduled backups, audited history repair and spot terminal History fix (rolled).**
+  - **Log-review follow-ups:** `delivery-mark` routine checkpoint/publish lines are DEBUG with
+    lifecycle/failure/recovery at INFO/WARN (`matchengine-delivery-ledger:0.5.0-logreview5`; tests
+    capture DEBUG vs INFO output). `perp-dispatcher` exposes optional `--status-addr`
+    `/health`/`/ready`/`/metrics` rejection-reason counters and logs expected
+    `AmendWouldCross`/`PostOnlyWouldCross` at INFO while unexpected rejections remain WARN
+    (`matchengine-perp-ledger:0.5.0-logreview5`; live metrics `amended_total=5884`,
+    `rejected_total=4`, `unexpected=2`, `post_only_would_cross=2`). `liquidity-rs` bots use bounded
+    BFF long-polls, settled-response handling, intent-poll backoff, dead/quarantined completion
+    and lightweight status reconciliation (uncommitted sibling-repo changes, 150 tests; BFF
+    admitted rate ~95–107/s → ~55–59/s; options amend 400s ~29/min → 0). Operator, perp/delivery
+    ledgers and history service rolled on `0.5.0-logreview5`; manager pod remains
+    `0.5.0-perfarch1` (operator carries the lease-renewal retry/45 s default).
+  - **Scheduled backups and audited repair:** the OrbStack quickstart lab runs daily signed
+    create/verify/drill/publish and hourly freshness CronJobs for all 11 targets
+    (`match-backup-quickstart`/`-status`, manager health `backup ok 11/11 fresh`). The history
+    service exposes audited fail-closed `POST /history/repair` (exact gap coverage, non-empty
+    input, `confirm`/`complete`, current Lease/fence, `bar_imports`/`bar_revisions` audit; 13
+    tests, README). Live missing-input repair returned `409`, kept gaps open and recorded
+    `repair-input-rejected` with SHA-256; the 2026-12-22 gaps remain open because spool day 20809
+    was pruned (four `input_incomplete` symbols, history `/ready` 503).
+  - **Terminal History fix:** deterministic grid child orders/fills could record timestamp 0. Both
+    projectors now backfill existing rows from journal commit time
+    (`ledger/migrations/0004_backfill_zero_timestamps.sql`,
+    `perp_ledger/migrations/perp_0003_backfill_zero_timestamps.sql`), fall back to projection time
+    for new zero timestamps and preserve the first nonzero timestamp on upsert (fallback/overflow
+    unit tests). Four projectors rolled on `0.5.0-historytime1`; live zero-timestamp counts are
+    0/0/0/0 and `myTrades` returns valid times. The terminal's ten-column History tables now use
+    auto layout inside a horizontal scroll wrapper instead of the orders table's six fixed tracks.
+    History stays request-based: the `0.5.0-historytime2` coalesced live-reload prototype was
+    removed after user feedback about backend overhead, so the table loads on open/scope change or
+    an explicit **Refresh** click only (`matchengine-trading-terminal:0.5.0-historymanual1`). The
+    user-1 spot history gap was also a fill-flow issue: `liquidity-rs`'s spot trade simulator now
+    sends alternating marketable IOC orders at the live BBO instead of self-contained account-5
+    round trips, and the lab spot market maker quotes with `MM_HALF_SPREAD=0.0001` inside the
+    competing user-1000 grid spread, so user 1 receives continuous maker fills. Verified live:
+    `/api/v3/myTrades?symbol=gbpusd&userId=1&limit=100` returns 100 newest-first rows with times
+    ~1–2 s old; an 8 s observation of open History during ongoing fills issued zero background
+    `myTrades` requests; clicking Refresh issued one request and updated the top row (`5079038` →
+    `5079412`); all ten columns have positive width (table 640 px in a 472 px scroll region).
+    Manager health `ready=true`, `errors=0`, `warnings=18`; full report in
+    [`reports/orbstack-log-review-followup-2027-01-02.md`](../reports/orbstack-log-review-followup-2027-01-02.md).
+  - **Checks:** ledger, perp-ledger, order-system, delivery-ledger, market-data and control-plane
+    fmt/clippy/tests pass; perp-ledger 100k SLO bench passes
+    (`decision_p99=62.79us`, `drain=698.47ms`); Rust 1.95.0 MSRV checks pass for shared, engine,
+    control plane, delivery ledger and grid-core; `trading_terminal` check/tests/build; sibling
+    `liquidity-rs` fmt/clippy/150 tests; `scripts/check-docs.py`, `scripts/check-pins.py` and
+    `git diff --check`.
+
+- **2027-01-02 — PostgreSQL projection read/write optimization: batched projector lanes and indexed history reads (rolled).**
+  - **Baseline and review:** a 60-second live window inserted 7,371 journal rows through only 903
+    projector checkpoint transactions (8.16 rows/transaction) and 8,578 updates across the selected
+    current-state/history/checkpoint tables; the database also measured 34.0 commits/s. The BFF's
+    spot `allOrders` filled-notional subquery omitted `target_id` and could not use
+    `spot_fills_order_idx`, making a 101-order query time out at 10 s. Per-order fill lookups were
+    167.3 ms / 4,407 buffer hits at spot and 1,909.8 ms / ~1,596 reads at perp because no
+    user/order-sequence index existed; the income cursor concatenated and `lpad`ed text, preventing
+    an index bound. The audit also found low-use current-state indexes, duplicate
+    `ledger_orders`/`order_intents` writes, ~7 GB of journal/entry retention, a 2 GiB PVC declaration
+    over an 8.8 GB data directory, and leftover integration streams (`reports/postgres-projection-optimization-2027-01-02.md`).
+  - **Write path:** added `ledger/src/projector_batch.rs` and `perp_ledger/src/projector_batch.rs`,
+    adapting the queue-of-queues pattern to a bounded L0 page accumulator and collapsed per-table L1
+    lanes. Projectors commit a batch at `--commit-max-entries 1024`, approximate
+    `--commit-max-bytes 4194304` or `--commit-max-age-ms 1000`; repeated keys retain only the final
+    row and sequence. Journal, entry and fill rows use multi-row inserts; current-state and history
+    upserts use one `jsonb_populate_recordset` statement per lane per 500-row chunk, with explicit
+    batched deletes for tombstones. Checkpoint, journal idempotency and payload-hash conflict
+    detection remain in the same transaction under the stream advisory lock. Added
+    `spot_fills_user_order_idx` and `perp_fills_user_order_idx` migrations and exposed the batch
+    flags in both projectors and all four quickstart projector Deployments.
+  - **Read path:** the spot filled-notional subquery now includes `f.target_id = o.target_id`; the
+    income cursor is parsed into numeric `time_ms`/`trade_id` and applied as an index-friendly bound
+    plus numeric tie-break. Fixed the env-gated spot fill fixture to assign distinct order sequences
+    as its assertions intended and updated the queue/ledger/perp-ledger docs.
+  - **Checks:** PostgreSQL 16 integration tests for both projectors and the BFF history store
+    (rollback, replay/payload conflict, snapshot replacement, idempotent replay, exact decimals)
+    passed against a local pinned container. Ledger 187, perp-ledger 174 and order-system 256 tests
+    (2 env-gated ignored, plus drain) passed with fmt/clippy; the control plane passed 485 library
+    tests plus its CLI, backup and 21 quickstart tests, fmt/clippy, Rust 1.95 check and all four
+    kustomize renders. Rust 1.95 checks passed for ledger, perp-ledger and order-system;
+    `scripts/check-docs.py`, `scripts/check-pins.py` and `git diff --check` pass.
+  - **Rollout and live verification:** built and tagged `matchengine-ledger`, `matchengine-perp-ledger`
+    and `matchengine-order-system` as `0.5.0-pgbatch1`; patched the four raw projectors directly and
+    upgraded the BFF through the manager API. All four projectors and three BFF replicas are Ready on
+    the new images with zero restarts; manager health is `ready=true`, `errors=0`, warnings 18,
+    operator ok and 17/17 watches. Both indexes exist (spot 38 MB, perp 18 MB); startup migration
+    briefly blocked fill writes for ~10 s before all projectors reconnected. In a second 60-second
+    window journal volume rose 7,371→7,585 rows while checkpoint commits fell 903→216/min (-76.1%)
+    and rows per transaction rose 8.16→35.1; selected table updates fell 8,578→2,742/min (-68.0%).
+    Live plans: 101-order spot `allOrders` 55.0 ms; spot per-order fills 0.160 ms/41 buffers; perp
+    per-order fills 0.200 ms/182 buffers; the income plan now uses `perp_fills_user_time_idx` with a
+    `time_ms <=` index condition. Live BFF calls returned 200 for 101 allOrders rows, 2 spot
+    order-filtered fills, 2 perp order-filtered fills, and 50 income rows with a next cursor (the
+    second income page had no overlap). Follow-ups: prepared BFF statements, HOT/fillfactor tuning,
+    duplicate-table and low-use-index decisions, journal retention, PostgreSQL capacity sizing,
+    test-stream cleanup, and a non-blocking `CREATE INDEX CONCURRENTLY` migration path.
+
+- **2027-01-02 — OrbStack 8-hour log review: delivery lifecycle projection and terminal access-log volume (rolled).**
+  - **Window and findings:** reviewed 2027-01-01 15:49–23:49 UTC across all pods, events, pod top and
+    service health (original untracked 8-hour note; outcomes superseded by
+    [`reports/orbstack-log-review-followup-2027-01-02.md`](../reports/orbstack-log-review-followup-2027-01-02.md)). 64/64 pods were Ready with no
+    Warning/Error events and no restarts; node CPU was ~8% and memory ~80%. The 339 WARN lines were
+    295 expected perp bot amend/post-only rejects, 24 OpenRaft heartbeat timeouts, 15 perp
+    mark-source failures and 5 delivery mark warnings; the one TDengine ERROR was a benign
+    `sync-timer` line. The terminal handled **20,063 requests in 199.74 s (~100.44 req/s)**, mostly
+    local maker polls, and rotated its pod log after 199.74 s (~4.8 MB). The dedicated history
+    service remained fail-closed over four 2026-12-22 input-loss gaps (`ready=false`, four
+    `input_incomplete` symbols; active 270326 bars unsealed) and was left open for an explicit
+    replay/repair path.
+  - **Delivery lifecycle fix:** the replicated ledger had settled and delisted both 2026-12-25
+    delivery contracts, but the operator's `LiveContract` projected the desired CR spec status
+    (`trading`), the BFF preferred that stale target phase, and the terminal ticket only checked
+    `phase`. Delivery observations now carry replicated console contract statuses; `LiveContract`
+    and per-contract `MarketDataRegistration.contract.phase` use the observed lifecycle (spec only
+    as fallback), `render_delivery_ledger_service_with_live` feeds the registration renderer, the BFF
+    gives live terminal statuses priority over stale targets and applies effective trading-status
+    time gates, and the terminal ticket falls back to a blocked `tradingStatus`. After rollout both
+    261225 contracts report `status=delisted`, `phase=delisted`, `tradingStatus=EXPIRED`; both 270326
+    contracts remain `trading`.
+  - **Terminal access logs:** nginx now maps `$status` and keeps only 4xx/5xx access entries
+    (`/healthz` remains off). Nginx config passed `nginx -t`; a live container logged a 404 and 502
+    while suppressing 200s. In the lab, the final 90-second check contained only 400/409 entries and
+    a 30-second measurement grew by 3,426 bytes (114 B/s), versus roughly 24 KB/s before.
+  - **Checks:** `order_system` fmt/clippy and 257 tests (2 ignored); `k8s_control_plane` fmt/clippy,
+    **485** lib tests, CLI/backup suites and 21 quickstart tests, including new billboard and delivery
+    registration phase tests, plus Rust 1.95 check; `trading_terminal` check/tests/build and the new
+    nginx access-log test; `check-docs.py`, `check-pins.py` and `git diff --check`.
+  - **Rollout:** built `0.5.0-logreview2` for the BFF and terminal and rolled them through the manager
+    upgrade APIs (BFF 3/3 Ready under HPA, terminal 1/1 Ready, zero restarts); built
+    `matchengine-k8s-control-plane:0.5.0-logreview2` and then `0.5.0-logreview3` and rolled
+    `quickstart-operator` (final pod holds the Lease, zero restarts, no reconcile error). Manager
+    health reports `ready=true`, `errors=0`, `warnings=18`, 17/17 CRD watches; all 65 pods Ready.
+    The operator logged no errors/warnings after the final roll. Open follow-ups: history replay/repair,
+    11 backup targets unconfigured, delivery-mark per-tick INFO logs (96.2% of delivery worker lines),
+    and expected perp crossing rejections still at WARN.
+
 - **2027-01-01 — History writer SQL path optimization (rolled `matchengine-marketdata:0.5.0-sqlopt2`).**
   - **Finding:** after `0.5.0-histfix1` restored the history writer, steady-state TDengine traffic was ~48–51 SQL requests/s (two `bar_state` fence SELECTs per upsert, three bar inserts per active symbol/tick, and one checkpoint insert per symbol/tick), consuming ~380–500m TDengine CPU under host liquidity-bot load. The previous lower CPU baseline had coincided with the fenced writer writing nothing for ~18 h, not a healthy steady state.
   - **Owned fence fast path:** startup, dynamic add and Lease recovery/uncertainty use durable fence checks; the Lease manager now exposes an uncertainty generation bumped on renewal failure/timeout, holder loss or renewed ownership. Every symbol is marked for fence recheck before its next write; the flush tick performs one pre-check and one post-check per symbol across all pending intervals, while a healthy verified Lease uses plain `upsert_owned`/owned upserts without per-write fence SELECTs. `upsert_fenced` remains the split-brain/REST-tail path.

@@ -4,7 +4,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { humanizeDeskError, isTargetClosedError } from "../src/lib/deskErrors";
-import { phaseBlockedBanner, phaseBlocksTrading } from "../src/lib/marketPhase";
+import {
+  effectiveMarketPhase,
+  phaseBlockedBanner,
+  phaseBlocksTrading,
+} from "../src/lib/marketPhase";
 
 test("ledger target_closed is humanized and still detected", () => {
   const error = new Error("target_closed");
@@ -53,4 +57,19 @@ test("a closed spot gate blocks trading and renders a clear banner", () => {
   );
   assert.equal(phaseBlockedBanner("trading", false), null);
   assert.match(phaseBlockedBanner("unavailable", true) ?? "", /Reduce-only closes may be available/);
+});
+
+test("the ticket gate honors trading status when the target phase is stale", () => {
+  assert.equal(effectiveMarketPhase("trading", "EXPIRED"), "EXPIRED");
+  assert.equal(effectiveMarketPhase("trading", "HALTED"), "HALTED");
+  assert.equal(effectiveMarketPhase("trading", "TRADING"), "TRADING");
+  assert.equal(effectiveMarketPhase("trading", undefined), undefined);
+  // A blocking lifecycle phase wins over a permissive readiness status.
+  assert.equal(effectiveMarketPhase("initializing", "TRADING"), "initializing");
+  assert.equal(effectiveMarketPhase("unavailable", "TRADING"), "unavailable");
+  assert.equal(phaseBlocksTrading(effectiveMarketPhase("trading", "EXPIRED")), true);
+  assert.match(
+    phaseBlockedBanner(effectiveMarketPhase("trading", "CLOSE_ONLY"), false) ?? "",
+    /close-only/,
+  );
 });

@@ -164,6 +164,8 @@ pub struct HistoryRuntime {
     pub status: HistoryStatus,
     /// Lease control handle for dynamic symbols; `None` without Leases.
     pub lease_handle: Option<LeaseHandle>,
+    /// Durable fencing token allocated by this writer process.
+    pub fence: u64,
     handle: JoinHandle<()>,
     spool: JoinHandle<()>,
     maintenance: JoinHandle<()>,
@@ -1117,6 +1119,7 @@ pub async fn start(
         store,
         status: history_status,
         lease_handle,
+        fence: writer_fence,
         handle,
         spool: spool_task,
         maintenance,

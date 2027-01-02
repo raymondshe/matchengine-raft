@@ -256,74 +256,7 @@ impl TradeSpool {
         to_ms: Option<u64>,
         through: Option<(u64, u32)>,
     ) -> std::io::Result<Vec<HistoryTrade>> {
-        let dir = self.dir.join(history_table_name(symbol));
-        let mut files = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|value| value.to_str()) != Some("trades") {
-                    continue;
-                }
-                if let (Some(from), Some(to)) = (from_ms, to_ms) {
-                    let Some(day) = spool_file_day(&path) else {
-                        continue;
-                    };
-                    let file_start = day.saturating_mul(DAY_MS);
-                    let file_end = file_start.saturating_add(DAY_MS);
-                    if file_end <= from || file_start >= to {
-                        continue;
-                    }
-                }
-                files.push(path);
-            }
-        }
-        files.sort();
-        let mut by_position: BTreeMap<(u64, u32), HistoryTrade> = BTreeMap::new();
-        for path in files {
-            let file = File::open(&path)?;
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let read = reader.read_line(&mut line)?;
-                if read == 0 {
-                    break;
-                }
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let trade: HistoryTrade = match serde_json::from_str(&line) {
-                    Ok(trade) => trade,
-                    Err(error) if !line.ends_with('\n') => {
-                        // A replacement pod can observe the last append after
-                        // the JSON bytes but before the newline. That record is
-                        // incomplete for replay; the next restart repairs it.
-                        tracing::warn!(
-                            %error,
-                            path = %path.display(),
-                            "ignoring torn spool tail"
-                        );
-                        break;
-                    }
-                    Err(error) => {
-                        return Err(std::io::Error::other(format!(
-                            "invalid spool record in {}: {error}",
-                            path.display()
-                        )));
-                    }
-                };
-                if from_ms.is_some_and(|from| trade.ts_ms < from)
-                    || to_ms.is_some_and(|to| trade.ts_ms >= to)
-                    || through.is_some_and(|cursor| (trade.log_index, trade.ordinal) > cursor)
-                {
-                    continue;
-                }
-                by_position
-                    .entry((trade.log_index, trade.ordinal))
-                    .or_insert(trade);
-            }
-        }
-        Ok(by_position.into_values().collect())
+        read_spool_range(&self.dir, symbol, from_ms, to_ms, through)
     }
 
     /// Remove spool files older than the configured retention window.
@@ -354,6 +287,86 @@ impl TradeSpool {
         }
         Ok(())
     }
+}
+
+/// Read-only spool scan used by startup replay, late-window revision and the
+/// explicit repair path. It never opens writer handles or repairs tails; a
+/// torn final record is ignored so a concurrent append cannot corrupt a read.
+pub fn read_spool_range(
+    root: &std::path::Path,
+    symbol: &str,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    through: Option<(u64, u32)>,
+) -> std::io::Result<Vec<HistoryTrade>> {
+    let dir = root.join(history_table_name(symbol));
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("trades") {
+                continue;
+            }
+            if let (Some(from), Some(to)) = (from_ms, to_ms) {
+                let Some(day) = spool_file_day(&path) else {
+                    continue;
+                };
+                let file_start = day.saturating_mul(DAY_MS);
+                let file_end = file_start.saturating_add(DAY_MS);
+                if file_end <= from || file_start >= to {
+                    continue;
+                }
+            }
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut by_position: BTreeMap<(u64, u32), HistoryTrade> = BTreeMap::new();
+    for path in files {
+        let file = File::open(&path)?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let trade: HistoryTrade = match serde_json::from_str(&line) {
+                Ok(trade) => trade,
+                Err(error) if !line.ends_with('\n') => {
+                    // A replacement pod can observe the last append after
+                    // the JSON bytes but before the newline. That record is
+                    // incomplete for replay; the next restart repairs it.
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "ignoring torn spool tail"
+                    );
+                    break;
+                }
+                Err(error) => {
+                    return Err(std::io::Error::other(format!(
+                        "invalid spool record in {}: {error}",
+                        path.display()
+                    )));
+                }
+            };
+            if from_ms.is_some_and(|from| trade.ts_ms < from)
+                || to_ms.is_some_and(|to| trade.ts_ms >= to)
+                || through.is_some_and(|cursor| (trade.log_index, trade.ordinal) > cursor)
+            {
+                continue;
+            }
+            by_position
+                .entry((trade.log_index, trade.ordinal))
+                .or_insert(trade);
+        }
+    }
+    Ok(by_position.into_values().collect())
 }
 
 /// Commands for the blocking spool actor. Sending these over a Tokio channel
