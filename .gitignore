@@ -20,3 +20,4 @@ k8s_control_plane/deploy/backup-signing-key.yaml
 
 # Local planning notes (not part of the repository)
 REBRAND_PLAN.md
+reports/
