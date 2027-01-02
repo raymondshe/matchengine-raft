@@ -36,14 +36,24 @@ Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git l
     an explicit **Refresh** click only (`matchengine-trading-terminal:0.5.0-historymanual1`). The
     user-1 spot history gap was also a fill-flow issue: `liquidity-rs`'s spot trade simulator now
     sends alternating marketable IOC orders at the live BBO instead of self-contained account-5
-    round trips, and the lab spot market maker quotes with `MM_HALF_SPREAD=0.0001` inside the
-    competing user-1000 grid spread, so user 1 receives continuous maker fills. Verified live:
+    round trips, and the lab spot market maker quotes with `MM_STATIC_FAIR_PRICE=1.29962` and
+    `MM_HALF_SPREAD=0.0001` inside the competing user-1000 grid spread, so user 1 receives
+    continuous maker fills without self-referential mid drift. Verified live:
     `/api/v3/myTrades?symbol=gbpusd&userId=1&limit=100` returns 100 newest-first rows with times
     ~1–2 s old; an 8 s observation of open History during ongoing fills issued zero background
     `myTrades` requests; clicking Refresh issued one request and updated the top row (`5079038` →
     `5079412`); all ten columns have positive width (table 640 px in a 472 px scroll region).
     Manager health `ready=true`, `errors=0`, `warnings=18`; full report in
     [`reports/orbstack-log-review-followup-2027-01-02.md`](../reports/orbstack-log-review-followup-2027-01-02.md).
+  - **Grid pending-action follow-up:** the tight spot-maker/simulator loop drifted GBP/USD from
+    ~1.2996 to ~1.37 because the symbol has no external mark and the maker followed its own book
+    mid; the move crossed Grid #4's level-4 sell. Its level-3 replenishment was then fenced as
+    `risk_replenish_blocked` because the rung still carried a stale post-only dormant mark. The lab
+    spot maker now uses `MM_STATIC_FAIR_PRICE=1.29962`; the ledger re-evaluates dormant levels on
+    replenishment and resume, clears stale pending replenishment on add-funds/resume/stop, and has
+    unit tests for all three paths. Rolled `matchengine-ledger:0.5.0-griddormant1` to both spot
+    ledgers; Grid #4 recovered active with 8 children and the grid UI shows no alerts or pending
+    action.
   - **Checks:** ledger, perp-ledger, order-system, delivery-ledger, market-data and control-plane
     fmt/clippy/tests pass; perp-ledger 100k SLO bench passes
     (`decision_p99=62.79us`, `drain=698.47ms`); Rust 1.95.0 MSRV checks pass for shared, engine,

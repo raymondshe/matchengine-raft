@@ -614,8 +614,8 @@ PostgreSQL。配置 `PROJECTION_DATABASE_URL` 后，BFF 的 `/api/v3/allOrders`�
 提交时间回填既有订单/成交历史，并对新的 0 时间戳使用投影时间，因此终端历史始终显示有效时间。
 终端十列 History 表格在横向滚动容器中按可读宽度显示；History 仅在打开、切换筛选或显式点击
 **Refresh** 时请求，不做后台轮询。现货交易模拟器改为按盘口最优价交替发送可成交 IOC 单，
-实验环境现货做市商报价位于竞争网格价差之内，因此 user 1 持续产生现货 maker 成交并由
-`/api/v3/myTrades?symbol=gbpusd&userId=1` 按最新优先返回。`delivery-mark` 例行 checkpoint/publish 日志降为
+实验环境现货做市商以静态 GBP/USD 公允价锚定报价并位于竞争网格价差之内，因此 user 1 持续产生
+现货 maker 成交并由 `/api/v3/myTrades?symbol=gbpusd&userId=1` 按最新优先返回。`delivery-mark` 例行 checkpoint/publish 日志降为
 DEBUG，生命周期/失败恢复保持 INFO/WARN；`perp-dispatcher` 提供 `/health`/`/ready`/`/metrics`
 拒单原因计数，预期 crossing 拒单记 INFO，其他异常拒单保持 WARN；`liquidity-rs` 做市 bot 采用
 有界长轮询与轻量状态对账，BFF 准入请求约减半并消除未知订单改单 400。OrbStack quickstart

@@ -78,7 +78,9 @@ present under `reports/`; this report records the completed outcomes and live ev
    `liquidity-rs`'s spot trade simulator posted and took both legs on simulator account 5, and the
    active user-1000 grid #19 quoted 1.29918/1.30005 inside the user-1 market maker's wider
    `MM_HALF_SPREAD=0.001` ladder. The backend endpoint, ordering, timestamps and projection were
-   correct; no new user-1 fills existed to return.
+   correct; no new user-1 fills existed to return. A later tight-spread loop without a static fair
+   anchor let the maker follow its own book mid upward to ~1.37; `MM_STATIC_FAIR_PRICE=1.29962`
+   now anchors the lab spot maker (see the Grid #4 follow-up below).
 3. An intermediate terminal build (`0.5.0-historytime2`) added coalesced auto-reloads of the active
    History tab after fills. The user rejected that background backend load; it was removed.
 
@@ -97,8 +99,9 @@ present under `reports/`; this report records the completed outcomes and live ev
 - Sibling `liquidity-rs` (uncommitted): spot `trade_sim` alternates marketable IOC orders at the
   live best quote (capped to best-level volume) instead of self-contained account-5 maker/taker
   round trips; `scripts/supervise-bots.sh` configures the lab spot maker with
-  `MM_HALF_SPREAD=0.0001`, placing its quotes inside the competing grid spread. Simulator tests
-  cover BBO crossing/capping/crossed-book rejection.
+  `MM_STATIC_FAIR_PRICE=1.29962` and `MM_HALF_SPREAD=0.0001`, placing its quotes inside the
+  competing grid spread while anchoring fair value. Simulator tests cover BBO
+  crossing/capping/crossed-book rejection.
 
 **Verification:**
 
@@ -120,6 +123,32 @@ present under `reports/`; this report records the completed outcomes and live ev
   (12:06:42).
 - Terminal rolled via manager to `matchengine-trading-terminal:0.5.0-historymanual1` (1/1 Ready).
   Manager health: `ready=true`, `errors=0`, `warnings=18`; backup `ok 11/11 fresh`.
+
+## Grid #4 pending-action follow-up
+
+- **Cause:** tightening the spot maker without a fixed anchor let its local book-mid feedback drive
+  GBP/USD from ~1.2996 to ~1.37. The rapid rise crossed Grid #4's level-4 sell (fill 1 GBP at
+  1.30048). The ledger then tried to replenish level 3 buy at 1.29962, but level 3 still carried a
+  dormant mark from an earlier post-only sell rejection, so `grid_apply_child_fill` fenced the grid
+  with `risk_replenish_blocked` and a durable pending action (the UI showed both the pending alert
+  and detail alert). Grid #19 also paused with `order_limit_backlog` during the same move.
+- **Fix:**
+  - `ledger/src/state/grid.rs`: a replenishment targeting a dormant rung now clears the stale mark
+    and lets the engine accept or re-reject the post-only child instead of fencing the grid;
+    resume re-evaluates all configured levels; add-funds clears pending `risk_replenish_blocked`;
+    drained `stop` clears pending actions.
+  - Added unit tests for dormant-level replenishment, resume after stale dormancy, and
+    add-funds/stop pending cleanup; full ledger fmt/clippy/tests pass (43 grid tests, 193 total).
+  - Sibling `liquidity-rs`: lab spot maker anchored with `MM_STATIC_FAIR_PRICE=1.29962`
+    (`scripts/supervise-bots.sh`); restarted bots, old orphaned maker quotes swept, and BBO/fills
+    returned to ~1.2995–1.3001.
+  - Rolled `matchengine-ledger:0.5.0-griddormant1` to `quick-spot-ledger` and
+    `quick-spot-ledger-1` through the manager API; both cells and dispatchers Ready.
+- **Recovery and UI check:** added 20 USD to Grid #4 via the public funds API (cleared the stale
+  pending action), then resumed it; status is `active`, revision 4, `working_children=8`,
+  `pending_action=null`, `dormant_levels=[]`, all 8 levels working. Browser DOM at
+  `?view=grid&user_id=1` shows Grid #4 Active with zero `.grid-alert` entries and no
+  `.grid-detail-alert`.
 
 ## Checks
 

@@ -1324,6 +1324,7 @@ impl LedgerState {
             crate::grid::FENCE_STOP => {
                 record.status = STATUS_STOPPED;
                 record.fence_target = crate::grid::FENCE_NONE;
+                record.pending_action = None;
                 record.terminal_seq = Some(seq);
                 record.updated_seq = seq;
             }
@@ -1622,20 +1623,13 @@ impl LedgerState {
                 self.grid_strategies.insert(strategy_id, record);
                 return;
             }
+            // A post-only rejection only means this rung could not rest at
+            // the prior market price. A fill on the adjacent rung is a fresh
+            // re-evaluation: clear the stale mark and let the engine accept or
+            // reject the replacement post-only child instead of fencing the
+            // whole grid with risk_replenish_blocked.
             if record.dormant_levels.contains(&target_level) {
-                self.fence_grid_after_replenishment_failure(
-                    &mut record,
-                    ReplenishmentFailure::from_order(
-                        order,
-                        target_level,
-                        rounded.raw(),
-                        raw(target_price),
-                    ),
-                    core_types::StopReason::RiskReplenishBlocked,
-                    seq,
-                );
-                self.grid_strategies.insert(strategy_id, record);
-                return;
+                record.dormant_levels.retain(|level| *level != target_level);
             }
             let slice = self.next_grid_child_slice(strategy_id, record.next_slice);
             record.next_slice = slice;
@@ -1991,6 +1985,11 @@ impl LedgerState {
         seq: u64,
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
         let mut record = self.owned_grid(user, strategy_id)?;
+        // Resume re-evaluates every configured rung against current market
+        // conditions. Post-only rejections during placement will mark any
+        // still-unmarketable rung dormant again; stale dormant marks from a
+        // previous market state must not keep the rung missing forever.
+        record.dormant_levels.clear();
         let state = self.grid_core_state(&record)?;
         let effects = core_machine::resume(&state).map_err(core_error)?;
         self.preflight_grid_children(&effects, &record)?;
@@ -2645,9 +2644,13 @@ impl LedgerState {
             seq,
         });
         let revision = record.revision;
-        if direction == core_types::TransferDirection::Add
-            && record.halt_reason == Some(reason_code(core_types::StopReason::RiskReplenishBlocked))
-        {
+        let replenish_blocked = record.halt_reason
+            == Some(reason_code(core_types::StopReason::RiskReplenishBlocked))
+            || record.pending_action.is_some_and(|action| {
+                action.kind == PENDING_REPLENISHMENT
+                    && action.reason == reason_code(core_types::StopReason::RiskReplenishBlocked)
+            });
+        if direction == core_types::TransferDirection::Add && replenish_blocked {
             let mut updated = record;
             self.journal_grid_strategy(strategy_id);
             updated.halt_reason = None;
@@ -4730,6 +4733,219 @@ mod tests {
         assert_eq!(pending.level, Some(4));
         assert_eq!(pending.side, Some(0));
         assert_eq!(pending.qty, Fixed::from_units(1).raw());
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn replenishment_at_dormant_level_clears_mark_and_places_child() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let dormant = grid_child_at(&state, 1, OrderSide::Buy, 3);
+        let rejected = state.apply(&LedgerCommand::RejectOrder {
+            order_id: dormant.id,
+        });
+        assert!(rejected.is_ok(), "{rejected:?}");
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.dormant_levels, vec![3]);
+        assert_eq!(record.working_children, 7);
+
+        let sell = grid_child_at(&state, 1, OrderSide::Sell, 4);
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("USD"),
+                    amount: Fixed::from_units(100),
+                    external_ref: 50,
+                })
+                .is_ok()
+        );
+        place_manual(
+            &mut state,
+            8,
+            9_001,
+            OrderSide::Buy,
+            sell.price,
+            Fixed::from_units(1),
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::BindOrder {
+                    order_id: sell.id,
+                    engine_id: 1,
+                    engine_sequence: 1,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::BindOrder {
+                    order_id: 9_001,
+                    engine_id: 1,
+                    engine_sequence: 2,
+                })
+                .is_ok()
+        );
+        let response = apply_grid_fill_event(
+            &mut state,
+            1,
+            2,
+            OrderSide::Sell,
+            sell.price,
+            Fixed::from_units(1),
+            Fixed::ZERO,
+        );
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Ingested { applied: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_ACTIVE);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert!(record.pending_action.is_none());
+        assert!(record.dormant_levels.is_empty());
+        assert!(state.orders.values().any(|order| {
+            !order.state.is_terminal()
+                && state.strategy_holds.get(&order.hold_id) == Some(&1)
+                && order.side == OrderSide::Buy
+                && decode_grid_order_id(order.id).is_some_and(|(_, level, _)| level == 3)
+        }));
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn resume_clears_stale_dormant_mark_and_rebuilds_full_ladder() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let dormant = grid_child_at(&state, 1, OrderSide::Buy, 0);
+        assert!(
+            state
+                .apply(&LedgerCommand::RejectOrder {
+                    order_id: dormant.id,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state.grid_strategies.get(&1).unwrap().dormant_levels,
+            vec![0]
+        );
+
+        assert!(
+            state
+                .apply(&LedgerCommand::FenceGrid {
+                    user: 7,
+                    strategy_id: 1,
+                    fence_target: crate::grid::FENCE_PAUSE,
+                    reason: reason_code(core_types::StopReason::UserPause),
+                    client_command_id: "pause-before-dormant-resume".to_string(),
+                })
+                .is_ok()
+        );
+        let claim = state.apply(&LedgerCommand::ClaimOutbox {
+            worker: 1,
+            now_ms: 1_000,
+            lease_ms: 5_000,
+            limit: 100,
+            targets: Vec::new(),
+        });
+        assert!(claim.records.is_empty());
+        let paused = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(paused.status, STATUS_PAUSED);
+        assert_eq!(paused.working_children, 0);
+        assert_eq!(paused.dormant_levels, vec![0]);
+
+        let resumed = state.apply(&LedgerCommand::ResumeGrid {
+            user: 7,
+            strategy_id: 1,
+            client_command_id: "resume-clears-dormant".to_string(),
+        });
+        assert!(matches!(
+            resumed.outcome,
+            LedgerOutcome::Grid { strategy_id: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_ACTIVE);
+        assert_eq!(record.working_children, 8);
+        assert!(record.dormant_levels.is_empty());
+        assert!(record.pending_action.is_none());
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
+    fn add_funds_and_stop_clear_pending_replenishment_after_halt_overwrite() {
+        let mut state = enabled_state();
+        state.apply(&create_command(Some(gbpusd_reference())));
+        assert!(
+            state
+                .apply(&LedgerCommand::FenceGrid {
+                    user: 7,
+                    strategy_id: 1,
+                    fence_target: crate::grid::FENCE_PAUSE,
+                    reason: reason_code(core_types::StopReason::UserPause),
+                    client_command_id: "pause-before-pending-cleanup".to_string(),
+                })
+                .is_ok()
+        );
+        let claim = state.apply(&LedgerCommand::ClaimOutbox {
+            worker: 1,
+            now_ms: 1_000,
+            lease_ms: 5_000,
+            limit: 100,
+            targets: Vec::new(),
+        });
+        assert!(claim.records.is_empty());
+
+        let make_pending = |state: &mut LedgerState| {
+            let mut record = state.grid_strategies.get(&1).unwrap().clone();
+            record.halt_reason = None;
+            record.pending_action = Some(GridPendingAction {
+                key: 1,
+                kind: PENDING_REPLENISHMENT,
+                reason: reason_code(core_types::StopReason::RiskReplenishBlocked),
+                revision: record.revision,
+                level: Some(3),
+                side: Some(1),
+                qty: Fixed::from_units(1).raw(),
+                price: 1,
+                fill_seq: 1,
+            });
+            state.grid_strategies.insert(1, record);
+        };
+
+        make_pending(&mut state);
+        let add = state.apply(&LedgerCommand::TransferStrategyFund {
+            user: 7,
+            strategy_id: 1,
+            direction: TRANSFER_ADD,
+            asset: crate::types::asset_id("USD"),
+            amount: Fixed::from_units(10),
+            client_transfer_id: "funds-clear-pending".to_string(),
+            expected_revision: None,
+        });
+        assert!(matches!(
+            add.outcome,
+            LedgerOutcome::Grid { strategy_id: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_PAUSED);
+        assert_eq!(record.halt_reason, None);
+        assert!(record.pending_action.is_none());
+
+        make_pending(&mut state);
+        let stopped = state.apply(&LedgerCommand::FenceGrid {
+            user: 7,
+            strategy_id: 1,
+            fence_target: crate::grid::FENCE_STOP,
+            reason: reason_code(core_types::StopReason::UserStop),
+            client_command_id: "stop-clears-pending".to_string(),
+        });
+        assert!(matches!(
+            stopped.outcome,
+            LedgerOutcome::Grid { strategy_id: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_STOPPED);
+        assert!(record.pending_action.is_none());
         assert_eq!(state.validate(), Ok(()));
     }
 

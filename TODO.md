@@ -55,8 +55,11 @@ rolled on `0.5.0-historytime1`, zero-timestamp rows `0`), keeps History request-
 background auto-refresh (`matchengine-trading-terminal:0.5.0-historymanual1`), and sizes the
 ten-column history tables in a horizontal scroll wrapper. The user-1 spot history gap was also a
 fill-flow issue: `liquidity-rs`'s spot trade simulator now sends alternating marketable IOC orders
-at the live BBO and the lab's spot market maker quotes with `MM_HALF_SPREAD=0.0001` inside the
-competing user-1000 grid spread, so user 1 receives continuous maker fills. Live verification:
+at the live BBO and the lab's spot market maker quotes with `MM_STATIC_FAIR_PRICE=1.29962` and
+`MM_HALF_SPREAD=0.0001` inside the competing user-1000 grid spread, so user 1 receives continuous
+maker fills without the self-referential price drift; the ledger re-evaluates dormant grid levels
+on replenishment/resume and clears pending replenishment actions on add-funds/resume/stop
+(`matchengine-ledger:0.5.0-griddormant1`; Grid #4 recovered active with 8 children). Live verification:
 `myTrades`/`allOrders` timestamps are valid, `/api/v3/myTrades?symbol=gbpusd&userId=1&limit=100`
 returns 100 newest-first rows with the latest time ~1–2 s old, an 8 s observation with fills
 issued zero background History requests, clicking Refresh updated the top row (`5079038` →

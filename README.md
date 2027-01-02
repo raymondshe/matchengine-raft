@@ -703,9 +703,9 @@ journal commit times and use projection time for new zero timestamps, so termina
 has valid times. The terminal's ten-column History tables size to readable content inside a
 horizontal scroll wrapper; History stays request-based (it loads on open/filter change or an
 explicit **Refresh**, never background polling). The spot trade simulator sends alternating
-marketable IOC orders at the live best quote and the lab's spot market maker quotes inside the
-competing grid spread, so user 1 receives continuous spot maker fills that
-`/api/v3/myTrades?symbol=gbpusd&userId=1` returns newest-first. Routine `delivery-mark`
+marketable IOC orders at the live best quote and the lab's spot market maker quotes around a
+static GBP/USD fair anchor inside the competing grid spread, so user 1 receives continuous spot
+maker fills that `/api/v3/myTrades?symbol=gbpusd&userId=1` returns newest-first. Routine `delivery-mark`
 checkpoint/publish logging is DEBUG with lifecycle/failure recovery at INFO/WARN;
 `perp-dispatcher` serves `/health`/`/ready`/`/metrics` with rejection-reason counters, logging
 expected crossing rejects at INFO and unexpected rejects at WARN; and `liquidity-rs` makers use
