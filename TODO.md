@@ -59,7 +59,9 @@ at the live BBO and the lab's spot market maker quotes with `MM_STATIC_FAIR_PRIC
 `MM_HALF_SPREAD=0.0001` inside the competing user-1000 grid spread, so user 1 receives continuous
 maker fills without the self-referential price drift; the ledger re-evaluates dormant grid levels
 on replenishment/resume and clears pending replenishment actions on add-funds/resume/stop
-(`matchengine-ledger:0.5.0-griddormant1`; Grid #4 recovered active with 8 children). Live verification:
+(`matchengine-ledger:0.5.0-griddormant1`; Grid #4 recovered active with 8 children). Follow-up
+`matchengine-ledger:0.5.0-gridside1` fixes opposite-side replenishment fills being rejected by
+`grid-core::on_fill`; Grid #21 recovered via funds + reconcile + resume to active with 8 children. Live verification:
 `myTrades`/`allOrders` timestamps are valid, `/api/v3/myTrades?symbol=gbpusd&userId=1&limit=100`
 returns 100 newest-first rows with the latest time ~1–2 s old, an 8 s observation with fills
 issued zero background History requests, clicking Refresh updated the top row (`5079038` →

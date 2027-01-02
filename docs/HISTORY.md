@@ -100,6 +100,12 @@ Completed work record moved out of [`TODO.md`](../TODO.md). Newest first; `git l
     unit tests for all three paths. Rolled `matchengine-ledger:0.5.0-griddormant1` to both spot
     ledgers; Grid #4 recovered active with 8 children and the grid UI shows no alerts or pending
     action.
+  - **Grid fill-side follow-up:** `grid-core::on_fill` rejected legitimate fills of opposite-side
+    replenishment slices because it compared the fill side to the level's initial side; this fenced
+    Grid #21 (`risk_replenish_blocked`) and left a pending action. `on_fill` now validates only that
+    the level exists, allowing replenished slices to fill and replenish again; grid-core and ledger
+    tests cover opposite-side fills and added `matchengine-ledger:0.5.0-gridside1`. Grid #21 was
+    recovered (funds + `reconcile` + `resume`) to active with 8 working children and no UI alerts.
   - **Checks:** ledger, perp-ledger, order-system, delivery-ledger, market-data and control-plane
     fmt/clippy/tests pass; perp-ledger 100k SLO bench passes
     (`decision_p99=62.79us`, `drain=698.47ms`); Rust 1.95.0 MSRV checks pass for shared, engine,

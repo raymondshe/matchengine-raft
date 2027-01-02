@@ -4737,6 +4737,152 @@ mod tests {
     }
 
     #[test]
+    fn opposite_side_replenishment_fill_stays_active_and_replenishes() {
+        let mut state = enabled_state();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("GBP"),
+                    amount: Fixed::from_units(100),
+                    external_ref: 60,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 8,
+                    asset: crate::types::asset_id("USD"),
+                    amount: Fixed::from_units(100),
+                    external_ref: 61,
+                })
+                .is_ok()
+        );
+        state.apply(&create_command(Some(gbpusd_reference())));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        let core = state.grid_core_state(&record).unwrap();
+        assert_eq!(core.levels[2].side, core_types::Side::Buy);
+        // Fill a level-2 buy child; this creates a sell at level 3 even though
+        // level 3's initial side is buy.
+        let buy = grid_child_at(&state, 1, OrderSide::Buy, 2);
+        place_manual(
+            &mut state,
+            8,
+            9_100,
+            OrderSide::Sell,
+            buy.price,
+            Fixed::from_units(2),
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::BindOrder {
+                    order_id: buy.id,
+                    engine_id: 1,
+                    engine_sequence: 1,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::BindOrder {
+                    order_id: 9_100,
+                    engine_id: 1,
+                    engine_sequence: 2,
+                })
+                .is_ok()
+        );
+        let first = apply_grid_fill_event(
+            &mut state,
+            1,
+            2,
+            OrderSide::Buy,
+            buy.price,
+            Fixed::from_units(1),
+            Fixed::ZERO,
+        );
+        assert!(matches!(
+            first.outcome,
+            LedgerOutcome::Ingested { applied: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        let core = state.grid_core_state(&record).unwrap();
+        assert_eq!(core.levels[3].side, core_types::Side::Buy);
+        let sell = grid_child_at(&state, 1, OrderSide::Sell, 3);
+        assert_eq!(sell.volume, Fixed::from_units(1));
+        let order_count = state.orders.len();
+
+        place_manual(
+            &mut state,
+            8,
+            9_101,
+            OrderSide::Buy,
+            sell.price,
+            Fixed::from_units(1),
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::BindOrder {
+                    order_id: sell.id,
+                    engine_id: 1,
+                    engine_sequence: 3,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::BindOrder {
+                    order_id: 9_101,
+                    engine_id: 1,
+                    engine_sequence: 4,
+                })
+                .is_ok()
+        );
+        let second = state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 42,
+            engine_id: 1,
+            events: vec![crate::types::EngineEvent {
+                event_id: matchengine_raft::match_result::EventId {
+                    log_index: 2,
+                    ordinal: 0,
+                },
+                kind: crate::types::EngineEventKind::Fill,
+                order_sequence: 3,
+                counterparty_sequence: Some(4),
+                previous_sequence: None,
+                side: OrderSide::Sell,
+                price: sell.price,
+                volume: Fixed::from_units(1),
+                notional: Fixed::notional(sell.price, Fixed::from_units(1)).unwrap(),
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: crate::types::FeeLeg::Base,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: crate::types::FeeLeg::Quote,
+            }],
+        });
+        assert!(matches!(
+            second.outcome,
+            LedgerOutcome::Ingested { applied: 1, .. }
+        ));
+        let record = state.grid_strategies.get(&1).unwrap().clone();
+        assert_eq!(record.status, STATUS_ACTIVE);
+        assert_eq!(record.fence_target, crate::grid::FENCE_NONE);
+        assert!(record.pending_action.is_none());
+        assert!(record.dormant_levels.is_empty());
+        // One manual counterparty order plus one replenished child.
+        assert_eq!(state.orders.len(), order_count + 2);
+        assert_eq!(state.order(sell.id).unwrap().state, OrderState::Filled);
+        assert!(state.orders.values().any(|order| {
+            !order.state.is_terminal()
+                && state.strategy_holds.get(&order.hold_id) == Some(&1)
+                && order.side == OrderSide::Buy
+                && order.volume == Fixed::from_units(1)
+                && decode_grid_order_id(order.id).is_some_and(|(_, level, _)| level == 2)
+        }));
+        assert_eq!(state.validate(), Ok(()));
+    }
+
+    #[test]
     fn replenishment_at_dormant_level_clears_mark_and_places_child() {
         let mut state = enabled_state();
         state.apply(&create_command(Some(gbpusd_reference())));

@@ -422,11 +422,7 @@ pub fn on_fill(
     if fill.qty.raw() <= 0 || fill.qty.raw() % rules.qty_step.raw() != 0 {
         return Err(GridError::InvalidFill);
     }
-    let level = state
-        .levels
-        .get(fill.level as usize)
-        .ok_or(GridError::InvalidFill)?;
-    if level.side != fill.side {
+    if state.levels.get(fill.level as usize).is_none() {
         return Err(GridError::InvalidFill);
     }
     if state.seen_fills.contains(&fill.key) || fill.seq <= state.last_fill_seq {
@@ -1181,6 +1177,36 @@ mod tests {
     }
 
     #[test]
+    fn on_fill_accepts_opposite_side_replenishment_at_a_level() {
+        let state = plan(&input()).unwrap().state;
+        let fill = GridFill {
+            key: crate::types::FillKey(2),
+            seq: 11,
+            level: 2,
+            side: Side::Buy,
+            qty: Fixed::from_units(1),
+        };
+        assert_eq!(state.levels[2].side, Side::Sell);
+        let effects = on_fill(&state, fill, &rules()).unwrap();
+        assert_eq!(effects.len(), 2);
+        assert!(matches!(
+            effects[0],
+            Effect::Emit {
+                event: GridEvent::Filled(key)
+            } if key == fill.key
+        ));
+        assert!(matches!(
+            effects[1],
+            Effect::OpenChild {
+                level: 3,
+                side: Side::Sell,
+                qty,
+                ..
+            } if qty == fill.qty
+        ));
+    }
+
+    #[test]
     fn on_fill_handles_bound_violation_edges_and_invalid_input() {
         let state = plan(&input()).unwrap().state;
         let bad_side = GridFill {
@@ -1190,9 +1216,13 @@ mod tests {
             side: Side::Sell,
             qty: Fixed::from_units(1),
         };
+        // A replenished child can trade opposite to the level's initial side;
+        // edge levels simply have no adjacent target.
         assert_eq!(
             on_fill(&state, bad_side, &rules()),
-            Err(GridError::InvalidFill)
+            Ok(vec![Effect::Emit {
+                event: GridEvent::Filled(bad_side.key)
+            }])
         );
         let bad_qty = GridFill {
             qty: Fixed::ZERO,
